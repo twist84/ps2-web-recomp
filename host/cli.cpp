@@ -75,7 +75,7 @@ void print_usage()
         "  build <name> [--native]                    Rebuild a game version\n"
         "  serve <name> [port] [--host ADDRESS] [--game DIR] [--record DIR]\n"
         "  serve --build DIR --disc IMAGE [port] [--host ADDRESS] [--game DIR] [--record DIR]\n"
-        "  run <name> [runtime-options]               Launch the native version\n"
+        "  run <name> [--no-build] [runtime-options]  Update VU1 programs and play\n"
         "  doctor                                     Check local build tools\n"
         "  setup [--native-only] [--llvm ROOT]         Prepare the toolchain\n"
         "  disc <info|list|extract|modules|iso> ...   Inspect and extract disc images\n"
@@ -588,20 +588,35 @@ int build_tools(const std::optional<fs::path>& llvm_override = std::nullopt)
 #endif
 }
 
-int translate_recorded_vu1(const std::string& name, const fs::path& generated)
+// Track the input recordings separately for each native build. The shared
+// generated table may have been updated by a browser build since the last link.
+std::string vu1_manifest(const fs::path& game)
 {
-    const fs::path captures = g_root / "games" / name / "vu1";
-    if (!fs::is_directory(captures)) return 0;
-    std::size_t count = 0;
+    const auto captures = game / "vu1";
+    if (!fs::is_directory(captures)) return {};
+    std::vector<std::string> rows;
     for (const auto& file : fs::directory_iterator(captures))
     {
         if (file.is_regular_file() && file.path().extension() == ".bin")
         {
-            ++count;
+            rows.push_back(file.path().filename().string() + " " + std::to_string(file.file_size()) + " " +
+                           std::to_string(file.last_write_time().time_since_epoch().count()) + "\n");
         }
     }
-    if (!count) return 0;
+    std::sort(rows.begin(), rows.end());
+    std::string result;
+    for (const auto& row : rows)
+    {
+        result += row;
+    }
+    return result;
+}
 
+int translate_recorded_vu1(const std::string& name, const fs::path& generated, const std::string& manifest)
+{
+    const auto captures = g_root / "games" / name / "vu1";
+    if (manifest.empty()) return 0;
+    const auto count = std::count(manifest.begin(), manifest.end(), '\n');
 #ifdef _WIN32
     const fs::path tools = tool_build_directory();
 #else
@@ -622,7 +637,8 @@ int translate_recorded_vu1(const std::string& name, const fs::path& generated)
 
 int build_native(const std::string& name, const fs::path& generated, bool quick)
 {
-    if (translate_recorded_vu1(name, generated) != 0) return 1;
+    const auto manifest = vu1_manifest(g_root / "games" / name);
+    if (translate_recorded_vu1(name, generated, manifest) != 0) return 1;
 #ifdef _WIN32
     const fs::path build = native_build_directory(name);
 #else
@@ -659,7 +675,15 @@ int build_native(const std::string& name, const fs::path& generated, bool quick)
     options.emplace_back("-DSDL2_DIR=" + sdl2_config.string());
 #endif
     if (cmake_configure(build, options) != 0) return 1;
-    return cmake_build(build, {"ps2run"});
+    if (cmake_build(build, {"ps2run"}) != 0) return 1;
+    std::ofstream stamp(build / "vu1.manifest", std::ios::binary);
+    stamp << manifest;
+    stamp.close();
+    if (!stamp)
+    {
+        std::cerr << "Could not save the VU1 recording list. The next launch may rebuild.\n";
+    }
+    return 0;
 }
 
 std::string boot_file_from_system_cnf(const fs::path& path)
@@ -1251,7 +1275,8 @@ void copy_snapshot(const fs::path& source, const fs::path& destination)
 int build_browser(const std::string& name, const fs::path& elf, const fs::path& generated,
                   const fs::path& boot_file, const fs::path& patch_file)
 {
-    if (translate_recorded_vu1(name, generated) != 0) return 1;
+    const auto manifest = vu1_manifest(g_root / "games" / name);
+    if (translate_recorded_vu1(name, generated, manifest) != 0) return 1;
     const auto configured = environment_value("EMSDK");
     const fs::path emsdk = configured ? fs::path(*configured) : g_root / "tools" / "emsdk";
     const fs::path toolchain = emsdk / "upstream" / "emscripten" / "cmake" / "Modules" / "Platform" / "Emscripten.cmake";
@@ -2022,36 +2047,73 @@ int doctor()
     return missing ? 1 : 0;
 }
 
+bool native_runner_ready(const fs::path& build)
+{
+    if (!fs::is_regular_file(build / ("ps2run" + executable_suffix()))) return false;
+#ifdef _WIN32
+    std::ifstream cache(build / "CMakeCache.txt");
+    const std::string cache_text((std::istreambuf_iterator<char>(cache)), std::istreambuf_iterator<char>());
+    return cache_text.find("PS2_SDL2_ENABLED:BOOL=ON") != std::string::npos;
+#else
+    return true;
+#endif
+}
+
 int run_command(int argc, char** argv)
 {
     if (argc < 3)
     {
-        std::cerr << "Usage: ps2ctl run <name> [runtime-options]\n";
+        std::cerr << "Usage: ps2ctl run <name> [--no-build] [runtime-options]\n";
         return 2;
     }
     const std::string name = argv[2];
+    if (name.empty() || name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != std::string::npos)
+    {
+        std::cerr << "Invalid game name.\n";
+        return 2;
+    }
     const fs::path game = g_root / "games" / name;
 #ifdef _WIN32
     const fs::path build = native_build_directory(name);
-    const fs::path runner = build / ("ps2run" + executable_suffix());
 #else
-    const fs::path runner = g_root / "build" / ("native-" + name) / "ps2run";
+    const fs::path build = g_root / "build" / ("native-" + name);
 #endif
+    const fs::path runner = build / ("ps2run" + executable_suffix());
     const auto elf = boot_elf(game);
-    if (!fs::is_regular_file(runner) || !elf)
+    if (!elf)
     {
-        std::cerr << "This game has no native build yet. Run: ps2ctl port " << name << " <disc-image> --native-only\n";
+        std::cerr << "Missing game executable. Run: ps2ctl port " << name << " <disc-image> --native-only\n";
         return 2;
     }
-#ifdef _WIN32
-    std::ifstream cache(build / "CMakeCache.txt");
-    const std::string cache_text((std::istreambuf_iterator<char>(cache)), std::istreambuf_iterator<char>());
-    if (cache_text.find("PS2_SDL2_ENABLED:BOOL=ON") == std::string::npos)
+    const bool no_build = argc > 3 && std::string_view(argv[3]) == "--no-build";
+    const bool ready = native_runner_ready(build);
+    if (!no_build)
     {
-        std::cerr << "This native build has no SDL window support. Run: ps2ctl build " << name << " --native\n";
+        const auto generated = g_root / "generated" / name;
+        const auto manifest = vu1_manifest(game);
+        std::ifstream stamp(build / "vu1.manifest", std::ios::binary);
+        const std::string linked((std::istreambuf_iterator<char>(stamp)), std::istreambuf_iterator<char>());
+        stamp.close();
+        if (!ready || (!manifest.empty() && manifest != linked))
+        {
+            if (!fs::is_directory(generated))
+            {
+                std::cerr << "Missing translated code. Run: ps2ctl port " << name << " <disc-image> --native-only\n";
+                return 2;
+            }
+            std::cout << (ready ? "Updating native VU1 programs...\n" : "Building native game...\n") << std::flush;
+            if (build_native(name, generated, false) != 0)
+            {
+                if (ready) std::cerr << "To use the previous build: ps2ctl run " << name << " --no-build\n";
+                return 1;
+            }
+        }
+    }
+    if (!ready && !native_runner_ready(build))
+    {
+        std::cerr << "No windowed native build available. Run: ps2ctl build " << name << " --native\n";
         return 2;
     }
-#endif
     std::vector<std::string> arguments{runner.string(), elf->string(), "--disc",
                                        (game / "disc.iso").string(), "--memcard",
                                        (game / (name + ".ps2")).string()};
@@ -2062,7 +2124,7 @@ int run_command(int argc, char** argv)
         arguments.emplace_back("--patches");
         arguments.push_back(patches.string());
     }
-    auto extra = tail_arguments(argc, argv, 3);
+    auto extra = tail_arguments(argc, argv, no_build ? 4 : 3);
     arguments.insert(arguments.end(), extra.begin(), extra.end());
     return run_process(arguments);
 }

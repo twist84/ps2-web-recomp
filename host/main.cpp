@@ -169,7 +169,7 @@ int main(int argc, char **argv) {
                              g_new_entries, new_programs, game.string().c_str());
             if (new_programs)
             {
-                std::fprintf(stderr, "[learn] Rebuild with ps2ctl build %s --native to compile recorded VU1 programs.\n", game.filename().string().c_str());
+                std::fprintf(stderr, "[learn] The next ps2ctl run %s will compile new VU1 programs.\n", game.filename().string().c_str());
             }
             return result;
         });
