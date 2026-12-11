@@ -522,6 +522,23 @@ std::string boot_file_from_system_cnf(const fs::path& path)
     throw std::runtime_error("SYSTEM.CNF does not define BOOT2");
 }
 
+bool text_file_has_data(const fs::path& path)
+{
+    std::ifstream input(path);
+    for (std::string line; std::getline(input, line);)
+        if (!trim(line).empty()) return true;
+    return false;
+}
+
+std::string source_fingerprint(const fs::path& path)
+{
+    const fs::path absolute = fs::absolute(path).lexically_normal();
+    const auto size = fs::file_size(absolute);
+    const auto modified = fs::last_write_time(absolute).time_since_epoch().count();
+    return absolute.string() + "\t" + std::to_string(size) + "\t" +
+           std::to_string(static_cast<long long>(modified));
+}
+
 std::vector<std::uint8_t> read_file(const fs::path& path)
 {
     std::ifstream input(path, std::ios::binary | std::ios::ate);
@@ -859,33 +876,70 @@ int port_game(int argc, char** argv)
         const fs::path vu1 = game / "vu1";
         fs::create_directories(disc_root);
         fs::create_directories(generated);
-        std::cout << "Copying/normalizing disc image...\n" << std::flush;
-        ps2ctl::make_iso(source, iso);
+        const fs::path system_cnf_path = disc_root / "SYSTEM.CNF";
+        const fs::path cached_source_path = game / "disc-source.txt";
+        const std::string requested_source = source_fingerprint(source);
+        bool reuse_disc = false;
+        std::string boot_guest;
+        fs::path elf;
+        if (text_file_has_data(game / "boot.txt") && fs::is_regular_file(iso) &&
+            fs::is_regular_file(system_cnf_path))
+        {
+            std::ifstream saved_source_file(cached_source_path);
+            std::string saved_source;
+            std::getline(saved_source_file, saved_source);
+            if (!saved_source_file || saved_source.empty() || saved_source == requested_source)
+            {
+                try
+                {
+                    boot_guest = boot_file_from_system_cnf(system_cnf_path);
+                    const fs::path core = game / "core.elf";
+                    elf = fs::is_regular_file(core) ? core : disc_root / fs::path(boot_guest).filename();
+                    reuse_disc = fs::is_regular_file(elf);
+                }
+                catch (const std::exception&)
+                {
+                    reuse_disc = false;
+                }
+            }
+        }
+        if (reuse_disc)
+        {
+            std::cout << "Reusing cached disc import from boot.txt...\n" << std::flush;
+        }
+        else
+        {
+            std::cout << "Copying/normalizing disc image...\n" << std::flush;
+            ps2ctl::make_iso(source, iso);
+        }
         std::cout << "Reading ISO filesystem...\n" << std::flush;
         ps2ctl::c_disc_image image(iso);
         std::cout << "Scanning disc files...\n" << std::flush;
         const std::vector<ps2ctl::s_disc_file> disc_files = image.files();
         std::cout << "Found " << disc_files.size() << " files on disc\n" << std::flush;
-        const auto system_cnf = image.find("SYSTEM.CNF");
-        if (!system_cnf) throw std::runtime_error("disc image has no SYSTEM.CNF");
-        std::cout << "Extracting boot files...\n" << std::flush;
-        image.extract(*system_cnf, disc_root / "SYSTEM.CNF");
-        const std::string boot_guest = boot_file_from_system_cnf(disc_root / "SYSTEM.CNF");
-        const auto boot_record = image.find(boot_guest);
-        if (!boot_record) throw std::runtime_error("BOOT2 program is missing from the disc image: " + boot_guest);
-        const fs::path boot_elf_path = disc_root / fs::path(boot_guest).filename();
-        image.extract(*boot_record, boot_elf_path);
-        fs::path elf = boot_elf_path;
-        for (const ps2ctl::s_disc_file& file : disc_files)
+        if (!reuse_disc)
         {
-            const std::string filename = lowercase(fs::path(file.m_path).filename().string());
-            if (filename != "core.gt3" && filename != "core.gt4") continue;
-            const fs::path core = disc_root / fs::path(file.m_path).filename();
-            image.extract(file, core);
-            elf = game / "core.elf";
-            ps2ctl::convert_core_to_elf(core, elf);
-            std::cout << "Using translated " << filename << '\n';
-            break;
+            const auto system_cnf = image.find("SYSTEM.CNF");
+            if (!system_cnf) throw std::runtime_error("disc image has no SYSTEM.CNF");
+            std::cout << "Extracting boot files...\n" << std::flush;
+            image.extract(*system_cnf, system_cnf_path);
+            boot_guest = boot_file_from_system_cnf(system_cnf_path);
+            const auto boot_record = image.find(boot_guest);
+            if (!boot_record) throw std::runtime_error("BOOT2 program is missing from the disc image: " + boot_guest);
+            const fs::path boot_elf_path = disc_root / fs::path(boot_guest).filename();
+            image.extract(*boot_record, boot_elf_path);
+            elf = boot_elf_path;
+            for (const ps2ctl::s_disc_file& file : disc_files)
+            {
+                const std::string filename = lowercase(fs::path(file.m_path).filename().string());
+                if (filename != "core.gt3" && filename != "core.gt4") continue;
+                const fs::path core_file = disc_root / fs::path(file.m_path).filename();
+                image.extract(file, core_file);
+                elf = game / "core.elf";
+                ps2ctl::convert_core_to_elf(core_file, elf);
+                std::cout << "Using translated " << filename << '\n';
+                break;
+            }
         }
         if (!pnach_files.empty())
         {
@@ -906,6 +960,9 @@ int port_game(int argc, char** argv)
         std::ofstream boot_output(game / "boot.txt", std::ios::trunc);
         boot_output << "cdrom0:\\" << boot_guest << ";1\n";
         if (!boot_output) throw std::runtime_error("cannot write boot argument file");
+        std::ofstream source_output(cached_source_path, std::ios::trunc);
+        source_output << requested_source << '\n';
+        if (!source_output) throw std::runtime_error("cannot write disc source marker");
         if (!fs::exists(entries)) std::ofstream(entries).close();
 
         const std::vector<std::uint8_t> elf_bytes = read_file(elf);
@@ -914,7 +971,13 @@ int port_game(int argc, char** argv)
         const fs::path modules = game / "modules";
         if (elf_text.find("SNR2") != std::string::npos || elf_text.find("xff2") != std::string::npos)
         {
-            extract_modules(image, disc_files, modules);
+            bool has_cached_modules = false;
+            if (reuse_disc && fs::is_directory(modules))
+            {
+                for (const auto& module : fs::directory_iterator(modules))
+                    has_cached_modules |= module.is_regular_file();
+            }
+            if (!has_cached_modules) extract_modules(image, disc_files, modules);
         }
         else
         {
@@ -929,7 +992,7 @@ int port_game(int argc, char** argv)
                 lowercase(filename) == lowercase(boot_guest)) continue;
             if (elf_text_lower.find(lowercase(filename)) == std::string::npos) continue;
             const fs::path program = disc_root / file.m_path;
-            image.extract(file, program);
+            if (!fs::is_regular_file(program)) image.extract(file, program);
             programs.push_back(program);
             std::cout << "Found secondary executable " << file.m_path << '\n';
         }
