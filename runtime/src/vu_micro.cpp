@@ -789,6 +789,7 @@ void code_changed(int unit) {
 }
 
 void register_programs(const Program *programs, std::uint32_t count) {
+    std::fprintf(stderr, "[vu1] Registering %u compiled programs\n", count);
     for (std::uint32_t i = 0; i < count; ++i)
         if (programs[i].function) g_programs[programs[i].key] = programs[i].function;
 }
@@ -1043,7 +1044,7 @@ ProgramFn lookup(std::uint32_t address) {
     else e.candidates[e.next++ % 8] = std::move(c);
     static const std::string record = record_dir();
     // A program the page compiles on the fly is still one the build lacks:
-    // keep it so the next port.sh translates it ahead of time.
+    // keep it so the next build translates it ahead of time.
     if (!translated && (!record.empty() || g_options.on_vu_program)) {
         char name[64];
         std::snprintf(name, sizeof name, "%016llX_%04X.bin", static_cast<unsigned long long>(key), address & 16383u);
@@ -1211,7 +1212,7 @@ void vcallms(Cpu &, std::uint32_t address) { vu::run(0, address); }
 
 }
 
-__attribute__((weak)) void register_generated_vu() {}
+__attribute__((weak)) void register_generated_vu() { std::fprintf(stderr, "[vu1] No compiled programs registered\n"); }
 
 namespace ps2::vu {
 

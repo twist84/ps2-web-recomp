@@ -48,7 +48,16 @@ std::filesystem::path learn_in_game_folder() {
     const std::filesystem::path entries = game / "entries.txt";
     if (ps2::g_options.disc_path.empty() || !std::filesystem::exists(entries)) return {};
     ps2::g_options.interpret = true;
-    if (std::filesystem::is_directory(game / "vu1")) ps2::g_options.vu_record_dir = (game / "vu1").string();
+    std::error_code error;
+    std::filesystem::create_directories(game / "vu1", error);
+    if (!error)
+    {
+        ps2::g_options.vu_record_dir = (game / "vu1").string();
+    }
+    else
+    {
+        std::fprintf(stderr, "[learn] Cannot create VU1 capture directory: %s\n", error.message().c_str());
+    }
     std::ifstream file(entries);
     for (std::string token; file >> token;) g_known_entries.insert(token);
     ps2::g_options.on_miss = [entries](const std::string &token) {
@@ -156,8 +165,12 @@ int main(int argc, char **argv) {
             const int result = emulate();
             const std::size_t new_programs = program_count(ps2::g_options.vu_record_dir) - programs;
             if (g_new_entries || new_programs)
-                std::fprintf(stderr, "[learn] %zu entry points and %zu VU1 programs this build lacks were written to %s, port.sh translates them on its next run\n",
+                std::fprintf(stderr, "[learn] %zu entry points and %zu VU1 programs this build lacks were written to %s\n",
                              g_new_entries, new_programs, game.string().c_str());
+            if (new_programs)
+            {
+                std::fprintf(stderr, "[learn] Rebuild with ps2ctl build %s --native to compile recorded VU1 programs.\n", game.filename().string().c_str());
+            }
             return result;
         });
     }

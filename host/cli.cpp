@@ -588,8 +588,41 @@ int build_tools(const std::optional<fs::path>& llvm_override = std::nullopt)
 #endif
 }
 
+int translate_recorded_vu1(const std::string& name, const fs::path& generated)
+{
+    const fs::path captures = g_root / "games" / name / "vu1";
+    if (!fs::is_directory(captures)) return 0;
+    std::size_t count = 0;
+    for (const auto& file : fs::directory_iterator(captures))
+    {
+        if (file.is_regular_file() && file.path().extension() == ".bin")
+        {
+            ++count;
+        }
+    }
+    if (!count) return 0;
+
+#ifdef _WIN32
+    const fs::path tools = tool_build_directory();
+#else
+    const fs::path tools = g_root / "build" / "tools";
+#endif
+    std::cout << "Translating " << count << " recorded VU1 programs...\n" << std::flush;
+    if (fs::is_regular_file(tools / "CMakeCache.txt"))
+    {
+        if (cmake_build(tools, {"vurecomp"}) != 0) return 1;
+    }
+    else if (build_tools() != 0)
+    {
+        return 1;
+    }
+    const auto compiler = tools / ("vurecomp" + executable_suffix());
+    return run_process({compiler.string(), captures.string(), generated.string()});
+}
+
 int build_native(const std::string& name, const fs::path& generated, bool quick)
 {
+    if (translate_recorded_vu1(name, generated) != 0) return 1;
 #ifdef _WIN32
     const fs::path build = native_build_directory(name);
 #else
@@ -1218,6 +1251,7 @@ void copy_snapshot(const fs::path& source, const fs::path& destination)
 int build_browser(const std::string& name, const fs::path& elf, const fs::path& generated,
                   const fs::path& boot_file, const fs::path& patch_file)
 {
+    if (translate_recorded_vu1(name, generated) != 0) return 1;
     const auto configured = environment_value("EMSDK");
     const fs::path emsdk = configured ? fs::path(*configured) : g_root / "tools" / "emsdk";
     const fs::path toolchain = emsdk / "upstream" / "emscripten" / "cmake" / "Modules" / "Platform" / "Emscripten.cmake";
@@ -1778,15 +1812,6 @@ int port_game(int argc, char** argv)
             }
             std::error_code ec;
             fs::remove(start_state, ec);
-#ifdef _WIN32
-            const fs::path vu_recompiler = tool_build_directory() / ("vurecomp" + executable_suffix());
-#else
-            const fs::path vu_recompiler = g_root / "build" / "tools" / ("vurecomp" + executable_suffix());
-#endif
-            bool has_programs = false;
-            for (const auto& entry : fs::directory_iterator(vu1))
-                has_programs |= entry.is_regular_file() && entry.path().extension() == ".bin";
-            if (has_programs && run_process({vu_recompiler.string(), vu1.string(), generated.string()}) != 0) return 1;
             if (build_native_target && build_native(name, generated, quick) != 0) return 1;
         }
         if (!native_only)
