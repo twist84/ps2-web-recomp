@@ -952,6 +952,7 @@ int port_game(int argc, char** argv)
         if (explore)
         {
             fs::create_directories(vu1);
+            fs::create_directories(game / "shots");
 #ifdef _WIN32
             const fs::path runner = native_build_directory(name) / ("ps2run" + executable_suffix());
 #else
