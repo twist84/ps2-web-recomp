@@ -72,8 +72,9 @@ more control, `ps2ctl help` lists the direct commands; `ps2ctl port` accepts
 `--native-only`, `--quick`, repeatable `--pnach`, and `--pnach-section`.
 On Windows, provide the LLVM SDK root through `setup --llvm ROOT` (or the
 interactive setup prompt). The workbench uses that SDK's `clang-cl.exe` for
-both recompiler tools. Porting runs the static translation and browser build;
-native exploration and the SDL runner remain Linux/macOS workflows.
+the recompiler tools and headless native discovery runner. Porting performs
+the repeated discovery passes with the software renderer, then builds the
+browser game. Native windowed play remains a Linux/macOS workflow.
 
 `ps2ctl port` reads the boot program from the disc's `SYSTEM.CNF`, extracts relocatable modules and referenced secondary executables, translates the code to C++, and explores the game in the native runner to discover code reached through pointers. Exploration also compiles recorded vector-unit programs, saves screenshots, and can start from a raw or gzip-compressed snapshot. Raw CD sectors are converted into ISO sectors automatically. The builds go into `build/web-mygame` and `build/native-mygame`.
 

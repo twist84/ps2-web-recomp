@@ -110,6 +110,11 @@ fs::path tool_build_directory()
     return g_root / "build" / "tools-llvm";
 }
 
+fs::path native_build_directory(const std::string& name)
+{
+    return g_root / "build" / ("native-" + name + "-llvm");
+}
+
 std::optional<fs::path> configured_llvm_root()
 {
     if (const auto environment = environment_value("PS2_LLVM_ROOT"))
@@ -473,9 +478,22 @@ int build_tools(const std::optional<fs::path>& llvm_override = std::nullopt)
 
 int build_native(const std::string& name, const fs::path& generated, bool quick)
 {
+#ifdef _WIN32
+    const fs::path build = native_build_directory(name);
+#else
     const fs::path build = g_root / "build" / ("native-" + name);
+#endif
     std::vector<std::string> options{"-DPS2_GENERATED=" + generated.string(),
                                      std::string("-DPS2_GAME_FLAGS=") + (quick ? "-O1" : "")};
+#ifdef _WIN32
+    const auto llvm_root = configured_llvm_root();
+    if (!llvm_root)
+    {
+        std::cerr << "Set the LLVM SDK root with setup --llvm ROOT before building the native explorer.\n";
+        return 1;
+    }
+    options.emplace_back("-DCMAKE_CXX_COMPILER=" + (*llvm_root / "bin" / "clang-cl.exe").string());
+#endif
     if (cmake_configure(build, options) != 0) return 1;
     return cmake_build(build, {"ps2run"});
 }
@@ -728,7 +746,7 @@ int setup_workbench(bool native_only, const std::optional<fs::path>& requested_l
     }
     const fs::path wgpu = g_root / "third_party" / "wgpu-native";
 #ifdef _WIN32
-    std::cout << "The Windows workbench builds browser games only; skipping the native wgpu package.\n";
+    std::cout << "The Windows workbench uses software rendering for headless native exploration; skipping the native wgpu package.\n";
     std::error_code archive_ec;
     fs::remove(wgpu / "wgpu.zip", archive_ec);
 #else
@@ -782,12 +800,6 @@ int port_game(int argc, char** argv)
     bool native_only = false;
     bool explore = true;
     bool quick = false;
-#ifdef _WIN32
-    const bool build_native_target = false;
-    explore = false;
-#else
-    const bool build_native_target = true;
-#endif
     std::uint64_t frames = 3600;
     unsigned rounds = 8;
     std::vector<std::string> presses;
@@ -820,9 +832,12 @@ int port_game(int argc, char** argv)
 #ifdef _WIN32
     if (native_only)
     {
-        std::cerr << "This Windows workbench build produces browser games; native runtime builds are supported on Linux and macOS.\n";
+        std::cerr << "This Windows workbench produces browser games; native-only playback is supported on Linux and macOS.\n";
         return 2;
     }
+    const bool build_native_target = explore;
+#else
+    const bool build_native_target = true;
 #endif
     if (presses.empty())
     {
@@ -929,7 +944,11 @@ int port_game(int argc, char** argv)
         if (explore)
         {
             fs::create_directories(vu1);
+#ifdef _WIN32
+            const fs::path runner = native_build_directory(name) / ("ps2run" + executable_suffix());
+#else
             const fs::path runner = g_root / "build" / ("native-" + name) / ("ps2run" + executable_suffix());
+#endif
             const fs::path misses = game / "misses.txt";
             const fs::path memory_card = game / "explore.ps2";
             const fs::path start_state = game / "explore-start.state";
@@ -1005,8 +1024,10 @@ int port_game(int argc, char** argv)
             std::cout << "Building browser game...\n" << std::flush;
             if (build_browser(name, elf, generated, game / "boot.txt", game / "patches.txt") != 0) return 1;
         }
+#ifndef _WIN32
         if (build_native_target) std::cout << "Ready: ps2ctl run " << name << '\n';
-        else std::cout << "Browser build ready for " << name << '\n';
+#endif
+        std::cout << "Browser build ready for " << name << '\n';
         if (!native_only) std::cout << "Serve: ps2ctl serve " << name << '\n';
         return 0;
     }
