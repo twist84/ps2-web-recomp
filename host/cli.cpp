@@ -1329,7 +1329,7 @@ bool setup_windows_native_packages()
         std::cerr << "SDL2 package extracted, but its CMake config was not found.\n";
         return false;
     }
-    const fs::path sdl_root_from_config = sdl_config->parent_path().parent_path();
+    const fs::path sdl_root_from_config = sdl_config->parent_path();
     if (!fs::is_regular_file(sdl_root_from_config / "include" / "SDL.h") ||
         !fs::is_regular_file(sdl_root_from_config / "lib" / "x64" / "SDL2.lib") ||
         !fs::is_regular_file(sdl_root_from_config / "lib" / "x64" / "SDL2.dll"))
