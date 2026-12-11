@@ -1007,8 +1007,11 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
             if (point && abs(dv) >= abs(dy) * 0.999) {
                 uy = f32(y);
             }
-            let cx = f32(x);
-            let cy = f32(y);
+            // Use the same sample position for textured sprite coverage
+            // and interpolation. Keep whole-pixel coverage for untextured
+            // sprites and axes snapped above for framebuffer copies.
+            let cx = select(f32(x), ux, has(s, F_TME));
+            let cy = select(f32(y), uy, has(s, F_TME));
             if (SCALE > 1u && (cx < min(x0, x0 + dx) || cx >= max(x0, x0 + dx) || cy < min(y0, y0 + dy) || cy >= max(y0, y0 + dy))) {
                 return;
             }
