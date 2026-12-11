@@ -176,6 +176,15 @@ void c_disc_image::extract(const s_disc_file& entry, const std::filesystem::path
     }
 }
 
+std::vector<std::uint8_t> c_disc_image::read_range(const s_disc_file& entry,
+                                                   std::uint32_t offset,
+                                                   std::uint32_t size)
+{
+    if (offset > entry.m_size || size > entry.m_size - offset)
+        throw std::runtime_error("disc subfile range exceeds file bounds: " + entry.m_path);
+    return read(entry.m_offset + offset, size);
+}
+
 void make_iso(const std::filesystem::path& source, const std::filesystem::path& destination)
 {
     std::filesystem::path data_path = source;

@@ -25,6 +25,8 @@ public:
     std::vector<s_disc_file> files();
     std::optional<s_disc_file> find(std::string path);
     void extract(const s_disc_file& entry, const std::filesystem::path& destination);
+    std::vector<std::uint8_t> read_range(const s_disc_file& entry, std::uint32_t offset,
+                                         std::uint32_t size);
 
 private:
     struct s_layer

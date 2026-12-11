@@ -4,6 +4,7 @@
 #include "web_server.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdlib>
 #include <filesystem>
@@ -16,6 +17,10 @@
 #include <system_error>
 #include <thread>
 #include <vector>
+
+#ifdef PS2CTL_HAS_ZLIB
+#include <zlib.h>
+#endif
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -47,8 +52,9 @@ void print_usage()
         "  doctor                                     Check local build tools\n"
         "  setup [--native-only]                      Prepare the toolchain\n"
         "  help                                       Show this help\n\n"
-        "Port options: --frames N, --no-explore, --native-only, --quick,\n"
-        "             --pnach FILE, --pnach-section NAME.\n";
+        "Port options: --frames N, --rounds N, --press F:BUTTON, --state FILE,\n"
+        "             --no-explore, --native-only, --quick, --pnach FILE,\n"
+        "             --pnach-section NAME.\n";
 }
 
 std::string lowercase(std::string value)
@@ -360,11 +366,145 @@ std::string boot_file_from_system_cnf(const fs::path& path)
     throw std::runtime_error("SYSTEM.CNF does not define BOOT2");
 }
 
-int translate_game(const fs::path& elf, const fs::path& entries, const fs::path& generated)
+std::vector<std::uint8_t> read_file(const fs::path& path)
+{
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    if (!input) throw std::runtime_error("cannot open file: " + path.string());
+    const std::streamoff length = input.tellg();
+    if (length < 0) throw std::runtime_error("cannot determine file size: " + path.string());
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(length));
+    input.seekg(0, std::ios::beg);
+    if (!bytes.empty() && !input.read(reinterpret_cast<char*>(bytes.data()), length))
+        throw std::runtime_error("cannot read file: " + path.string());
+    return bytes;
+}
+
+std::uint32_t read_u32_le(const std::uint8_t* data)
+{
+    return static_cast<std::uint32_t>(data[0]) |
+           (static_cast<std::uint32_t>(data[1]) << 8) |
+           (static_cast<std::uint32_t>(data[2]) << 16) |
+           (static_cast<std::uint32_t>(data[3]) << 24);
+}
+
+void write_module(const fs::path& directory, const std::string& name,
+                  const std::vector<std::uint8_t>& bytes)
+{
+    fs::create_directories(directory);
+    std::ofstream output(directory / (name + ".snr"), std::ios::binary | std::ios::trunc);
+    if (!output || !output.write(reinterpret_cast<const char*>(bytes.data()),
+                                 static_cast<std::streamsize>(bytes.size())))
+        throw std::runtime_error("cannot write module " + name);
+}
+
+bool extract_modules(ps2ctl::c_disc_image& image, const std::vector<ps2ctl::s_disc_file>& files,
+                     const fs::path& directory)
+{
+    std::error_code ec;
+    fs::remove_all(directory, ec);
+    fs::create_directories(directory);
+    std::size_t count = 0;
+    for (const ps2ctl::s_disc_file& file : files)
+    {
+        if (file.m_size < 8 || file.m_size > (64u << 20)) continue;
+        const auto header = image.read_range(file, 0, 8);
+        const std::string magic(header.begin(), header.begin() + 4);
+        std::string flattened = file.m_path;
+        std::replace(flattened.begin(), flattened.end(), '/', '_');
+        if (magic == "SNR2")
+        {
+            write_module(directory, flattened, image.read_range(file, 0, file.m_size));
+            ++count;
+        }
+        else if (magic == "xff2")
+        {
+            const auto extension = flattened.find_last_of('.');
+            if (extension != std::string::npos) flattened.resize(extension);
+            write_module(directory, flattened, image.read_range(file, 0, file.m_size));
+            ++count;
+        }
+        else if (magic == std::string("AFS\0", 4))
+        {
+            const std::uint32_t members = read_u32_le(header.data() + 4);
+            if (members > (file.m_size - 8) / 8) continue;
+            const auto table = image.read_range(file, 8, members * 8);
+            for (std::uint32_t i = 0; i < members; ++i)
+            {
+                const std::uint32_t offset = read_u32_le(table.data() + i * 8);
+                const std::uint32_t size = read_u32_le(table.data() + i * 8 + 4);
+                if (size < 4 || offset > file.m_size || size > file.m_size - offset) continue;
+                const auto signature = image.read_range(file, offset, 4);
+                if (std::string(signature.begin(), signature.end()) != "SNR2") continue;
+                const std::string name = flattened + "_" +
+                    (i < 10000 ? std::string(4 - std::to_string(i).size(), '0') : std::string()) +
+                    std::to_string(i);
+                write_module(directory, name, image.read_range(file, offset, size));
+                ++count;
+            }
+        }
+    }
+    if (count == 0)
+    {
+        fs::remove_all(directory, ec);
+        return false;
+    }
+    std::cout << "Extracted " << count << " relocatable modules\n";
+    return true;
+}
+
+int translate_game(const fs::path& elf, const fs::path& entries, const fs::path& generated,
+                   const fs::path& modules, const std::vector<fs::path>& programs)
 {
     const fs::path recompiler = g_root / "build" / "tools" / ("eerecomp" + executable_suffix());
-    return run_process({recompiler.string(), elf.string(), "--entries", entries.string(),
-                        "--out", generated.string()});
+    std::vector<std::string> arguments{recompiler.string(), elf.string(), "--entries", entries.string()};
+    if (fs::is_directory(modules))
+    {
+        arguments.emplace_back("--modules");
+        arguments.push_back(modules.string());
+    }
+    for (const fs::path& program : programs)
+    {
+        arguments.emplace_back("--program");
+        arguments.push_back(program.string());
+    }
+    arguments.emplace_back("--out");
+    arguments.push_back(generated.string());
+    return run_process(arguments);
+}
+
+void copy_snapshot(const fs::path& source, const fs::path& destination)
+{
+    const std::string extension = lowercase(source.extension().string());
+    if (extension != ".gz")
+    {
+        fs::copy_file(source, destination, fs::copy_options::overwrite_existing);
+        return;
+    }
+#ifdef PS2CTL_HAS_ZLIB
+    gzFile input = gzopen(source.string().c_str(), "rb");
+    if (!input) throw std::runtime_error("cannot open compressed snapshot: " + source.string());
+    std::ofstream output(destination, std::ios::binary | std::ios::trunc);
+    if (!output)
+    {
+        gzclose(input);
+        throw std::runtime_error("cannot create snapshot: " + destination.string());
+    }
+    std::array<char, 1u << 16> buffer{};
+    int count = 0;
+    while ((count = gzread(input, buffer.data(), static_cast<unsigned>(buffer.size()))) > 0)
+    {
+        output.write(buffer.data(), count);
+        if (!output)
+        {
+            gzclose(input);
+            throw std::runtime_error("cannot write decompressed snapshot");
+        }
+    }
+    const int result = gzclose(input);
+    if (count < 0 || result != Z_OK) throw std::runtime_error("snapshot decompression failed");
+#else
+    throw std::runtime_error("this build has no zlib support for .gz snapshots");
+#endif
 }
 
 int build_browser(const std::string& name, const fs::path& elf, const fs::path& generated,
@@ -456,7 +596,8 @@ int port_game(int argc, char** argv)
     if (argc < 4)
     {
         std::cerr << "Usage: ps2ctl port <name> <disc-image> [options]\n"
-                     "Options: --frames N, --no-explore, --native-only, --quick,\n"
+                     "Options: --frames N, --rounds N, --press F:BUTTON, --state FILE,\n"
+                     "         --no-explore, --native-only, --quick,\n"
                      "         --pnach FILE, --pnach-section NAME\n";
         return 2;
     }
@@ -471,6 +612,9 @@ int port_game(int argc, char** argv)
     bool explore = true;
     bool quick = false;
     std::uint64_t frames = 3600;
+    unsigned rounds = 8;
+    std::vector<std::string> presses;
+    std::optional<fs::path> snapshot;
     std::vector<fs::path> pnach_files;
     std::vector<std::string> pnach_sections;
     for (int i = 4; i < argc; ++i)
@@ -480,6 +624,9 @@ int port_game(int argc, char** argv)
         else if (option == "--no-explore") explore = false;
         else if (option == "--quick") quick = true;
         else if (option == "--frames" && i + 1 < argc) frames = std::strtoull(argv[++i], nullptr, 10);
+        else if (option == "--rounds" && i + 1 < argc) rounds = static_cast<unsigned>(std::strtoul(argv[++i], nullptr, 10));
+        else if (option == "--press" && i + 1 < argc) presses.emplace_back(argv[++i]);
+        else if (option == "--state" && i + 1 < argc) snapshot = fs::absolute(argv[++i]);
         else if (option == "--pnach" && i + 1 < argc) pnach_files.emplace_back(fs::absolute(argv[++i]));
         else if (option == "--pnach-section" && i + 1 < argc) pnach_sections.emplace_back(argv[++i]);
         else
@@ -487,6 +634,17 @@ int port_game(int argc, char** argv)
             std::cerr << "Unsupported or incomplete port option: " << option << '\n';
             return 2;
         }
+    }
+    if (frames == 0 || rounds == 0 || rounds > 64)
+    {
+        std::cerr << "Exploration frames must be nonzero and rounds must be from 1 to 64.\n";
+        return 2;
+    }
+    if (presses.empty())
+    {
+        presses.emplace_back("300:start");
+        for (std::uint64_t at = 600; at < frames; at += 300)
+            presses.push_back(std::to_string(at) + ":cross");
     }
     try
     {
@@ -504,6 +662,7 @@ int port_game(int argc, char** argv)
         fs::create_directories(generated);
         ps2ctl::make_iso(source, iso);
         ps2ctl::c_disc_image image(iso);
+        const std::vector<ps2ctl::s_disc_file> disc_files = image.files();
         const auto system_cnf = image.find("SYSTEM.CNF");
         if (!system_cnf) throw std::runtime_error("disc image has no SYSTEM.CNF");
         image.extract(*system_cnf, disc_root / "SYSTEM.CNF");
@@ -513,7 +672,7 @@ int port_game(int argc, char** argv)
         const fs::path boot_elf_path = disc_root / fs::path(boot_guest).filename();
         image.extract(*boot_record, boot_elf_path);
         fs::path elf = boot_elf_path;
-        for (const ps2ctl::s_disc_file& file : image.files())
+        for (const ps2ctl::s_disc_file& file : disc_files)
         {
             const std::string filename = lowercase(fs::path(file.m_path).filename().string());
             if (filename != "core.gt3" && filename != "core.gt4") continue;
@@ -545,9 +704,35 @@ int port_game(int argc, char** argv)
         if (!boot_output) throw std::runtime_error("cannot write boot argument file");
         if (!fs::exists(entries)) std::ofstream(entries).close();
 
+        const std::vector<std::uint8_t> elf_bytes = read_file(elf);
+        std::string elf_text(elf_bytes.begin(), elf_bytes.end());
+        const std::string elf_text_lower = lowercase(elf_text);
+        const fs::path modules = game / "modules";
+        if (elf_text.find("SNR2") != std::string::npos || elf_text.find("xff2") != std::string::npos)
+        {
+            extract_modules(image, disc_files, modules);
+        }
+        else
+        {
+            std::error_code ec;
+            fs::remove_all(modules, ec);
+        }
+        std::vector<fs::path> programs;
+        for (const ps2ctl::s_disc_file& file : disc_files)
+        {
+            const std::string filename = fs::path(file.m_path).filename().string();
+            if (lowercase(fs::path(filename).extension().string()) != ".elf" ||
+                lowercase(filename) == lowercase(boot_guest)) continue;
+            if (elf_text_lower.find(lowercase(filename)) == std::string::npos) continue;
+            const fs::path program = disc_root / file.m_path;
+            image.extract(file, program);
+            programs.push_back(program);
+            std::cout << "Found secondary executable " << file.m_path << '\n';
+        }
+
         std::cout << "Preparing " << name << " from " << source.filename().string() << '\n';
         if (build_tools() != 0) return 1;
-        if (translate_game(elf, entries, generated) != 0) return 1;
+        if (translate_game(elf, entries, generated, modules, programs) != 0) return 1;
         if (build_native(name, generated, quick) != 0) return 1;
 
         if (explore)
@@ -556,20 +741,42 @@ int port_game(int argc, char** argv)
             const fs::path runner = g_root / "build" / ("native-" + name) / ("ps2run" + executable_suffix());
             const fs::path misses = game / "misses.txt";
             const fs::path memory_card = game / "explore.ps2";
-            for (unsigned round = 0; round < 8; ++round)
+            const fs::path start_state = game / "explore-start.state";
+            fs::path snapshot_card;
+            if (snapshot)
+            {
+                if (!fs::is_regular_file(*snapshot))
+                    throw std::runtime_error("snapshot does not exist: " + snapshot->string());
+                copy_snapshot(*snapshot, start_state);
+                snapshot_card = *snapshot;
+                if (lowercase(snapshot_card.extension().string()) == ".gz") snapshot_card.replace_extension();
+                if (lowercase(snapshot_card.extension().string()) == ".state") snapshot_card.replace_extension(".ps2");
+                else snapshot_card += ".ps2";
+            }
+            for (unsigned round = 0; round < rounds; ++round)
             {
                 std::error_code ec;
                 fs::remove(misses, ec);
+                fs::remove(memory_card, ec);
+                fs::remove(game / "explore_ram.bin", ec);
+                if (snapshot && fs::is_regular_file(snapshot_card))
+                    fs::copy_file(snapshot_card, memory_card, fs::copy_options::overwrite_existing);
                 const std::map<std::string, std::string> environment{
                     {"PS2_DUMP", (game / "explore_ram.bin").string()},
                     {"PS2_GPU_LOW_POWER", "1"}, {"PS2_VU_RECORD", vu1.string()}};
                 std::vector<std::string> run{runner.string(), elf.string(), "--disc", iso.string(),
                     "--misses", misses.string(), "--memcard", memory_card.string(), "--frames",
-                    std::to_string(frames), "--press", "300:start"};
-                for (std::uint64_t at = 600; at < frames; at += 300)
+                    std::to_string(frames), "--frames-dir", (game / "shots").string(),
+                    "--frame-every", "300"};
+                if (snapshot)
+                {
+                    run.emplace_back("--load-state");
+                    run.push_back(start_state.string());
+                }
+                for (const std::string& press : presses)
                 {
                     run.emplace_back("--press");
-                    run.push_back(std::to_string(at) + ":cross");
+                    run.push_back(press);
                 }
                 if (run_with_environment(run, environment) != 0)
                     std::cerr << "Exploration run stopped early; keeping discoveries collected so far.\n";
@@ -586,8 +793,11 @@ int port_game(int argc, char** argv)
                 for (const std::string& token : added) append << token << '\n';
                 append.close();
                 std::cout << "Discovery round " << (round + 1) << ": " << added.size() << " new entry points\n";
-                if (translate_game(elf, entries, generated) != 0 || build_native(name, generated, quick) != 0) return 1;
+                if (translate_game(elf, entries, generated, modules, programs) != 0 ||
+                    build_native(name, generated, quick) != 0) return 1;
             }
+            std::error_code ec;
+            fs::remove(start_state, ec);
             const fs::path vu_recompiler = g_root / "build" / "tools" / ("vurecomp" + executable_suffix());
             bool has_programs = false;
             for (const auto& entry : fs::directory_iterator(vu1))

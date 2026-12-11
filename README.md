@@ -68,10 +68,10 @@ start its browser build, or rebuild either target. The browser action starts
 the isolated local server and opens the page. The launcher asks for an optional
 PCSX2 PNACH file and enabled section while adding a game. For automation or
 more control, `ps2ctl help` lists the direct commands; `ps2ctl port` accepts
-`--frames`, `--no-explore`, `--native-only`, `--quick`, `--pnach`, and
-`--pnach-section`.
+`--frames`, `--rounds`, repeatable `--press`, `--state`, `--no-explore`,
+`--native-only`, `--quick`, repeatable `--pnach`, and `--pnach-section`.
 
-`ps2ctl port` reads the boot program from the disc's `SYSTEM.CNF`, translates it to C++, explores the game in the native runner to discover code reached through pointers, compiles the recorded vector-unit programs and builds the native and browser versions. Raw CD sectors are converted into ISO sectors automatically. The builds go into `build/web-mygame` and `build/native-mygame`.
+`ps2ctl port` reads the boot program from the disc's `SYSTEM.CNF`, extracts relocatable modules and referenced secondary executables, translates the code to C++, and explores the game in the native runner to discover code reached through pointers. Exploration also compiles recorded vector-unit programs, saves screenshots, and can start from a raw or gzip-compressed snapshot. Raw CD sectors are converted into ISO sectors automatically. The builds go into `build/web-mygame` and `build/native-mygame`.
 
 The exploring runs press start and then cross every five seconds, and put an empty memory card in slot 1. `--frames 900` sets how long each run lasts. `ps2ctl build mygame` rebuilds the browser version; `ps2ctl build mygame --native` rebuilds the native version.
 
@@ -79,7 +79,7 @@ Playing finds what those runs missed. Code the translation lacks runs in an inte
 
 The native runtime accepts the selected patch list at boot or every frame. PNACH patches that modify executable bytes are applied before translation; other patches are recorded for the runtime.
 
-A game may also rewrite its own code: its executable declares an executable segment with no file contents and unpacks a different image into it as the game goes, the way Kingdom Hearts II swaps the module running its boot and menus. No single translation of such a segment can be right, so the exploring runs capture each image the game puts there, translate one per distinct code, and the runtime serves a call into the window from the image whose code is actually in place, checking it word by word. Data in the window the game rewrites freely never matches wrong, and a recapture of a known image folds into the image of the same code.
+A game may also rewrite its own code: its executable declares an executable segment with no file contents and unpacks a different image into it as the game goes, the way Kingdom Hearts II swaps the module running its boot and menus. No single translation of such a segment can be right, so the exploring runs capture each image the game puts there, translate one per distinct code, and the runtime serves a call into the window from the image whose code is actually in place, checking it word by word. Data in the window the game rewrites freely never matches wrong, and a recapture of a known image folds into the image of the same code. The old pipeline handles these overlays; capture and template generation are still being migrated into the native workbench.
 
 Some games boot a small program that plays the intros and then starts the real game from another executable on the disc with `LoadExecPS2`. The original porting pipeline translates every executable on the disc that the boot program names, and the runtime switches to the right translation when the game asks for it. The current native workbench migration is still filling in this and code-overlay capture support.
 
