@@ -15,7 +15,6 @@
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <thread>
 #include <vector>
 
 #ifdef PS2CTL_HAS_ZLIB
@@ -320,10 +319,7 @@ void open_browser(const std::string& url)
     const std::vector<std::string> command{"xdg-open", url};
 #endif
     if (!find_program(command.front())) return;
-    std::thread([command]
-    {
-        static_cast<void>(run_process(command));
-    }).detach();
+    static_cast<void>(run_process(command));
 }
 
 int build_tools()
