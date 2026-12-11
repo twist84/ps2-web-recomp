@@ -132,6 +132,21 @@ Native play and the browser server save newly encountered VU1 programs in `games
 
 Playing finds what those runs missed. Code the translation lacks runs in an interpreter instead of stopping the game, and vector-unit programs the build lacks are compiled on the fly in the page and interpreted natively. `ps2ctl serve mygame` keeps discoveries from the browser for the next `ps2ctl port mygame "My Game.iso" --no-explore` run. Use `--host 0.0.0.0` to serve on all IPv4 interfaces or `--record DIR` to store discovered VU1 programs elsewhere.
 
+### Changing PCSX2 patches
+
+In the Windows library, choose **Patches**, browse to a PNACH file and select a section. **Apply and play** retranslates from the original cached ELF, rebuilds the native game and starts a fresh session. **Disable patches** restores the unmodified game and keeps the PNACH copy available for later use. Neither action copies the ISO or runs discovery. Do not load a save state made with a different code patch.
+
+The launcher supports one named section at a time plus ungrouped writes. The CLI accepts repeated `--section` options for compatible groups. Use the section names printed by `list`.
+
+```text
+ps2ctl patches mygame list "myfile.pnach"
+ps2ctl patches mygame apply "myfile.pnach" --section "My section"
+ps2ctl run mygame
+ps2ctl patches mygame clear
+```
+
+A single selected source is saved locally as `games/mygame/patch-source.pnach`. Native display follows a supported `gsaspectratio` setting (4:3, 16:9, 21:9 or 32:9). Browser builds use their own display controls. Rebuild the browser version after a change or use **Browser** in the launcher.
+
 The native runtime accepts the selected patch list at boot or every frame. PNACH patches that modify executable bytes are applied before translation; other patches are recorded for the runtime.
 
 A game may also rewrite its own code: its executable declares an executable segment with no file contents and unpacks a different image into it as the game goes, the way Kingdom Hearts II swaps the module running its boot and menus. No single translation of such a segment can be right, so each distinct image needs its own translated module, and the runtime selects the matching image by checking its code. `ps2ctl port` scans AFS archives for overlay images, captures active images from exploration dumps, seeds their functions, and retranslates when it finds new images. The `windows` commands also expose those operations directly for manual analysis.

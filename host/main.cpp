@@ -27,7 +27,7 @@ int usage() {
                  "              [--disc image.iso] [--memcard card.ps2] [--pal | --ntsc] [--trace-syscalls] [--trace-io] [--trace-threads]\n"
                  "              [--trace-iop] [--trace-iop-hle] [--frames-dir dir] [--frame-every n]\n"
                  "              [--press frame:button[+button][:frames]]... [--window] [--fullscreen]\n"
-                 "              [--save-state frame:file] [--load-state file] [--widescreen] [--patches file]\n"
+                 "              [--save-state frame:file] [--load-state file] [--widescreen] [--aspect 4:3|16:9|21:9|32:9] [--patches file]\n"
                  "with --load-state, the frames of --frames, --press, --axis and --save-state count on from the snapshot's\n");
     return 2;
 }
@@ -88,6 +88,13 @@ int main(int argc, char **argv) {
         else if (a == "--misses" && i + 1 < argc) ps2::g_options.misses_path = argv[++i];
         else if (a == "--trace-syscalls") ps2::g_options.trace_syscalls = true;
         else if (a == "--widescreen") ps2::g_options.widescreen = true;
+        else if (a == "--aspect" && i + 1 < argc)
+        {
+            const std::string ratio = argv[++i];
+            if (ratio != "4:3" && ratio != "16:9" && ratio != "21:9" && ratio != "32:9") return usage();
+            ps2::g_options.widescreen = ratio != "4:3";
+            ps2::g_options.wide_units = ratio == "32:9" ? 32 : ratio == "21:9" ? 21 : 16;
+        }
         else if (a == "--patches" && i + 1 < argc) {
             if (!ps2::load_patches(argv[++i])) return usage();
         }

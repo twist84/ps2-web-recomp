@@ -42,6 +42,11 @@ struct Options {
     bool trace_threads = false;
     bool pal = true;
     bool widescreen = false;
+    int wide_units = 16;
+    float display_aspect() const
+    {
+        return widescreen ? static_cast<float>(wide_units) / 9.0f : 4.0f / 3.0f;
+    }
     bool rate_forced = false;
     std::uint64_t max_frames = 0;
     std::string misses_path;

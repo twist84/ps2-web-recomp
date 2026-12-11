@@ -4,6 +4,8 @@
 #include <commdlg.h>
 #include <shellapi.h>
 
+#include "patches.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -23,11 +25,12 @@ const fs::path recent = preferences / "last-game.txt";
 constexpr COLORREF background = RGB(15, 19, 29), panel = RGB(24, 30, 44), field = RGB(35, 43, 61);
 constexpr COLORREF ink = RGB(241, 245, 255), muted = RGB(162, 178, 204), mint = RGB(98, 235, 204);
 constexpr int width = 940, height = 624;
-enum e_page { library, add_game, settings };
+enum e_page { library, add_game, settings, patch_page };
 enum e_id
 {
-    home = 100, add, setup, games, play, web, rebuild, folder, fullscreen,
-    game_name, image_path, image_pick, patch_path, patch_pick, import_game,
+    home = 100, add, setup, games, play, web, rebuild, folder, patches, fullscreen,
+    game_name, image_path, image_pick, patch_path, patch_pick, import_section, import_game,
+    profile_path, profile_pick, profile_section, profile_apply, profile_play, profile_clear,
     llvm_path, llvm_pick, install, install_web, log_view, log_open, stop, last
 };
 
@@ -38,6 +41,7 @@ HBRUSH field_brush;
 e_page page = library;
 fs::path cli, log_path;
 std::wstring selected, status = L"Ready", compiled;
+std::wstring active_patch;
 strings queue_next;
 HANDLE process_handle = nullptr, log_handle = INVALID_HANDLE_VALUE;
 bool serving = false, failed = false;
@@ -98,7 +102,7 @@ void draw_item(const DRAWITEMSTRUCT& item)
     const int id = static_cast<int>(item.CtlID);
     const bool list = id == games;
     const bool active = list ? (item.itemState & ODS_SELECTED) != 0 :
-        (id == home + static_cast<int>(page) || id == play || id == import_game || id == install);
+        ((page != patch_page && id == home + static_cast<int>(page)) || id == profile_play || id == play || id == import_game || id == install);
     const bool disabled = (item.itemState & ODS_DISABLED) != 0;
     HDC dc = item.hDC;
     RECT r = item.rcItem;
@@ -161,7 +165,17 @@ void paint(HDC dc)
         label(dc, L"Letters, numbers, underscores and hyphens", 530, 138, 390, 28, small_font, muted);
         label(dc, L"Disc image", 27, 192, 190, 28, bold, muted);
         label(dc, L"PNACH (optional)", 27, 246, 190, 28, bold, muted);
-        label(dc, L"Imports the disc, discovers code and builds the native version.", 27, 326, 630, 40, normal, muted);
+        label(dc, L"Section", 27, 300, 180, 30, bold, muted);
+    }
+    else if (page == patch_page)
+    {
+        label(dc, L"Patches    /    " + selected, 26, 78, 885, 46, title, ink);
+        label(dc, L"Active", 27, 137, 160, 28, bold, muted);
+        label(dc, active_patch, 212, 137, 680, 28, normal, mint);
+        label(dc, L"PNACH file", 27, 183, 160, 30, bold, muted);
+        label(dc, L"Section", 27, 235, 160, 30, bold, muted);
+        label(dc, L"Apply rebuilds the native game from the original executable. Start a fresh session after changing modes.",
+              27, 281, 890, 28, small_font, muted);
     }
     else
     {
@@ -179,6 +193,7 @@ void refresh()
     {
         const bool visible = id <= setup || (page == library && id >= games && id <= fullscreen) ||
             (page == add_game && id >= game_name && id <= import_game) ||
+            (page == patch_page && id >= profile_path && id <= profile_clear) ||
             (page == settings && id >= llvm_path && id <= install_web) ||
             id == log_view || id == log_open || (id == stop && serving);
         ShowWindow(controls[id], visible ? SW_SHOW : SW_HIDE);
@@ -359,6 +374,8 @@ void start(const strings& args)
     refresh();
 }
 
+void show_patches();
+
 void poll()
 {
     if (!process_handle) return;
@@ -392,6 +409,79 @@ void poll()
     }
     status = L"Ready";
     load_library();
+    if (page == patch_page) show_patches();
+}
+
+std::wstring from_utf8(const std::string& text)
+{
+    if (text.empty()) return {};
+    std::wstring result(text.size(), 0);
+    result.resize(MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                                       result.data(), static_cast<int>(result.size())));
+    return result;
+}
+
+void load_sections(int path_id, int combo_id, const std::string& active = {})
+{
+    const auto combo = controls[combo_id];
+    SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+    if (value(path_id).empty()) return;
+    try
+    {
+        const auto parsed = ps2ctl::read_pnach({fs::path(value(path_id))}, {});
+        int choice = -1;
+        if (!parsed.m_patches.empty())
+        {
+            SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Ungrouped writes only"));
+            choice = 0;
+        }
+        for (const auto& section : parsed.m_sections)
+        {
+            const auto index = SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(from_utf8(section).c_str()));
+            SendMessageW(combo, CB_SETITEMDATA, index, 1);
+            if (section == active) choice = static_cast<int>(index);
+        }
+        if (choice < 0 && SendMessageW(combo, CB_GETCOUNT, 0, 0) == 1) choice = 0;
+        SendMessageW(combo, CB_SETCURSEL, choice, 0);
+        failed = false;
+        status = choice < 0 ? L"Select one patch section." : L"Ready";
+        refresh();
+    }
+    catch (const std::exception& e)
+    {
+        error(from_utf8(e.what()));
+    }
+}
+
+bool append_section(strings& args, int id, const wchar_t* option)
+{
+    const auto index = SendMessageW(controls[id], CB_GETCURSEL, 0, 0);
+    if (index == CB_ERR)
+    {
+        error(L"Choose a supported PNACH section first.");
+        return false;
+    }
+    if (SendMessageW(controls[id], CB_GETITEMDATA, index, 0) == 1)
+    {
+        args.insert(args.end(), {option, value(id)});
+    }
+    return true;
+}
+
+void show_patches()
+{
+    page = patch_page;
+    const auto game = root / "games" / selected;
+    const auto source = game / "patch-source.pnach";
+    set(profile_path, fs::is_regular_file(source) ? source.wstring() : L"");
+    std::ifstream selection(game / "patch-selection.txt");
+    std::string aspect, section;
+    std::getline(selection, aspect);
+    std::getline(selection, section);
+    active_patch = fs::exists(game / "patch-pending") ? L"Rebuild incomplete" :
+        !fs::exists(game / "patches.txt") ? L"Off" : section.empty() ? L"Custom writes" : from_utf8(section);
+    load_sections(profile_path, profile_section, section);
+    refresh();
 }
 
 void action(int id)
@@ -420,8 +510,29 @@ void action(int id)
     case image_pick:
         browse(image_path, L"Disc images and archives\0*.iso;*.bin;*.img;*.cue;*.zip;*.7z\0\0");
         break;
+    case patches:
+        show_patches();
+        break;
+    case profile_pick:
+        browse(profile_path, L"PCSX2 patches\0*.pnach\0\0");
+        load_sections(profile_path, profile_section);
+        break;
+    case profile_apply:
+    case profile_play:
+    {
+        if (value(profile_path).empty()) return error(L"Choose a PNACH file first.");
+        strings args{L"patches", selected, L"apply", value(profile_path)};
+        if (!append_section(args, profile_section, L"--section")) return;
+        if (id == profile_play) queue_next = {L"run", selected};
+        start(args);
+        break;
+    }
+    case profile_clear:
+        start({L"patches", selected, L"clear"});
+        break;
     case patch_pick:
         browse(patch_path, L"PCSX2 patches\0*.pnach\0\0");
+        load_sections(patch_path, import_section);
         break;
     case llvm_pick:
         browse(llvm_path, L"LLVM compiler\0clang-cl.exe\0\0");
@@ -448,7 +559,11 @@ void action(int id)
             MessageBoxW(window_handle, L"Reimport this existing profile? Its disc and patches may be replaced.",
                         L"Confirm import", MB_OKCANCEL | MB_ICONWARNING) != IDOK) return;
         strings args{L"port", name, value(image_path), L"--native-only"};
-        if (!value(patch_path).empty()) args.insert(args.end(), {L"--pnach", value(patch_path)});
+        if (!value(patch_path).empty())
+        {
+            args.insert(args.end(), {L"--pnach", value(patch_path)});
+            if (!append_section(args, import_section, L"--pnach-section")) return;
+        }
         queue_next = {L"run", name};
         start(args);
         break;
@@ -498,17 +613,26 @@ void initialize()
     control(games, L"LISTBOX", L"", LBS_NOTIFY | LBS_SORT | LBS_HASSTRINGS | LBS_OWNERDRAWFIXED |
             LBS_NOINTEGRALHEIGHT | WS_VSCROLL, 26, 116, 224, 240, normal);
     SendMessageW(controls[games], LB_SETITEMHEIGHT, 0, px(40));
-    button(play, L"Play", 272, 301, 176, 52);
-    button(fullscreen, L"Fullscreen", 458, 301, 130, 52);
-    button(web, L"Browser", 598, 301, 102, 52);
-    button(rebuild, L"Rebuild", 710, 301, 98, 52);
-    button(folder, L"Folder", 818, 301, 96, 52);
+    button(play, L"Play", 272, 301, 118, 52);
+    button(fullscreen, L"Fullscreen", 398, 301, 110, 52);
+    button(patches, L"Patches", 516, 301, 100, 52);
+    button(web, L"Browser", 624, 301, 94, 52);
+    button(rebuild, L"Rebuild", 726, 301, 92, 52);
+    button(folder, L"Folder", 826, 301, 88, 52);
     edit(game_name, 212, 138, 302);
     edit(image_path, 212, 192, 574);
     button(image_pick, L"Browse...", 798, 187, 116);
     edit(patch_path, 212, 246, 574);
     button(patch_pick, L"Browse...", 798, 241, 116);
-    button(import_game, L"Import and play", 698, 320, 216, 50);
+    control(import_section, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 212, 300, 455, 200, normal);
+    button(import_game, L"Import and play", 698, 300, 216, 50);
+    edit(profile_path, 212, 183, 574);
+    SendMessageW(controls[profile_path], EM_SETREADONLY, TRUE, 0);
+    button(profile_pick, L"Browse...", 798, 178, 116);
+    control(profile_section, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 212, 235, 702, 220, normal);
+    button(profile_clear, L"Disable patches", 27, 327, 180, 46);
+    button(profile_apply, L"Apply", 578, 327, 125, 46);
+    button(profile_play, L"Apply and play", 715, 327, 199, 46);
     edit(llvm_path, 212, 148, 574);
     button(llvm_pick, L"Browse...", 798, 143, 116);
     button(install, L"Set up native", 26, 296, 202, 50);
@@ -539,7 +663,15 @@ LRESULT CALLBACK window_proc(HWND handle, UINT message, WPARAM w, LPARAM l)
         initialize();
         return 0;
     case WM_COMMAND:
-        if (LOWORD(w) == games)
+        if (LOWORD(w) == patch_path && HIWORD(w) == EN_CHANGE)
+        {
+            SendMessageW(controls[import_section], CB_RESETCONTENT, 0, 0);
+        }
+        else if (LOWORD(w) == patch_path && HIWORD(w) == EN_KILLFOCUS)
+        {
+            load_sections(patch_path, import_section);
+        }
+        else if (LOWORD(w) == games)
         {
             if (HIWORD(w) == LBN_SELCHANGE) select_game();
             else if (HIWORD(w) == LBN_DBLCLK) action(play);

@@ -271,12 +271,13 @@ s_patch_result read_pnach(const std::vector<std::filesystem::path>& files,
                           const std::vector<std::string>& selected_sections)
 {
     const std::set<std::string> wanted(selected_sections.begin(), selected_sections.end());
-    s_patch_result result{{}, {}, 0};
+    s_patch_result result{};
     std::set<std::string> found_sections;
     for (const auto& path : files)
     {
         const auto contents = read_file(path, k_max_pnach_size);
         std::string text(contents.begin(), contents.end());
+        if (text.starts_with("\xef\xbb\xbf")) text.erase(0, 3);
         std::string section;
         std::size_t begin = 0;
         std::size_t number = 0;
@@ -291,10 +292,24 @@ s_patch_result read_pnach(const std::vector<std::filesystem::path>& files,
             if (line.size() >= 2 && line.front() == '[' && line.back() == ']')
             {
                 section = trim(std::string_view(line).substr(1, line.size() - 2));
+                if (!section.empty() && std::find(result.m_sections.begin(), result.m_sections.end(), section) == result.m_sections.end())
+                {
+                    result.m_sections.push_back(section);
+                }
                 if (wanted.contains(section)) found_sections.insert(section);
             }
             else if (section.empty() || wanted.contains(section))
             {
+                if (lower_ascii(line).starts_with("gsaspectratio="))
+                {
+                    const auto aspect = trim(line.substr(14));
+                    if (aspect == "4:3" || aspect == "16:9" || aspect == "21:9" || aspect == "32:9")
+                    {
+                        if (!result.m_aspect.empty() && result.m_aspect != aspect)
+                            throw std::runtime_error("select only one display aspect ratio");
+                        result.m_aspect = aspect;
+                    }
+                }
                 if (line.size() >= 6 && lower_ascii(line.substr(0, 6)) == "patch=")
                 {
                     const auto fields = split_fields(std::string_view(line).substr(6));
@@ -348,14 +363,40 @@ s_patch_result read_pnach(const std::vector<std::filesystem::path>& files,
     return result;
 }
 
-void apply_patches(const std::filesystem::path& input_elf,
+s_patch_result apply_patches(const std::filesystem::path& input_elf,
                    const std::filesystem::path& output_elf,
                    const std::filesystem::path& runtime_list,
                    const std::vector<std::filesystem::path>& files,
                    const std::vector<std::string>& selected_sections)
 {
     std::vector<std::uint8_t> elf = read_file(input_elf, k_max_elf_size);
-    const s_patch_result parsed = read_pnach(files, selected_sections);
+    auto parsed = read_pnach(files, selected_sections);
+    for (const auto& name : selected_sections)
+    {
+        if (std::find(parsed.m_sections.begin(), parsed.m_sections.end(), name) == parsed.m_sections.end())
+            throw std::runtime_error("unknown PNACH section: " + name);
+    }
+    if (parsed.m_patches.empty())
+    {
+        for (const auto& name : parsed.m_sections) std::cout << "  [" << name << "]\n";
+        for (const auto& skipped : parsed.m_skipped) std::cout << "Skipped " << skipped << '\n';
+        throw std::runtime_error("no supported writes selected. Select a PNACH section first.");
+    }
+    // Check byte overlaps, including differently sized writes, before opening either output.
+    if (parsed.m_selected_sections > 1)
+    {
+        std::map<std::uint32_t, std::uint8_t> writes;
+        for (const auto& patch : parsed.m_patches)
+        {
+            for (unsigned i = 0; i < patch.m_bytes; ++i)
+            {
+                const auto byte = static_cast<std::uint8_t>(patch.m_value >> (8 * i));
+                const auto [it, inserted] = writes.emplace(patch.m_address + i, byte);
+                if (!inserted && it->second != byte)
+                    throw std::runtime_error("conflicting PNACH writes. Select compatible sections.");
+            }
+        }
+    }
     std::uint32_t phoff = 0;
     std::uint16_t phentsize = 0, phnum = 0;
     const auto segments = load_segments(elf, phoff, phentsize, phnum);
@@ -386,6 +427,7 @@ void apply_patches(const std::filesystem::path& input_elf,
     std::cout << parsed.m_patches.size() << " patches, " << in_file << " in the executable, "
               << blocks.size() << " external code-cave segments\n";
     for (const std::string& skipped : parsed.m_skipped) std::cout << "Skipped " << skipped << '\n';
+    return parsed;
 }
 
 }

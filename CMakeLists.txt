@@ -39,7 +39,7 @@ if(NOT EMSCRIPTEN)
         target_link_libraries(ps2ctl PRIVATE ws2_32)
     endif()
     if(WIN32 AND MSVC)
-        add_executable(ps2launcher WIN32 host/launcher.cpp)
+        add_executable(ps2launcher WIN32 host/launcher.cpp host/patches.cpp)
         add_dependencies(ps2launcher ps2ctl)
         target_compile_definitions(ps2launcher PRIVATE UNICODE _UNICODE
             "PS2_SOURCE_DIR=\"${PS2_SOURCE_DIR_NORMALIZED}\""
@@ -194,7 +194,7 @@ if(PS2_GENERATED)
             -sEXPORTED_FUNCTIONS=_main,_ps2web_pad,_ps2web_pad_connected,_ps2web_resize,_ps2web_gpu_ms,_ps2web_frames,_ps2web_primitives,_ps2web_audio_ring,_ps2web_audio_queued_ms,_ps2web_idle_ms,_ps2web_vu_interpreted,_ps2web_quick_state,_ps2web_video_options,_ps2web_stream
             -sEXPORTED_RUNTIME_METHODS=callMain,addRunDependency,removeRunDependency,HEAPU8,ENV
             --shell-file ${CMAKE_SOURCE_DIR}/web/shell.html --preload-file ${PS2_WEB_ELF}@/game/core.elf)
-        set_target_properties(ps2web PROPERTIES SUFFIX ".html" LINK_DEPENDS ${CMAKE_SOURCE_DIR}/web/shell.html)
+        set_target_properties(ps2web PROPERTIES SUFFIX ".html" LINK_DEPENDS "${CMAKE_SOURCE_DIR}/web/shell.html;${PS2_WEB_ELF};${PS2_WEB_PATCHES};${PS2_WEB_BOOT_FILE}")
         return()
     endif()
 

@@ -86,6 +86,7 @@ void print_usage()
         "  capture-view <capture-dir>                  Generate a GS capture viewer\n"
         "  regress [record <game> [options] | game...] Record or replay native runs\n"
         "  bench <game> <state...> [options]            Measure native CPU/GPU performance\n"
+        "  patches <game> <list|apply|clear> ...      Manage installed game patches\n"
         "  pnach <crc|apply> ...                     Inspect or apply PCSX2 patches\n"
         "  templates build <game>                    Build MGS2/MGS3 code templates\n"
         "  help                                       Show this help\n\n"
@@ -1295,7 +1296,9 @@ int build_browser(const std::string& name, const fs::path& elf, const fs::path& 
     const auto environment = emsdk_environment(emsdk);
     c_environment_scope scope(environment);
     if (cmake_configure(build, options) != 0) return 1;
-    return cmake_build(build, {"ps2web"});
+    if (cmake_build(build, {"ps2web"}) != 0) return 1;
+    fs::remove(g_root / "games" / name / "web-patch-pending");
+    return 0;
 }
 
 #ifdef _WIN32
@@ -1495,7 +1498,7 @@ int setup_workbench(bool native_only, const std::optional<fs::path>& requested_l
     return build_tools(requested_llvm_root);
 }
 
-int port_game(int argc, char** argv)
+int port_game(int argc, char** argv, bool cached_only = false)
 {
     if (argc < 4)
     {
@@ -1587,7 +1590,7 @@ int port_game(int argc, char** argv)
             std::ifstream saved_source_file(cached_source_path);
             std::string saved_source;
             std::getline(saved_source_file, saved_source);
-            if (!saved_source_file || saved_source.empty() || saved_source == requested_source)
+            if (cached_only || !saved_source_file || saved_source.empty() || saved_source == requested_source)
             {
                 try
                 {
@@ -1602,6 +1605,8 @@ int port_game(int argc, char** argv)
                 }
             }
         }
+        if (cached_only && !reuse_disc)
+            throw std::runtime_error("incomplete cached import. Port the original disc before changing patches.");
         if (reuse_disc)
         {
             std::cout << "Reusing cached disc import from boot.txt...\n" << std::flush;
@@ -1640,28 +1645,78 @@ int port_game(int argc, char** argv)
                 break;
             }
         }
-        if (!pnach_files.empty())
+        if (reuse_disc && !cached_only && pnach_files.empty() && fs::is_regular_file(game / "patch-source.pnach") &&
+            fs::is_regular_file(game / "patch-selection.txt"))
         {
-            const fs::path patched_dir = game / "patched";
-            fs::create_directories(patched_dir);
-            const fs::path patched_elf = patched_dir / elf.filename();
-            ps2ctl::apply_patches(elf, patched_elf, game / "patches.txt", pnach_files, pnach_sections);
-            std::cout << "PCSX2 ELF CRC: " << std::hex << std::uppercase << ps2ctl::pnach_crc(elf)
-                      << std::dec << '\n';
-            elf = patched_elf;
+            pnach_files.push_back(game / "patch-source.pnach");
+            std::ifstream selection(game / "patch-selection.txt");
+            std::string aspect;
+            std::getline(selection, aspect);
+            for (std::string section; std::getline(selection, section);)
+            {
+                if (!section.empty()) pnach_sections.push_back(section);
+            }
         }
-        else
+        // Stage and validate the selection before replacing the active profile.
+        const bool changing = !pnach_files.empty() || fs::exists(game / "patched") ||
+                              fs::exists(game / "patches.txt") || cached_only;
+        if (changing)
         {
-            std::error_code ec;
-            fs::remove(game / "patches.txt", ec);
-            fs::remove_all(game / "patched", ec);
+            const c_temporary_directory staging(game / ".patch-work");
+            const auto work = staging.path();
+            if (!pnach_files.empty())
+            {
+                const auto crc = ps2ctl::pnach_crc(elf);
+                std::cout << "PCSX2 ELF CRC: " << std::hex << std::uppercase << crc << std::dec << '\n';
+                for (const auto& file : pnach_files)
+                {
+                    auto stem = file.stem().string();
+                    const auto split = stem.find_last_of('_');
+                    if (split != std::string::npos) stem.erase(0, split + 1);
+                    if (stem.size() >= 8 && (stem.size() == 8 || stem[8] == '(' || stem[8] == ' ') &&
+                        stem.find_first_not_of("0123456789abcdefABCDEF") >= 8 &&
+                        std::stoul(stem.substr(0, 8), nullptr, 16) != crc)
+                        throw std::runtime_error("PNACH filename CRC does not match the original ELF");
+                }
+                const auto result = ps2ctl::apply_patches(elf, work / "patched" / elf.filename(),
+                                                         work / "patches.txt", pnach_files, pnach_sections);
+                std::ofstream settings(work / "patch-selection.txt");
+                settings << result.m_aspect << '\n';
+                for (const auto& section : pnach_sections) settings << section << '\n';
+                settings.close();
+                if (!settings) throw std::runtime_error("cannot save patch selection");
+                if (pnach_files.size() == 1)
+                {
+                    fs::copy_file(pnach_files.front(), work / "patch-source.pnach");
+                }
+            }
+            for (const auto* marker : {"patch-pending", "web-patch-pending"})
+            {
+                if (!std::ofstream(game / marker)) throw std::runtime_error("cannot mark pending patch rebuild");
+            }
+            fs::remove_all(game / "patched");
+            fs::remove(game / "patches.txt");
+            fs::remove(game / "patch-selection.txt");
+            if (!reuse_disc && pnach_files.empty()) fs::remove(game / "patch-source.pnach");
+            if (!pnach_files.empty())
+            {
+                fs::rename(work / "patched", game / "patched");
+                fs::rename(work / "patches.txt", game / "patches.txt");
+                fs::rename(work / "patch-selection.txt", game / "patch-selection.txt");
+                fs::remove(game / "patch-source.pnach");
+                if (pnach_files.size() == 1) fs::rename(work / "patch-source.pnach", game / "patch-source.pnach");
+                elf = game / "patched" / elf.filename();
+            }
         }
-        std::ofstream boot_output(game / "boot.txt", std::ios::trunc);
-        boot_output << "cdrom0:\\" << boot_guest << ";1\n";
-        if (!boot_output) throw std::runtime_error("cannot write boot argument file");
-        std::ofstream source_output(cached_source_path, std::ios::trunc);
-        source_output << requested_source << '\n';
-        if (!source_output) throw std::runtime_error("cannot write disc source marker");
+        if (!cached_only)
+        {
+            std::ofstream boot_output(game / "boot.txt", std::ios::trunc);
+            boot_output << "cdrom0:\\" << boot_guest << ";1\n";
+            if (!boot_output) throw std::runtime_error("cannot write boot argument file");
+            std::ofstream source_output(cached_source_path, std::ios::trunc);
+            source_output << requested_source << '\n';
+            if (!source_output) throw std::runtime_error("cannot write disc source marker");
+        }
         if (!fs::exists(entries)) std::ofstream(entries).close();
 
         const std::vector<std::uint8_t> elf_bytes = read_file(elf);
@@ -1844,6 +1899,7 @@ int port_game(int argc, char** argv)
             std::cout << "Building browser game...\n" << std::flush;
             if (build_browser(name, elf, generated, game / "boot.txt", game / "patches.txt") != 0) return 1;
         }
+        fs::remove(game / "patch-pending");
         if (build_native_target) std::cout << "Ready: ps2ctl run " << name << '\n';
         if (!native_only)
         {
@@ -2085,6 +2141,11 @@ int run_command(int argc, char** argv)
         std::cerr << "Missing game executable. Run: ps2ctl port " << name << " <disc-image> --native-only\n";
         return 2;
     }
+    if (fs::exists(game / "patch-pending"))
+    {
+        std::cerr << "Patch rebuild incomplete. Reapply the selection or use ps2ctl patches " << name << " clear.\n";
+        return 2;
+    }
     const bool no_build = argc > 3 && std::string_view(argv[3]) == "--no-build";
     const bool ready = native_runner_ready(build);
     if (!no_build)
@@ -2123,6 +2184,12 @@ int run_command(int argc, char** argv)
     {
         arguments.emplace_back("--patches");
         arguments.push_back(patches.string());
+        std::ifstream selection(game / "patch-selection.txt");
+        std::string aspect;
+        if (std::getline(selection, aspect) && !aspect.empty())
+        {
+            arguments.insert(arguments.end(), {"--aspect", aspect});
+        }
     }
     auto extra = tail_arguments(argc, argv, no_build ? 4 : 3);
     arguments.insert(arguments.end(), extra.begin(), extra.end());
@@ -2784,6 +2851,61 @@ int benchmark_command(int argc, char** argv)
     return failures ? 1 : 0;
 }
 
+int patches_command(int argc, char** argv)
+{
+    if (argc >= 4)
+    {
+        const std::string name = argv[2];
+        if (name.empty() || name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != std::string::npos)
+        {
+            std::cerr << "Invalid game name.\n";
+            return 2;
+        }
+        const auto game = g_root / "games" / name;
+        const std::string_view command(argv[3]);
+        if (command == "list" && argc <= 5)
+        {
+            try
+            {
+                const auto path = argc == 5 ? fs::absolute(unquote_path(argv[4])) : game / "patch-source.pnach";
+                const auto parsed = ps2ctl::read_pnach({path}, {});
+                std::cout << parsed.m_patches.size() << " ungrouped writes\n";
+                for (const auto& section : parsed.m_sections) std::cout << "[" << section << "]\n";
+                return 0;
+            }
+            catch (const std::exception& e)
+            {
+                std::cerr << e.what() << '\n';
+                return 1;
+            }
+        }
+        if ((command == "clear" && argc == 4) || (command == "apply" && argc >= 5))
+        {
+            std::vector<std::string> args{"ps2ctl", "port", name, (game / "disc.iso").string(), "--native-only", "--no-explore"};
+            if (command == "apply")
+            {
+                args.insert(args.end(), {"--pnach", argv[4]});
+                for (int i = 5; i < argc; i += 2)
+                {
+                    if (std::string_view(argv[i]) != "--section" || i + 1 >= argc)
+                    {
+                        std::cerr << "Expected --section NAME.\n";
+                        return 2;
+                    }
+                    args.insert(args.end(), {"--pnach-section", argv[i + 1]});
+                }
+            }
+            std::vector<char*> raw;
+            for (auto& arg : args) raw.push_back(arg.data());
+            return port_game(static_cast<int>(raw.size()), raw.data(), true);
+        }
+    }
+    std::cerr << "Usage: ps2ctl patches <game> list [file.pnach]\n"
+                 "       ps2ctl patches <game> apply <file.pnach> [--section NAME]...\n"
+                 "       ps2ctl patches <game> clear\n";
+    return 2;
+}
+
 int pnach_command(int argc, char** argv)
 {
     if (argc == 4 && std::string_view(argv[2]) == "crc")
@@ -2994,6 +3116,11 @@ int main_impl(int argc, char** argv)
         const fs::path build = custom ? custom_build : g_root / "build" / ("web-" + name);
         const fs::path disc = custom ? custom_disc : g_root / "games" / name / "disc.iso";
         const fs::path game = custom_game_given ? custom_game : custom ? fs::path{} : g_root / "games" / name;
+        if (!custom && (fs::exists(game / "web-patch-pending") || fs::exists(game / "patch-pending")))
+        {
+            std::cerr << "Finish the native patch update first, then run: ps2ctl build " << name << "\n";
+            return 2;
+        }
         if (!fs::is_regular_file(build / "ps2web.html") || !fs::is_regular_file(disc))
         {
             if (custom) std::cerr << "Custom web build or disc image does not exist.\n";
@@ -3056,10 +3183,8 @@ int main_impl(int argc, char** argv)
         }
     }
     if (command == "regress") return regression_command(argc, argv);
-    if (command == "pnach") return pnach_command(argc, argv);
+    if (command == "patches") return patches_command(argc, argv);
     if (command == "templates") return templates_command(argc, argv);
-    if (command == "disc") return disc_command(argc, argv);
-    if (command == "core") return core_command(argc, argv);
     if (command == "pnach") return pnach_command(argc, argv);
     std::cerr << "Unknown command: " << command << "\n\n";
     print_usage();
