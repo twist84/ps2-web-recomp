@@ -163,7 +163,7 @@ void c_disc_image::extract(const s_disc_file& entry, const std::filesystem::path
     if (!output) throw std::runtime_error("cannot create extracted file: " + destination.string());
     m_stream.clear();
     m_stream.seekg(static_cast<std::streamoff>(entry.m_offset), std::ios::beg);
-    std::array<char, 1u << 20> buffer{};
+    std::vector<char> buffer(1u << 20);
     std::uint32_t remaining = entry.m_size;
     while (remaining)
     {
