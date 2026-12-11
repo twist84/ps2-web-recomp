@@ -23,6 +23,7 @@
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 #include <windows.h>
 #else
 #include <sys/types.h>
@@ -36,6 +37,22 @@ namespace
 namespace fs = std::filesystem;
 
 const fs::path g_root = PS2_SOURCE_DIR;
+
+std::optional<std::string> environment_value(const char* name)
+{
+#ifdef _WIN32
+    char* value = nullptr;
+    std::size_t length = 0;
+    if (_dupenv_s(&value, &length, name) != 0 || !value) return std::nullopt;
+    std::string result(value);
+    std::free(value);
+    return result;
+#else
+    const char* value = std::getenv(name);
+    if (!value) return std::nullopt;
+    return std::string(value);
+#endif
+}
 
 void print_usage()
 {
@@ -75,9 +92,9 @@ std::string trim(std::string value)
 
 std::optional<fs::path> find_program(std::string_view name)
 {
-    const char* path_value = std::getenv("PATH");
+    const auto path_value = environment_value("PATH");
     if (!path_value) return std::nullopt;
-    const std::string paths(path_value);
+    const std::string& paths = *path_value;
 #ifdef _WIN32
     constexpr char separator = ';';
     constexpr std::string_view extensions[] = {".exe", ".cmd", ".bat", ""};
@@ -100,6 +117,16 @@ std::optional<fs::path> find_program(std::string_view name)
         begin = end + 1;
     }
     return std::nullopt;
+}
+
+bool has_cxx_compiler()
+{
+#ifdef _WIN32
+    return find_program("cl").has_value() || find_program("clang++").has_value() ||
+           find_program("c++").has_value();
+#else
+    return find_program("c++").has_value();
+#endif
 }
 
 #ifdef _WIN32
@@ -147,10 +174,24 @@ int run_process(const std::vector<std::string>& arguments)
 {
     if (arguments.empty()) return 2;
     std::wstring command;
-    for (const std::string& argument : arguments)
+    const std::string extension = lowercase(fs::path(arguments.front()).extension().string());
+    if (extension == ".bat" || extension == ".cmd")
     {
-        if (!command.empty()) command.push_back(L' ');
-        command += quote_windows_argument(widen(argument));
+        command = L"cmd.exe /d /s /c \"\"" + widen(arguments.front()) + L"\"";
+        for (std::size_t i = 1; i < arguments.size(); ++i)
+        {
+            command.push_back(L' ');
+            command += quote_windows_argument(widen(arguments[i]));
+        }
+        command.push_back(L'"');
+    }
+    else
+    {
+        for (const std::string& argument : arguments)
+        {
+            if (!command.empty()) command.push_back(L' ');
+            command += quote_windows_argument(widen(argument));
+        }
     }
     std::vector<wchar_t> mutable_command(command.begin(), command.end());
     mutable_command.push_back(L'\0');
@@ -251,8 +292,8 @@ public:
     {
         for (const auto& [name, value] : values)
         {
-            const char* old_value = std::getenv(name.c_str());
-            m_previous.emplace_back(name, old_value ? std::optional<std::string>(old_value) : std::nullopt);
+            const auto old_value = environment_value(name.c_str());
+            m_previous.emplace_back(name, old_value);
 #ifdef _WIN32
             _putenv_s(name.c_str(), value.c_str());
 #else
@@ -506,8 +547,8 @@ void copy_snapshot(const fs::path& source, const fs::path& destination)
 int build_browser(const std::string& name, const fs::path& elf, const fs::path& generated,
                   const fs::path& boot_file, const fs::path& patch_file)
 {
-    const char* configured = std::getenv("EMSDK");
-    const fs::path emsdk = configured ? fs::path(configured) : g_root / "tools" / "emsdk";
+    const auto configured = environment_value("EMSDK");
+    const fs::path emsdk = configured ? fs::path(*configured) : g_root / "tools" / "emsdk";
     const fs::path toolchain = emsdk / "upstream" / "emscripten" / "cmake" / "Modules" / "Platform" / "Emscripten.cmake";
     if (!fs::is_regular_file(toolchain))
     {
@@ -529,13 +570,13 @@ int build_browser(const std::string& name, const fs::path& elf, const fs::path& 
 
 int setup_workbench(bool native_only)
 {
-    if (!find_program("cmake") || !find_program("ninja") || !find_program("c++"))
+    if (!find_program("cmake") || !find_program("ninja") || !has_cxx_compiler())
     {
         std::cerr << "Install a C++ compiler, CMake and Ninja before setting up the workbench.\n";
         return 1;
     }
-    const char* configured = std::getenv("EMSDK");
-    const fs::path emsdk = configured ? fs::path(configured) : g_root / "tools" / "emsdk";
+    const auto configured = environment_value("EMSDK");
+    const fs::path emsdk = configured ? fs::path(*configured) : g_root / "tools" / "emsdk";
     const fs::path toolchain = emsdk / "upstream" / "emscripten" / "cmake" / "Modules" / "Platform" / "Emscripten.cmake";
     if (!native_only && !fs::is_regular_file(toolchain))
     {
@@ -544,7 +585,11 @@ int setup_workbench(bool native_only)
             std::cerr << "Git is needed to install Emscripten.\n";
             return 1;
         }
+#ifdef _WIN32
+        const fs::path manager = emsdk / "emsdk.bat";
+#else
         const fs::path manager = emsdk / "emsdk";
+#endif
         if (!fs::exists(manager))
         {
             fs::create_directories(emsdk.parent_path());
@@ -558,11 +603,19 @@ int setup_workbench(bool native_only)
     const fs::path wgpu = g_root / "third_party" / "wgpu-native";
     if (!fs::is_regular_file(wgpu / "lib" / "libwgpu_native.a"))
     {
+#ifdef _WIN32
+        if (!find_program("curl") || !find_program("tar"))
+        {
+            std::cerr << "curl and tar are required to install wgpu-native.\n";
+            return 1;
+        }
+#else
         if (!find_program("curl") || !find_program("unzip"))
         {
             std::cerr << "curl and unzip are required to install wgpu-native.\n";
             return 1;
         }
+#endif
 #if defined(_WIN32)
         const std::string platform = "windows";
 #elif defined(__APPLE__)
@@ -580,7 +633,11 @@ int setup_workbench(bool native_only)
         const std::string url = "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-" +
             platform + "-" + architecture + "-release.zip";
         if (run_process({"curl", "-L", "--fail", "-o", archive.string(), url}) != 0) return 1;
+#ifdef _WIN32
+        if (run_process({"tar", "-xf", archive.string(), "-C", wgpu.string()}) != 0) return 1;
+#else
         if (run_process({"unzip", "-o", "-q", archive.string(), "-d", wgpu.string()}) != 0) return 1;
+#endif
         std::error_code ec;
         fs::remove(archive, ec);
     }
@@ -961,7 +1018,7 @@ int doctor()
 {
     const struct s_requirement { const char* name; const char* label; } requirements[] =
     {
-        {"cmake", "CMake"}, {"ninja", "Ninja"}, {"c++", "C++ compiler"}
+        {"cmake", "CMake"}, {"ninja", "Ninja"}
     };
     bool missing = false;
     for (const auto& requirement : requirements)
@@ -970,13 +1027,16 @@ int doctor()
         std::cout << (found ? "[ok]   " : "[missing] ") << requirement.label << '\n';
         missing |= !found;
     }
+    const bool compiler_found = has_cxx_compiler();
+    std::cout << (compiler_found ? "[ok]   " : "[missing] ") << "C++ compiler\n";
+    missing |= !compiler_found;
 #ifdef PS2CTL_HAS_SDL
     std::cout << "[ok]   SDL2 window and audio support\n";
 #else
     std::cout << "[missing] SDL2 development files (native play unavailable)\n";
 #endif
-    const char* emsdk = std::getenv("EMSDK");
-    const fs::path toolchain = (emsdk ? fs::path(emsdk) : g_root / "tools" / "emsdk") /
+    const auto emsdk = environment_value("EMSDK");
+    const fs::path toolchain = (emsdk ? fs::path(*emsdk) : g_root / "tools" / "emsdk") /
         "upstream" / "emscripten" / "cmake" / "Modules" / "Platform" / "Emscripten.cmake";
     const bool has_emsdk = fs::is_regular_file(toolchain);
     std::cout << (has_emsdk ? "[ok]   " : "[missing] ") << "Emscripten SDK";
