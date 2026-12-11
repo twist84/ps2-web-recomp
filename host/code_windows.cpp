@@ -1,0 +1,338 @@
+#include "code_windows.hpp"
+
+#include "disc_image.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <fstream>
+#include <iomanip>
+#include <iterator>
+#include <iostream>
+#include <limits>
+#include <map>
+#include <optional>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace ps2ctl
+{
+namespace
+{
+
+constexpr std::uint32_t k_unit = 0x4000;
+constexpr std::uint32_t k_window_cap = 0x400000;
+constexpr std::uint32_t k_jr_ra = 0x03E00008;
+constexpr std::uint32_t k_overlay_header = 0x40;
+constexpr std::uint32_t k_min_image = 0x400;
+constexpr std::uint32_t k_max_archive = 64u << 20;
+
+struct s_window
+{
+    std::uint32_t m_base;
+    std::uint32_t m_size;
+};
+
+std::uint16_t read_u16(const std::vector<std::uint8_t>& data, std::size_t offset)
+{
+    if (offset + 2 > data.size()) throw std::runtime_error("truncated ELF program header table");
+    return static_cast<std::uint16_t>(data[offset]) |
+           static_cast<std::uint16_t>(static_cast<std::uint16_t>(data[offset + 1]) << 8);
+}
+
+std::uint32_t read_u32(const std::vector<std::uint8_t>& data, std::size_t offset)
+{
+    if (offset + 4 > data.size()) throw std::runtime_error("truncated code image");
+    return static_cast<std::uint32_t>(data[offset]) |
+           (static_cast<std::uint32_t>(data[offset + 1]) << 8) |
+           (static_cast<std::uint32_t>(data[offset + 2]) << 16) |
+           (static_cast<std::uint32_t>(data[offset + 3]) << 24);
+}
+
+std::vector<std::uint8_t> read_file(const std::filesystem::path& path)
+{
+    std::ifstream input(path, std::ios::binary);
+    if (!input) throw std::runtime_error("cannot open " + path.string());
+    input.seekg(0, std::ios::end);
+    const std::streamoff length = input.tellg();
+    if (length < 0 || static_cast<std::uint64_t>(length) > (512ull << 20))
+        throw std::runtime_error("file has an invalid size: " + path.string());
+    input.seekg(0, std::ios::beg);
+    return {std::istreambuf_iterator<char>(input), {}};
+}
+
+std::vector<s_window> read_extra_windows(const std::filesystem::path& path)
+{
+    std::vector<s_window> result;
+    if (path.empty()) return result;
+    std::ifstream input(path);
+    if (!input) throw std::runtime_error("cannot open extra window list: " + path.string());
+    for (std::string line; std::getline(input, line);)
+    {
+        const std::size_t comment = line.find('#');
+        if (comment != std::string::npos) line.resize(comment);
+        std::istringstream words(line);
+        std::string base_text, size_text, extra_text;
+        if (!(words >> base_text >> size_text)) continue;
+        if (words >> extra_text) throw std::runtime_error("extra window line has more than two values");
+        std::size_t consumed = 0;
+        const unsigned long base = std::stoul(base_text, &consumed, 16);
+        if (consumed != base_text.size() || base > 0xfffffffful)
+            throw std::runtime_error("invalid extra window base: " + base_text);
+        const unsigned long size = std::stoul(size_text, &consumed, 16);
+        if (consumed != size_text.size() || size == 0 || size > 0xfffffffful)
+            throw std::runtime_error("invalid extra window size: " + size_text);
+        result.push_back({static_cast<std::uint32_t>(base) & ~(k_unit - 1), static_cast<std::uint32_t>(size)});
+    }
+    return result;
+}
+
+std::vector<s_window> read_windows(const std::filesystem::path& elf,
+                                   const std::filesystem::path& extra)
+{
+    const auto data = read_file(elf);
+    if (data.size() < 52 || data[0] != 0x7f || data[1] != 'E' || data[2] != 'L' || data[3] != 'F' ||
+        data[4] != 1 || data[5] != 1)
+        throw std::runtime_error("not a little-endian ELF32 image: " + elf.string());
+    const std::uint32_t phoff = read_u32(data, 28);
+    const std::uint16_t phentsize = read_u16(data, 42);
+    const std::uint16_t phnum = read_u16(data, 44);
+    if (phentsize < 32 || static_cast<std::uint64_t>(phoff) +
+        static_cast<std::uint64_t>(phentsize) * phnum > data.size())
+        throw std::runtime_error("ELF program header table is out of bounds");
+    std::map<std::uint32_t, std::uint32_t> sizes;
+    for (std::uint16_t i = 0; i < phnum; ++i)
+    {
+        const std::size_t at = phoff + static_cast<std::size_t>(i) * phentsize;
+        const std::uint32_t type = read_u32(data, at);
+        const std::uint32_t address = read_u32(data, at + 8);
+        const std::uint32_t file_size = read_u32(data, at + 16);
+        const std::uint32_t memory_size = read_u32(data, at + 20);
+        const std::uint32_t flags = read_u32(data, at + 24);
+        if (type == 1 && file_size == 0 && memory_size != 0 && (flags & 1))
+            sizes[address] = std::max(sizes[address], memory_size);
+    }
+    std::vector<s_window> result;
+    for (auto it = sizes.begin(); it != sizes.end(); ++it)
+    {
+        std::uint32_t size = std::min(it->second, k_window_cap);
+        const auto next = std::next(it);
+        if (next != sizes.end()) size = std::min(size, next->first - it->first);
+        result.push_back({it->first, size});
+    }
+    auto extras = read_extra_windows(extra);
+    result.insert(result.end(), extras.begin(), extras.end());
+    std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) { return a.m_base < b.m_base; });
+    result.erase(std::unique(result.begin(), result.end(), [](const auto& a, const auto& b)
+        { return a.m_base == b.m_base; }), result.end());
+    return result;
+}
+
+std::uint32_t crc32(const std::vector<std::uint8_t>& data)
+{
+    std::uint32_t crc = 0xffffffffu;
+    for (const std::uint8_t byte : data)
+    {
+        crc ^= byte;
+        for (unsigned int bit = 0; bit < 8; ++bit)
+            crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
+    }
+    return ~crc;
+}
+
+std::string image_stem(std::uint32_t base, const std::vector<std::uint8_t>& blob)
+{
+    std::ostringstream text;
+    text << std::uppercase << std::hex << std::setfill('0') << std::setw(8) << base << '_'
+         << std::setw(8) << crc32(blob);
+    return text.str();
+}
+
+bool save_image(const std::filesystem::path& directory, std::uint32_t base,
+                const std::vector<std::uint8_t>& blob)
+{
+    std::filesystem::create_directories(directory);
+    const auto path = directory / (image_stem(base, blob) + ".bin");
+    if (std::filesystem::exists(path)) return false;
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    output.write(reinterpret_cast<const char*>(blob.data()), static_cast<std::streamsize>(blob.size()));
+    if (!output) throw std::runtime_error("cannot write overlay image: " + path.string());
+    return true;
+}
+
+std::uint32_t captured_extent(const std::vector<std::uint8_t>& dump, std::uint32_t base, std::uint32_t cap)
+{
+    std::uint32_t size = 0;
+    while (size < cap && static_cast<std::uint64_t>(base) + size < dump.size())
+    {
+        const std::uint32_t amount = std::min(k_unit, cap - size);
+        const std::size_t start = static_cast<std::size_t>(base) + size;
+        const std::size_t end = std::min(dump.size(), start + amount);
+        if (std::all_of(dump.begin() + static_cast<std::ptrdiff_t>(start),
+                        dump.begin() + static_cast<std::ptrdiff_t>(end), [](std::uint8_t byte) { return byte == 0; })) break;
+        size += static_cast<std::uint32_t>(end - start);
+    }
+    return size & ~3u;
+}
+
+std::vector<std::uint32_t> words(const std::vector<std::uint8_t>& blob)
+{
+    std::vector<std::uint32_t> result;
+    result.reserve(blob.size() / 4);
+    for (std::size_t i = 0; i + 4 <= blob.size(); i += 4) result.push_back(read_u32(blob, i));
+    return result;
+}
+
+bool starts_function(const std::vector<std::uint32_t>& code, std::size_t at)
+{
+    const std::uint32_t word = code[at];
+    if ((word >> 16 == 0x27bd || word >> 16 == 0x67bd) && (word & 0x8000)) return true;
+    return at >= 2 && (code[at - 1] == k_jr_ra || code[at - 2] == k_jr_ra) &&
+           (at & 3) == 0 && word != 0;
+}
+
+std::optional<std::uint32_t> overlay_base(const std::vector<std::uint8_t>& blob,
+                                          const std::vector<s_window>& windows)
+{
+    const auto code = words(blob);
+    if (blob.size() >= k_overlay_header && blob[0] == 'M' && blob[1] == 'W' && blob[2] == 'o' && blob[3] == '3')
+    {
+        const std::uint32_t base = read_u32(blob, 8);
+        const std::uint32_t text_size = read_u32(blob, 12);
+        if (text_size / 4 > code.size() || k_overlay_header + (text_size & ~3u) > blob.size()) return std::nullopt;
+        const auto overlay_code = words(std::vector<std::uint8_t>(blob.begin() + k_overlay_header,
+            blob.begin() + k_overlay_header + (text_size & ~3u)));
+        if (std::find(overlay_code.begin(), overlay_code.end(), k_jr_ra) != overlay_code.end()) return base;
+        return std::nullopt;
+    }
+    if (std::find(code.begin(), code.end(), k_jr_ra) == code.end()) return std::nullopt;
+    std::vector<std::uint32_t> targets;
+    for (const std::uint32_t word : code)
+        if ((word >> 26) == 3) targets.push_back((word & 0x03ffffffu) << 2);
+    std::optional<std::uint32_t> best;
+    std::size_t best_hits = 3;
+    for (const auto& window : windows)
+    {
+        std::size_t hits = 0;
+        for (const std::uint32_t target : targets)
+        {
+            if (target < window.m_base || static_cast<std::uint64_t>(target) >=
+                static_cast<std::uint64_t>(window.m_base) + code.size() * 4) continue;
+            if (starts_function(code, (target - window.m_base) >> 2)) ++hits;
+        }
+        if (hits > best_hits)
+        {
+            best = window.m_base;
+            best_hits = hits;
+        }
+    }
+    return best;
+}
+
+void rename_misses(const std::filesystem::path& misses, const s_window& window,
+                   std::uint32_t size, const std::string& stem)
+{
+    if (misses.empty() || !std::filesystem::is_regular_file(misses)) return;
+    std::ifstream input(misses);
+    if (!input) throw std::runtime_error("cannot read entry misses: " + misses.string());
+    std::vector<std::string> tokens;
+    for (std::string token; input >> token;) tokens.push_back(std::move(token));
+    bool changed = false;
+    for (std::string& token : tokens)
+    {
+        if (token.find(':') != std::string::npos) continue;
+        std::size_t consumed = 0;
+        std::uint32_t address = 0;
+        try
+        {
+            const unsigned long value = std::stoul(token, &consumed, 16);
+            if (consumed != token.size() || value > 0xfffffffful) continue;
+            address = static_cast<std::uint32_t>(value);
+        }
+        catch (...) { continue; }
+        if (address >= window.m_base && static_cast<std::uint64_t>(address) <
+            static_cast<std::uint64_t>(window.m_base) + size)
+        {
+            std::ostringstream replacement;
+            replacement << stem << ':' << std::hex << (address - window.m_base);
+            token = replacement.str();
+            changed = true;
+        }
+    }
+    if (!changed) return;
+    std::ofstream output(misses, std::ios::trunc);
+    for (const auto& token : tokens) output << token << '\n';
+    if (!output) throw std::runtime_error("cannot rewrite entry misses: " + misses.string());
+}
+
+}
+
+void list_code_windows(const std::filesystem::path& elf, const std::filesystem::path& extra)
+{
+    for (const auto& window : read_windows(elf, extra))
+        std::cout << std::hex << std::nouppercase << std::setfill('0') << std::setw(8) << window.m_base
+                  << ' ' << window.m_size << '\n';
+}
+
+void capture_code_windows(const std::filesystem::path& elf, const std::filesystem::path& dump,
+                          const std::filesystem::path& output, const std::filesystem::path& misses,
+                          const std::filesystem::path& extra)
+{
+    const auto windows = read_windows(elf, extra);
+    const auto memory = read_file(dump);
+    const auto fixed = read_extra_windows(extra);
+    for (const auto& window : windows)
+    {
+        const auto explicit_window = std::find_if(fixed.begin(), fixed.end(), [&](const auto& item)
+            { return item.m_base == window.m_base; });
+        const std::uint32_t size = explicit_window == fixed.end() ?
+            captured_extent(memory, window.m_base, window.m_size) : explicit_window->m_size;
+        if (!size || window.m_base >= memory.size()) continue;
+        const std::size_t end = std::min(memory.size(), static_cast<std::size_t>(window.m_base) + size);
+        std::vector<std::uint8_t> blob(memory.begin() + window.m_base, memory.begin() + static_cast<std::ptrdiff_t>(end));
+        if (blob.empty()) continue;
+        const std::string stem = image_stem(window.m_base, blob);
+        const bool created = save_image(output, window.m_base, blob);
+        if (created)
+            std::cout << "captured " << stem << ", " << blob.size() << " bytes\n";
+        else if (read_file(output / (stem + ".bin")) != blob) continue;
+        rename_misses(misses, window, static_cast<std::uint32_t>(blob.size()), stem);
+    }
+}
+
+void capture_disc_overlays(const std::filesystem::path& elf, const std::filesystem::path& disc,
+                           const std::filesystem::path& output, const std::filesystem::path& extra)
+{
+    const auto windows = read_windows(elf, extra);
+    c_disc_image image(disc);
+    std::size_t found = 0;
+    std::size_t saved = 0;
+    for (const auto& file : image.files())
+    {
+        if (file.m_size < 8 || file.m_size > k_max_archive) continue;
+        const auto header = image.read_range(file, 0, 8);
+        if (header[0] != 'A' || header[1] != 'F' || header[2] != 'S' || header[3] != 0) continue;
+        const std::uint32_t count = read_u32(header, 4);
+        if (count > (file.m_size - 8) / 8) continue;
+        const auto table = image.read_range(file, 8, count * 8);
+        for (std::uint32_t i = 0; i < count; ++i)
+        {
+            const std::uint32_t offset = read_u32(table, static_cast<std::size_t>(i) * 8);
+            const std::uint32_t length = read_u32(table, static_cast<std::size_t>(i) * 8 + 4);
+            if (length < k_min_image || offset > file.m_size || length > file.m_size - offset) continue;
+            const auto blob = image.read_range(file, offset, length);
+            const auto base = overlay_base(blob, windows);
+            if (!base) continue;
+            ++found;
+            std::vector<std::uint8_t> aligned(blob.begin(), blob.begin() + static_cast<std::ptrdiff_t>(blob.size() & ~3u));
+            if (save_image(output, *base, aligned)) ++saved;
+        }
+    }
+    std::cout << found << " overlays in disc archives, " << saved << " new window images\n";
+}
+
+}

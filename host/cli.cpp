@@ -1,4 +1,5 @@
 #include "disc_image.hpp"
+#include "code_windows.hpp"
 #include "core_elf.hpp"
 #include "patches.hpp"
 #include "web_server.hpp"
@@ -72,6 +73,7 @@ void print_usage()
         "  disc <info|list|extract|modules|iso> ...   Inspect and extract disc images\n"
         "  core convert <CORE.GT3/GT4> <output.elf>  Convert a GT CORE image\n"
         "  core dump <ram.bin> <start> <end> <entry> <output.elf>\n"
+        "  windows <list|capture|disc> ...           Inspect or capture executable overlays\n"
         "  pnach <crc|apply> ...                     Inspect or apply PCSX2 patches\n"
         "  templates build <game>                    Build MGS2/MGS3 code templates\n"
         "  help                                       Show this help\n\n"
@@ -1657,6 +1659,56 @@ int core_command(int argc, char** argv)
     return 2;
 }
 
+int windows_command(int argc, char** argv)
+{
+    if (argc < 4)
+    {
+        std::cerr << "Usage: ps2ctl windows list <elf> [--extra FILE]\n"
+                     "       ps2ctl windows capture <elf> <ram-dump> <output-dir> [misses] [--extra FILE]\n"
+                     "       ps2ctl windows disc <elf> <disc-image> <output-dir> [--extra FILE]\n";
+        return 2;
+    }
+    const std::string_view action(argv[2]);
+    std::vector<std::string> positional;
+    fs::path extra;
+    for (int i = 3; i < argc; ++i)
+    {
+        if (std::string_view(argv[i]) == "--extra" && i + 1 < argc)
+        {
+            extra = fs::absolute(unquote_path(argv[++i]));
+        }
+        else positional.emplace_back(argv[i]);
+    }
+    try
+    {
+        if (action == "list" && positional.size() == 1)
+        {
+            ps2ctl::list_code_windows(fs::absolute(unquote_path(positional[0])), extra);
+            return 0;
+        }
+        if (action == "capture" && (positional.size() == 3 || positional.size() == 4))
+        {
+            ps2ctl::capture_code_windows(fs::absolute(unquote_path(positional[0])),
+                fs::absolute(unquote_path(positional[1])), fs::absolute(unquote_path(positional[2])),
+                positional.size() == 4 ? fs::absolute(unquote_path(positional[3])) : fs::path{}, extra);
+            return 0;
+        }
+        if (action == "disc" && positional.size() == 3)
+        {
+            ps2ctl::capture_disc_overlays(fs::absolute(unquote_path(positional[0])),
+                fs::absolute(unquote_path(positional[1])), fs::absolute(unquote_path(positional[2])), extra);
+            return 0;
+        }
+        std::cerr << "Invalid windows command arguments. Run 'ps2ctl help' for usage.\n";
+        return 2;
+    }
+    catch (const std::exception& exception)
+    {
+        std::cerr << "Code window operation failed: " << exception.what() << '\n';
+        return 1;
+    }
+}
+
 int pnach_command(int argc, char** argv)
 {
     if (argc == 4 && std::string_view(argv[2]) == "crc")
@@ -1864,6 +1916,7 @@ int main_impl(int argc, char** argv)
     }
     if (command == "disc") return disc_command(argc, argv);
     if (command == "core") return core_command(argc, argv);
+    if (command == "windows") return windows_command(argc, argv);
     if (command == "pnach") return pnach_command(argc, argv);
     if (command == "templates") return templates_command(argc, argv);
     if (command == "disc") return disc_command(argc, argv);

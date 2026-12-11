@@ -81,15 +81,18 @@ browser game. Native windowed play remains a Linux/macOS workflow.
 The exploring runs press start and then cross every five seconds, and put an empty memory card in slot 1. `--frames 900` sets how long each run lasts. `ps2ctl build mygame` rebuilds the browser version; `ps2ctl build mygame --native` rebuilds the native version.
 
 The lower-level script utilities are also available as native CLI commands:
-`ps2ctl disc info|list|extract|modules|iso`, `ps2ctl core convert`, and
-`ps2ctl pnach crc|apply`. `ps2ctl templates build <game>` replaces the MGS2/MGS3
-stage-template script workflow when zlib is available.
+`ps2ctl disc info|list|extract|modules|iso`, `ps2ctl core convert|dump`,
+`ps2ctl pnach crc|apply`, and `ps2ctl windows list|capture|disc`. The windows
+commands inspect executable code windows, capture them from RAM dumps, and
+find overlay images stored in AFS archives on the disc. Use `--extra FILE` to
+include windows that the ELF does not declare. `ps2ctl templates build <game>`
+replaces MGS2/MGS3 stage-template extraction when zlib is available.
 
 Playing finds what those runs missed. Code the translation lacks runs in an interpreter instead of stopping the game, and vector-unit programs the build lacks are compiled on the fly in the page and interpreted natively. `ps2ctl serve mygame` keeps discoveries from the browser for the next `ps2ctl port mygame "My Game.iso" --no-explore` run.
 
 The native runtime accepts the selected patch list at boot or every frame. PNACH patches that modify executable bytes are applied before translation; other patches are recorded for the runtime.
 
-A game may also rewrite its own code: its executable declares an executable segment with no file contents and unpacks a different image into it as the game goes, the way Kingdom Hearts II swaps the module running its boot and menus. No single translation of such a segment can be right, so the exploring runs capture each image the game puts there, translate one per distinct code, and the runtime serves a call into the window from the image whose code is actually in place, checking it word by word. Data in the window the game rewrites freely never matches wrong, and a recapture of a known image folds into the image of the same code. The old pipeline handles these overlays; capture and template generation are still being migrated into the native workbench.
+A game may also rewrite its own code: its executable declares an executable segment with no file contents and unpacks a different image into it as the game goes, the way Kingdom Hearts II swaps the module running its boot and menus. No single translation of such a segment can be right, so each distinct image needs its own translated module, and the runtime selects the matching image by checking its code. The native `windows` commands can capture images from RAM dumps or scan AFS archives on the disc. Automatic overlay capture during exploration and feeding newly found variants back into `port` are still being migrated.
 
 Some games boot a small program that plays the intros and then starts the real game from another executable on the disc with `LoadExecPS2`. The original porting pipeline translates every executable on the disc that the boot program names, and the runtime switches to the right translation when the game asks for it. The current native workbench migration is still filling in this and code-overlay capture support.
 
