@@ -3,6 +3,7 @@
 #include "code_windows.hpp"
 #include "core_elf.hpp"
 #include "patches.hpp"
+#include "regression.hpp"
 #include "web_server.hpp"
 
 #include <algorithm>
@@ -35,6 +36,7 @@
 #else
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -80,6 +82,7 @@ void print_usage()
         "  windows <list|capture|disc|seed|pointers> ...\n"
         "  report <cpu|gpu> ...                       Summarize CPU or GPU profiling output\n"
         "  capture-view <capture-dir>                  Generate a GS capture viewer\n"
+        "  regress [record <game> [options] | game...] Record or replay native runs\n"
         "  pnach <crc|apply> ...                     Inspect or apply PCSX2 patches\n"
         "  templates build <game>                    Build MGS2/MGS3 code templates\n"
         "  help                                       Show this help\n\n"
@@ -265,6 +268,41 @@ int run_process(const std::vector<std::string>& arguments)
     CloseHandle(process.hProcess);
     return static_cast<int>(exit_code);
 }
+
+int run_process_to_file(const std::vector<std::string>& arguments, const fs::path& output_path)
+{
+    if (arguments.empty()) return 2;
+    SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+    HANDLE output = CreateFileW(output_path.wstring().c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                                &security, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (output == INVALID_HANDLE_VALUE) return 127;
+    std::wstring command;
+    for (const std::string& argument : arguments)
+    {
+        if (!command.empty()) command.push_back(L' ');
+        command += quote_windows_argument(widen(argument));
+    }
+    std::vector<wchar_t> mutable_command(command.begin(), command.end());
+    mutable_command.push_back(L'\0');
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    startup.hStdOutput = output;
+    startup.hStdError = output;
+    PROCESS_INFORMATION process{};
+    const std::wstring working_directory = g_root.wstring();
+    const BOOL created = CreateProcessW(nullptr, mutable_command.data(), nullptr, nullptr, TRUE, 0,
+                                        nullptr, working_directory.c_str(), &startup, &process);
+    CloseHandle(output);
+    if (!created) return 127;
+    WaitForSingleObject(process.hProcess, INFINITE);
+    DWORD exit_code = 1;
+    GetExitCodeProcess(process.hProcess, &exit_code);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return static_cast<int>(exit_code);
+}
 #else
 int run_process(const std::vector<std::string>& arguments)
 {
@@ -282,6 +320,31 @@ int run_process(const std::vector<std::string>& arguments)
         argv.reserve(arguments.size() + 1);
         for (const std::string& argument : arguments)
             argv.push_back(const_cast<char*>(argument.c_str()));
+        argv.push_back(nullptr);
+        execvp(argv[0], argv.data());
+        _exit(127);
+    }
+    int status = 0;
+    if (waitpid(child, &status, 0) < 0) return 127;
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return 1;
+}
+
+int run_process_to_file(const std::vector<std::string>& arguments, const fs::path& output_path)
+{
+    if (arguments.empty()) return 2;
+    const pid_t child = fork();
+    if (child < 0) return 127;
+    if (child == 0)
+    {
+        if (chdir(g_root.c_str()) != 0) _exit(126);
+        const int output = open(output_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        if (output < 0 || dup2(output, STDOUT_FILENO) < 0 || dup2(output, STDERR_FILENO) < 0) _exit(126);
+        close(output);
+        std::vector<char*> argv;
+        argv.reserve(arguments.size() + 1);
+        for (const std::string& argument : arguments) argv.push_back(const_cast<char*>(argument.c_str()));
         argv.push_back(nullptr);
         execvp(argv[0], argv.data());
         _exit(127);
@@ -583,6 +646,277 @@ public:
 private:
     fs::path m_path;
 };
+
+struct s_regression_options
+{
+    std::uint64_t m_frames = 3000;
+    std::vector<std::string> m_presses;
+    fs::path m_state;
+};
+
+struct s_regression_result
+{
+    std::string m_summary;
+    std::vector<std::pair<std::string, std::string>> m_frames;
+};
+
+bool read_regression_record(const fs::path& path, s_regression_options& options,
+                            s_regression_result& result)
+{
+    std::ifstream input(path);
+    std::string line;
+    if (!std::getline(input, line) || line != "PS2CTL_REGRESSION 1") return false;
+    while (std::getline(input, line))
+    {
+        std::istringstream row(line);
+        std::string key;
+        row >> key;
+        if (key == "frames") row >> options.m_frames;
+        else if (key == "press")
+        {
+            std::string press;
+            row >> std::quoted(press);
+            options.m_presses.push_back(std::move(press));
+        }
+        else if (key == "state")
+        {
+            std::string state;
+            row >> std::quoted(state);
+            options.m_state = state;
+        }
+        else if (key == "result")
+        {
+            std::uint64_t frames = 0, cycles = 0;
+            std::string reason;
+            row >> frames >> cycles >> std::quoted(reason);
+            result.m_summary = "stopped " + std::to_string(frames) + " " +
+                               std::to_string(cycles) + " " + reason;
+        }
+        else if (key == "frame")
+        {
+            std::string name, digest;
+            row >> std::quoted(name) >> digest;
+            result.m_frames.emplace_back(std::move(name), std::move(digest));
+        }
+        else return false;
+        if (row.fail()) return false;
+    }
+    return options.m_frames != 0 && !result.m_summary.empty();
+}
+
+std::optional<s_regression_result> run_regression(const std::string& name,
+                                                   const s_regression_options& options)
+{
+    const fs::path game = g_root / "games" / name;
+    const auto elf = boot_elf(game);
+    const fs::path generated = g_root / "generated" / name;
+    const fs::path disc = game / "disc.iso";
+    if (!elf || !fs::is_directory(generated) || !fs::is_regular_file(disc))
+    {
+        std::cerr << name << ": translated game or disc image is missing\n";
+        return std::nullopt;
+    }
+    if (build_native(name, generated, false) != 0) return std::nullopt;
+#ifdef _WIN32
+    const fs::path runner = native_build_directory(name) / ("ps2run" + executable_suffix());
+#else
+    const fs::path runner = g_root / "build" / ("native-" + name) / "ps2run";
+#endif
+    if (!fs::is_regular_file(runner))
+    {
+        std::cerr << name << ": native runner was not produced\n";
+        return std::nullopt;
+    }
+    const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
+    c_temporary_directory temporary(g_root / "build" / "workbench" /
+        ("regress-" + name + "-" + std::to_string(nonce)));
+    const fs::path frame_directory = temporary.path() / "frames";
+    fs::create_directories(frame_directory);
+    const fs::path memory_card = temporary.path() / "card.ps2";
+    if (!options.m_state.empty())
+    {
+        fs::path snapshot_card = options.m_state;
+        if (lowercase(snapshot_card.extension().string()) == ".gz") snapshot_card.replace_extension();
+        if (lowercase(snapshot_card.extension().string()) == ".state") snapshot_card.replace_extension(".ps2");
+        else snapshot_card += ".ps2";
+        if (fs::is_regular_file(snapshot_card))
+            fs::copy_file(snapshot_card, memory_card, fs::copy_options::overwrite_existing);
+    }
+    std::vector<std::string> arguments{runner.string(), elf->string(), "--disc", disc.string(),
+        "--memcard", memory_card.string(), "--frames", std::to_string(options.m_frames),
+        "--frame-every", std::to_string(std::max<std::uint64_t>(1, options.m_frames / 6)),
+        "--frames-dir", frame_directory.string()};
+    if (fs::is_regular_file(game / "patches.txt"))
+    {
+        arguments.emplace_back("--patches");
+        arguments.push_back((game / "patches.txt").string());
+    }
+    if (!options.m_state.empty())
+    {
+        arguments.emplace_back("--load-state");
+        arguments.push_back(options.m_state.string());
+    }
+    for (const auto& press : options.m_presses)
+    {
+        arguments.emplace_back("--press");
+        arguments.push_back(press);
+    }
+    const fs::path log = temporary.path() / "run.log";
+    static_cast<void>(run_process_to_file(arguments, log));
+    std::ifstream log_input(log);
+    std::string summary;
+    constexpr std::string_view prefix = "[ee] stopped after ";
+    for (std::string line; std::getline(log_input, line);)
+    {
+        if (!line.starts_with(prefix)) continue;
+        const std::size_t frames_end = line.find(" frames, ", prefix.size());
+        const std::size_t cycles_end = line.find(" cycles: ", frames_end == std::string::npos ? 0 : frames_end + 9);
+        if (frames_end == std::string::npos || cycles_end == std::string::npos) continue;
+        summary = "stopped " + line.substr(prefix.size(), frames_end - prefix.size()) + " " +
+                  line.substr(frames_end + 9, cycles_end - (frames_end + 9)) + " " +
+                  line.substr(cycles_end + 9);
+    }
+    if (summary.empty())
+    {
+        std::cerr << name << ": run left no regression result; log: " << log.string() << '\n';
+        return std::nullopt;
+    }
+    s_regression_result result;
+    result.m_summary = std::move(summary);
+    std::vector<fs::path> frames;
+    for (const auto& entry : fs::directory_iterator(frame_directory))
+        if (entry.is_regular_file() && entry.path().extension() == ".ppm") frames.push_back(entry.path());
+    std::sort(frames.begin(), frames.end());
+    for (const auto& frame : frames)
+        result.m_frames.emplace_back(frame.filename().string(), ps2ctl::sha256_file(frame));
+    return result;
+}
+
+bool write_regression_record(const fs::path& path, const s_regression_options& options,
+                             const s_regression_result& result)
+{
+    std::ofstream output(path, std::ios::trunc);
+    if (!output) return false;
+    output << "PS2CTL_REGRESSION 1\nframes " << options.m_frames << '\n';
+    for (const auto& press : options.m_presses) output << "press " << std::quoted(press) << '\n';
+    if (!options.m_state.empty()) output << "state " << std::quoted(options.m_state.string()) << '\n';
+    std::istringstream summary(result.m_summary);
+    std::string marker, reason;
+    std::uint64_t frames = 0, cycles = 0;
+    summary >> marker >> frames >> cycles;
+    std::getline(summary >> std::ws, reason);
+    output << "result " << frames << ' ' << cycles << ' ' << std::quoted(reason) << '\n';
+    for (const auto& [name, digest] : result.m_frames)
+        output << "frame " << std::quoted(name) << ' ' << digest << '\n';
+    return static_cast<bool>(output);
+}
+
+int regression_command(int argc, char** argv)
+{
+    if (argc == 2 || (argc >= 3 && std::string_view(argv[2]) != "record"))
+    {
+        std::vector<std::string> games;
+        if (argc >= 3) for (int i = 2; i < argc; ++i) games.emplace_back(argv[i]);
+        else
+        {
+            const fs::path directory = g_root / "games";
+            if (fs::is_directory(directory))
+                for (const auto& game : fs::directory_iterator(directory))
+                    if (game.is_directory() && fs::is_regular_file(game.path() / "regress.txt"))
+                        games.push_back(game.path().filename().string());
+            std::sort(games.begin(), games.end());
+        }
+        if (games.empty())
+        {
+            std::cerr << "No regression recordings found. Use: ps2ctl regress record <game>\n";
+            return 2;
+        }
+        int failed = 0;
+        for (const auto& name : games)
+        {
+            if (name.empty() || name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != std::string::npos)
+            {
+                std::cerr << "Invalid game name: " << name << '\n';
+                failed = 1;
+                continue;
+            }
+            s_regression_options options;
+            s_regression_result expected;
+            if (!read_regression_record(g_root / "games" / name / "regress.txt", options, expected))
+            {
+                std::cout << name << ": invalid or missing regression recording\n";
+                failed = 1;
+                continue;
+            }
+            const auto actual = run_regression(name, options);
+            if (!actual) { failed = 1; continue; }
+            if (actual->m_summary == expected.m_summary && actual->m_frames == expected.m_frames)
+                std::cout << name << ": same\n";
+            else
+            {
+                std::cout << name << ": differs\n  expected: " << expected.m_summary
+                          << "\n  actual:   " << actual->m_summary << '\n';
+                const std::size_t count = std::max(expected.m_frames.size(), actual->m_frames.size());
+                for (std::size_t i = 0; i < count; ++i)
+                {
+                    if (i >= expected.m_frames.size()) std::cout << "  extra frame: " << actual->m_frames[i].first << '\n';
+                    else if (i >= actual->m_frames.size()) std::cout << "  missing frame: " << expected.m_frames[i].first << '\n';
+                    else if (expected.m_frames[i] != actual->m_frames[i])
+                        std::cout << "  frame differs: " << expected.m_frames[i].first << '\n';
+                }
+                failed = 1;
+            }
+        }
+        return failed;
+    }
+    if (argc < 4 || std::string_view(argv[2]) != "record")
+    {
+        std::cerr << "Usage: ps2ctl regress record <game> [--frames N] [--press F:BUTTON]... [--load-state FILE]\n"
+                     "       ps2ctl regress [game...]\n";
+        return 2;
+    }
+    const std::string name = argv[3];
+    if (name.empty() || name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != std::string::npos)
+    {
+        std::cerr << "Invalid game name.\n";
+        return 2;
+    }
+    s_regression_options options;
+    for (int i = 4; i < argc; ++i)
+    {
+        const std::string_view option(argv[i]);
+        if (option == "--frames" && i + 1 < argc) options.m_frames = std::strtoull(argv[++i], nullptr, 10);
+        else if (option == "--press" && i + 1 < argc) options.m_presses.emplace_back(argv[++i]);
+        else if (option == "--load-state" && i + 1 < argc) options.m_state = fs::absolute(unquote_path(argv[++i]));
+        else
+        {
+            std::cerr << "Unknown or incomplete regression option: " << option << '\n';
+            return 2;
+        }
+    }
+    if (!options.m_frames)
+    {
+        std::cerr << "Regression frame count must be positive.\n";
+        return 2;
+    }
+    if (options.m_presses.empty())
+    {
+        options.m_presses.emplace_back("300:start");
+        for (std::uint64_t frame = 600; frame < options.m_frames; frame += 300)
+            options.m_presses.push_back(std::to_string(frame) + ":cross");
+    }
+    const auto result = run_regression(name, options);
+    if (!result) return 1;
+    const fs::path record = g_root / "games" / name / "regress.txt";
+    if (!write_regression_record(record, options, *result))
+    {
+        std::cerr << "Cannot write regression recording: " << record.string() << '\n';
+        return 1;
+    }
+    std::cout << name << ": recorded " << result->m_summary.substr(8) << ", "
+              << result->m_frames.size() << " frame hashes\n";
+    return 0;
+}
 
 fs::path archived_disc_image(const fs::path& source, const fs::path& destination)
 {
@@ -2290,6 +2624,7 @@ int main_impl(int argc, char** argv)
             return 1;
         }
     }
+    if (command == "regress") return regression_command(argc, argv);
     if (command == "pnach") return pnach_command(argc, argv);
     if (command == "templates") return templates_command(argc, argv);
     if (command == "disc") return disc_command(argc, argv);

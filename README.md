@@ -93,6 +93,8 @@ replaces MGS2/MGS3 stage-template extraction when zlib is available.
 the runner's symbols (`nm` must be available).
 `ps2ctl capture-view <capture-dir>` builds the GS capture report and converts
 its PPM screenshots to browser-viewable BMP images.
+`ps2ctl regress record <game>` stores a deterministic native run and its frame
+hashes; `ps2ctl regress [game...]` replays and compares recordings.
 
 Playing finds what those runs missed. Code the translation lacks runs in an interpreter instead of stopping the game, and vector-unit programs the build lacks are compiled on the fly in the page and interpreted natively. `ps2ctl serve mygame` keeps discoveries from the browser for the next `ps2ctl port mygame "My Game.iso" --no-explore` run.
 
