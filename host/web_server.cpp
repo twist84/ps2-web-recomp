@@ -64,6 +64,7 @@ struct s_server_state
     std::filesystem::path m_build;
     std::filesystem::path m_disc;
     std::filesystem::path m_game;
+    std::filesystem::path m_record;
     std::mutex m_mutex;
     std::condition_variable m_changed;
     std::map<std::string, s_room> m_rooms;
@@ -386,7 +387,7 @@ void handle_request(s_server_state& state, t_socket socket, s_http_request reque
                 send_error(socket, 400, "Bad Request", "invalid VU1 program");
                 return;
             }
-            const std::filesystem::path directory = state.m_game / "vu1";
+            const std::filesystem::path directory = state.m_record;
             std::filesystem::create_directories(directory);
             std::ofstream output(directory / filename, std::ios::binary | std::ios::trunc);
             output.write(request.m_body.data(), static_cast<std::streamsize>(request.m_body.size()));
@@ -501,7 +502,8 @@ void close_socket(t_socket socket)
 
 int run_web_server(const std::filesystem::path& build, const std::filesystem::path& disc,
                    const std::filesystem::path& game, const std::string& host,
-                   std::uint16_t port, const std::function<void()>& on_ready)
+                   std::uint16_t port, const std::filesystem::path& record,
+                   const std::function<void()>& on_ready)
 {
 #ifdef _WIN32
     WSADATA data{};
@@ -539,6 +541,7 @@ int run_web_server(const std::filesystem::path& build, const std::filesystem::pa
     state.m_build = build;
     state.m_disc = disc;
     state.m_game = game;
+    state.m_record = record.empty() ? game / "vu1" : record;
     std::cout << "Serving http://" << host << ':' << port << "/ (Ctrl+C to stop)\n";
     if (on_ready) on_ready();
     for (;;)

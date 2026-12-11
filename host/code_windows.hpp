@@ -24,6 +24,12 @@ std::size_t seed_pointer_entries(const std::filesystem::path& elf,
                                  const std::filesystem::path& dump,
                                  const std::filesystem::path& misses,
                                  const std::filesystem::path& windows_extra = {},
-                                 const std::filesystem::path& pointer_extra = {});
+                                 const std::filesystem::path& pointer_extra = {},
+                                 bool dry_run = false);
+void split_code_windows(const std::filesystem::path& old_overlays,
+                        const std::filesystem::path& windows_file,
+                        const std::filesystem::path& entries,
+                        const std::filesystem::path& new_overlays,
+                        const std::filesystem::path& dump = {});
 
 }

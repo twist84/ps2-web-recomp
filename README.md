@@ -84,8 +84,10 @@ The lower-level script utilities are also available as native CLI commands:
 `ps2ctl disc info|list|extract|modules|iso`, `ps2ctl core convert|dump`,
 `ps2ctl pnach crc|apply`, and `ps2ctl windows list|capture|disc`. The windows
 commands inspect executable code windows, capture them from RAM dumps, find
-overlay images stored in AFS archives, and seed window functions or pointers.
-Use `--extra FILE` to include windows that the ELF does not declare.
+overlay images stored in AFS archives, seed window functions or pointers, and
+split captures when window boundaries change.
+Use `--extra FILE` to include windows that the ELF does not declare, and
+`windows pointers --dry` to count address seeds without appending them.
 `ps2ctl templates build <game>`
 replaces MGS2/MGS3 stage-template extraction when zlib is available.
 `ps2ctl report gpu <profile-file>` summarizes GPU profiles, and
@@ -98,13 +100,13 @@ hashes; `ps2ctl regress [game...]` replays and compares recordings.
 `ps2ctl bench <game> <state...> [--frames N] [--scale N] [--gpu]` runs the
 native save-state benchmark and prints CPU profiling and optional GPU reports.
 
-Playing finds what those runs missed. Code the translation lacks runs in an interpreter instead of stopping the game, and vector-unit programs the build lacks are compiled on the fly in the page and interpreted natively. `ps2ctl serve mygame` keeps discoveries from the browser for the next `ps2ctl port mygame "My Game.iso" --no-explore` run.
+Playing finds what those runs missed. Code the translation lacks runs in an interpreter instead of stopping the game, and vector-unit programs the build lacks are compiled on the fly in the page and interpreted natively. `ps2ctl serve mygame` keeps discoveries from the browser for the next `ps2ctl port mygame "My Game.iso" --no-explore` run. Use `--host 0.0.0.0` to serve on all IPv4 interfaces or `--record DIR` to store discovered VU1 programs elsewhere.
 
 The native runtime accepts the selected patch list at boot or every frame. PNACH patches that modify executable bytes are applied before translation; other patches are recorded for the runtime.
 
 A game may also rewrite its own code: its executable declares an executable segment with no file contents and unpacks a different image into it as the game goes, the way Kingdom Hearts II swaps the module running its boot and menus. No single translation of such a segment can be right, so each distinct image needs its own translated module, and the runtime selects the matching image by checking its code. `ps2ctl port` scans AFS archives for overlay images, captures active images from exploration dumps, seeds their functions, and retranslates when it finds new images. The `windows` commands also expose those operations directly for manual analysis.
 
-Some games boot a small program that plays the intros and then starts the real game from another executable on the disc with `LoadExecPS2`. The original porting pipeline translates every executable on the disc that the boot program names, and the runtime switches to the right translation when the game asks for it. The current native workbench migration is still filling in this and code-overlay capture support.
+Some games boot a small program that plays the intros and then starts the real game from another executable on the disc with `LoadExecPS2`. The port flow scans for secondary ELF filenames referenced by the boot executable, translates those programs, and switches to the right translation when the game requests it.
 
 About a dozen games have been tried since, and how far each gets varies. A game nobody has tried may still stop at a system call or an IOP library function that is not implemented, which the runner logs as `[sys] unhandled syscall` or `[iop] missing <library> #<n>`, or use a GS feature the renderer does not handle.
 

@@ -411,7 +411,8 @@ std::size_t seed_pointer_entries(const std::filesystem::path& elf,
                                  const std::filesystem::path& dump,
                                  const std::filesystem::path& misses,
                                  const std::filesystem::path& windows_extra,
-                                 const std::filesystem::path& pointer_extra)
+                                 const std::filesystem::path& pointer_extra,
+                                 bool dry_run)
 {
     std::vector<s_window> windows = read_windows(elf, windows_extra);
     const auto additional = read_extra_windows(pointer_extra);
@@ -433,11 +434,182 @@ std::size_t seed_pointer_entries(const std::filesystem::path& elf,
         }
     }
     if (found.empty()) return 0;
+    if (dry_run) return found.size();
     std::ofstream output(misses, std::ios::app);
     if (!output) throw std::runtime_error("cannot append pointer seeds to " + misses.string());
     for (const std::uint32_t address : found) output << std::hex << address << '\n';
     if (!output) throw std::runtime_error("cannot append pointer seeds to " + misses.string());
     return found.size();
+}
+
+void split_code_windows(const std::filesystem::path& old_overlays,
+                        const std::filesystem::path& windows_file,
+                        const std::filesystem::path& entries,
+                        const std::filesystem::path& new_overlays,
+                        const std::filesystem::path& dump_path)
+{
+    const auto windows = read_extra_windows(windows_file);
+    std::map<std::string, std::vector<std::uint8_t>> old_images;
+    if (std::filesystem::is_directory(old_overlays))
+    {
+        for (const auto& item : std::filesystem::directory_iterator(old_overlays))
+            if (item.is_regular_file() && item.path().extension() == ".bin")
+                old_images.emplace(item.path().stem().string(), read_file(item.path()));
+    }
+    std::filesystem::create_directories(new_overlays);
+    std::vector<std::uint8_t> dump;
+    if (!dump_path.empty()) dump = read_file(dump_path);
+    struct s_fresh_window
+    {
+        std::uint32_t m_size;
+        std::string m_stem;
+    };
+    std::map<std::uint32_t, s_fresh_window> fresh;
+    if (!dump.empty())
+    {
+        for (const auto& window : windows)
+        {
+            bool covered = false;
+            for (const auto& [stem, blob] : old_images)
+            {
+                const auto separator = stem.find('_');
+                if (separator == std::string::npos) continue;
+                std::uint32_t old_base = 0;
+                try { old_base = static_cast<std::uint32_t>(std::stoul(stem.substr(0, separator), nullptr, 16)); }
+                catch (...) { continue; }
+                if (window.m_base >= old_base && static_cast<std::uint64_t>(window.m_base) + window.m_size <=
+                    static_cast<std::uint64_t>(old_base) + blob.size())
+                {
+                    covered = true;
+                    break;
+                }
+            }
+            if (covered || static_cast<std::uint64_t>(window.m_base) + window.m_size > dump.size()) continue;
+            std::vector<std::uint8_t> piece(dump.begin() + window.m_base,
+                dump.begin() + static_cast<std::ptrdiff_t>(window.m_base + window.m_size));
+            const std::string stem = image_stem(window.m_base, piece);
+            const auto path = new_overlays / (stem + ".bin");
+            if (!std::filesystem::exists(path))
+            {
+                std::ofstream output(path, std::ios::binary | std::ios::trunc);
+                output.write(reinterpret_cast<const char*>(piece.data()), static_cast<std::streamsize>(piece.size()));
+                if (!output) throw std::runtime_error("cannot write split overlay image: " + path.string());
+            }
+            fresh[window.m_base] = {window.m_size, stem};
+        }
+    }
+    struct s_slice
+    {
+        std::uint32_t m_base;
+        std::uint32_t m_size;
+        std::string m_stem;
+    };
+    std::map<std::string, std::vector<s_slice>> slices;
+    for (const auto& [old_stem, blob] : old_images)
+    {
+        const auto separator = old_stem.find('_');
+        if (separator == std::string::npos) continue;
+        std::uint32_t old_base = 0;
+        try { old_base = static_cast<std::uint32_t>(std::stoul(old_stem.substr(0, separator), nullptr, 16)); }
+        catch (...) { continue; }
+        for (const auto& window : windows)
+        {
+            if (window.m_base < old_base) continue;
+            const std::uint64_t relative = static_cast<std::uint64_t>(window.m_base) - old_base;
+            if (relative + window.m_size > blob.size()) continue;
+            std::vector<std::uint8_t> piece(blob.begin() + static_cast<std::ptrdiff_t>(relative),
+                blob.begin() + static_cast<std::ptrdiff_t>(relative + window.m_size));
+            const std::string stem = image_stem(window.m_base, piece);
+            save_image(new_overlays, window.m_base, piece);
+            slices[old_stem].push_back({window.m_base, window.m_size, stem});
+        }
+    }
+    std::ifstream entry_input(entries);
+    if (!entry_input) throw std::runtime_error("cannot read entry list: " + entries.string());
+    std::vector<std::string> output_tokens;
+    std::set<std::string> seen;
+    std::size_t moved = 0;
+    std::size_t dropped = 0;
+    for (std::string token; entry_input >> token;)
+    {
+        const std::size_t colon = token.rfind(':');
+        if (colon == std::string::npos)
+        {
+            if (seen.insert(token).second) output_tokens.push_back(token);
+            continue;
+        }
+        const std::string old_stem = token.substr(0, colon);
+        const auto old = old_images.find(old_stem);
+        if (old == old_images.end())
+        {
+            if (seen.insert(token).second) output_tokens.push_back(token);
+            continue;
+        }
+        std::uint32_t offset = 0;
+        try
+        {
+            const std::string_view value(token.data() + colon + 1, token.size() - colon - 1);
+            std::size_t consumed = 0;
+            const unsigned long parsed = std::stoul(std::string(value), &consumed, 16);
+            if (consumed != value.size() || parsed > 0xfffffffful) throw std::runtime_error("bad offset");
+            offset = static_cast<std::uint32_t>(parsed);
+        }
+        catch (...) { if (seen.insert(token).second) output_tokens.push_back(token); continue; }
+        const std::size_t separator = old_stem.find('_');
+        std::uint32_t old_base = 0;
+        try { old_base = static_cast<std::uint32_t>(std::stoul(old_stem.substr(0, separator), nullptr, 16)); }
+        catch (...) { if (seen.insert(token).second) output_tokens.push_back(token); continue; }
+        const std::uint64_t address = static_cast<std::uint64_t>(old_base) + offset;
+        std::string replacement;
+        for (const auto& slice : slices[old_stem])
+        {
+            if (address >= slice.m_base && address < static_cast<std::uint64_t>(slice.m_base) + slice.m_size)
+            {
+                replacement = slice.m_stem + ':' + [&]
+                {
+                    std::ostringstream text;
+                    text << std::hex << (address - slice.m_base);
+                    return text.str();
+                }();
+                break;
+            }
+        }
+        if (replacement.empty() && !dump.empty())
+        {
+            for (const auto& [base, window] : fresh)
+            {
+                if (address < base || address >= static_cast<std::uint64_t>(base) + window.m_size) continue;
+                const std::size_t source_at = static_cast<std::size_t>(address - old_base);
+                const std::size_t dump_at = static_cast<std::size_t>(address);
+                const std::size_t length = std::min<std::size_t>(32, old->second.size() > source_at ? old->second.size() - source_at : 0);
+                if (length && dump_at + length <= dump.size() &&
+                    std::equal(old->second.begin() + static_cast<std::ptrdiff_t>(source_at),
+                               old->second.begin() + static_cast<std::ptrdiff_t>(source_at + length),
+                               dump.begin() + static_cast<std::ptrdiff_t>(dump_at)))
+                {
+                    std::ostringstream text;
+                    text << window.m_stem << ':' << std::hex << (address - base);
+                    replacement = text.str();
+                }
+                break;
+            }
+        }
+        if (!replacement.empty())
+        {
+            if (seen.insert(replacement).second) output_tokens.push_back(replacement);
+            ++moved;
+        }
+        else ++dropped;
+    }
+    std::ofstream entry_output(entries, std::ios::trunc);
+    if (!entry_output) throw std::runtime_error("cannot rewrite entry list: " + entries.string());
+    for (const auto& token : output_tokens) entry_output << token << '\n';
+    if (!entry_output) throw std::runtime_error("cannot rewrite entry list: " + entries.string());
+    std::size_t image_count = 0;
+    for (const auto& item : std::filesystem::directory_iterator(new_overlays))
+        if (item.is_regular_file() && item.path().extension() == ".bin") ++image_count;
+    std::cout << image_count << " images in " << new_overlays.string() << ", " << moved
+              << " tokens moved, " << dropped << " outside every window dropped\n";
 }
 
 }

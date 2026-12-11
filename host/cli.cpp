@@ -73,14 +73,14 @@ void print_usage()
         "  games                                      List configured games\n"
         "  port <name> <disc-image> [port-options]    Prepare and build a game\n"
         "  build <name>                               Rebuild the browser version\n"
-        "  serve <name> [port]                        Serve the browser version\n"
+        "  serve <name> [port] [--host IPv4] [--record DIR]\n"
         "  run <name> [runtime-options]               Launch the native version\n"
         "  doctor                                     Check local build tools\n"
         "  setup [--native-only] [--llvm ROOT]         Prepare the toolchain\n"
         "  disc <info|list|extract|modules|iso> ...   Inspect and extract disc images\n"
         "  core convert <CORE.GT3/GT4> <output.elf>  Convert a GT CORE image\n"
         "  core dump <ram.bin> <start> <end> <entry> <output.elf>\n"
-        "  windows <list|capture|disc|seed|pointers> ...\n"
+        "  windows <list|capture|disc|seed|pointers|split> ...\n"
         "  report <cpu|gpu> ...                       Summarize CPU or GPU profiling output\n"
         "  capture-view <capture-dir>                  Generate a GS capture viewer\n"
         "  regress [record <game> [options] | game...] Record or replay native runs\n"
@@ -2085,18 +2085,21 @@ int windows_command(int argc, char** argv)
                      "       ps2ctl windows capture <elf> <ram-dump> <output-dir> [misses] [--extra FILE]\n"
                      "       ps2ctl windows disc <elf> <disc-image> <output-dir> [--extra FILE]\n"
                      "       ps2ctl windows seed <overlay-dir> <entries-file>\n"
-                     "       ps2ctl windows pointers <elf> <ram-dump> <misses-file> [windows.txt] [seed_pointers]\n";
+                     "       ps2ctl windows pointers <elf> <ram-dump> <misses-file> [windows.txt] [seed_pointers] [--dry]\n"
+                     "       ps2ctl windows split <old-dir> <windows.txt> <entries> <new-dir> [ram-dump]\n";
         return 2;
     }
     const std::string_view action(argv[2]);
     std::vector<std::string> positional;
     fs::path extra;
+    bool dry_run = false;
     for (int i = 3; i < argc; ++i)
     {
         if (std::string_view(argv[i]) == "--extra" && i + 1 < argc)
         {
             extra = fs::absolute(unquote_path(argv[++i]));
         }
+        else if (std::string_view(argv[i]) == "--dry") dry_run = true;
         else positional.emplace_back(argv[i]);
     }
     try
@@ -2132,8 +2135,16 @@ int windows_command(int argc, char** argv)
                 fs::absolute(unquote_path(positional[0])), fs::absolute(unquote_path(positional[1])),
                 fs::absolute(unquote_path(positional[2])),
                 positional.size() >= 4 ? fs::absolute(unquote_path(positional[3])) : fs::path{},
-                positional.size() >= 5 ? fs::absolute(unquote_path(positional[4])) : fs::path{});
+                positional.size() >= 5 ? fs::absolute(unquote_path(positional[4])) : fs::path{}, dry_run);
             std::cout << count << " code pointers found\n";
+            return 0;
+        }
+        if (action == "split" && (positional.size() == 4 || positional.size() == 5))
+        {
+            ps2ctl::split_code_windows(fs::absolute(unquote_path(positional[0])),
+                fs::absolute(unquote_path(positional[1])), fs::absolute(unquote_path(positional[2])),
+                fs::absolute(unquote_path(positional[3])),
+                positional.size() == 5 ? fs::absolute(unquote_path(positional[4])) : fs::path{});
             return 0;
         }
         std::cerr << "Invalid windows command arguments. Run 'ps2ctl help' for usage.\n";
@@ -2682,12 +2693,43 @@ int main_impl(int argc, char** argv)
     }
     if (command == "serve")
     {
-        if (argc < 3 || argc > 4)
+        if (argc < 3)
         {
-            std::cerr << "Usage: ps2ctl serve <name> [port]\n";
+            std::cerr << "Usage: ps2ctl serve <name> [port] [--host IPv4] [--record DIR]\n";
             return 2;
         }
         const std::string name = argv[2];
+        if (name.empty() || name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != std::string::npos)
+        {
+            std::cerr << "Invalid game name.\n";
+            return 2;
+        }
+        unsigned long port = 8620;
+        bool port_given = false;
+        std::string host = "127.0.0.1";
+        fs::path record;
+        for (int i = 3; i < argc; ++i)
+        {
+            const std::string_view option(argv[i]);
+            if (option == "--host" && i + 1 < argc) host = argv[++i];
+            else if (option == "--record" && i + 1 < argc) record = fs::absolute(unquote_path(argv[++i]));
+            else if (!port_given)
+            {
+                char* end = nullptr;
+                port = std::strtoul(argv[i], &end, 10);
+                if (!end || *end || port == 0 || port > 65535)
+                {
+                    std::cerr << "Port must be an integer from 1 to 65535.\n";
+                    return 2;
+                }
+                port_given = true;
+            }
+            else
+            {
+                std::cerr << "Unknown or incomplete serve option: " << option << '\n';
+                return 2;
+            }
+        }
         const fs::path build = g_root / "build" / ("web-" + name);
         const fs::path disc = g_root / "games" / name / "disc.iso";
         if (!fs::is_regular_file(build / "ps2web.html") || !fs::is_regular_file(disc))
@@ -2696,20 +2738,10 @@ int main_impl(int argc, char** argv)
                       << name << " <disc-image>\n";
             return 2;
         }
-        unsigned long port = 8620;
-        if (argc == 4)
-        {
-            char* end = nullptr;
-            port = std::strtoul(argv[3], &end, 10);
-            if (!end || *end || port == 0 || port > 65535)
-            {
-                std::cerr << "Port must be an integer from 1 to 65535.\n";
-                return 2;
-            }
-        }
-        const std::string url = "http://127.0.0.1:" + std::to_string(port) + "/";
+        const std::string url_host = host == "0.0.0.0" ? "127.0.0.1" : host;
+        const std::string url = "http://" + url_host + ':' + std::to_string(port) + "/";
         return ps2ctl::run_web_server(build, disc, g_root / "games" / name,
-                                      "127.0.0.1", static_cast<std::uint16_t>(port),
+                                      host, static_cast<std::uint16_t>(port), record,
                                       [url] { open_browser(url); });
     }
     if (command == "run" || command == "play") return run_command(argc, argv);
