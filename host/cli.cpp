@@ -844,11 +844,16 @@ int port_game(int argc, char** argv)
         const fs::path vu1 = game / "vu1";
         fs::create_directories(disc_root);
         fs::create_directories(generated);
+        std::cout << "Copying/normalizing disc image...\n" << std::flush;
         ps2ctl::make_iso(source, iso);
+        std::cout << "Reading ISO filesystem...\n" << std::flush;
         ps2ctl::c_disc_image image(iso);
+        std::cout << "Scanning disc files...\n" << std::flush;
         const std::vector<ps2ctl::s_disc_file> disc_files = image.files();
+        std::cout << "Found " << disc_files.size() << " files on disc\n" << std::flush;
         const auto system_cnf = image.find("SYSTEM.CNF");
         if (!system_cnf) throw std::runtime_error("disc image has no SYSTEM.CNF");
+        std::cout << "Extracting boot files...\n" << std::flush;
         image.extract(*system_cnf, disc_root / "SYSTEM.CNF");
         const std::string boot_guest = boot_file_from_system_cnf(disc_root / "SYSTEM.CNF");
         const auto boot_record = image.find(boot_guest);
@@ -915,7 +920,9 @@ int port_game(int argc, char** argv)
         }
 
         std::cout << "Preparing " << name << " from " << source.filename().string() << '\n';
+        std::cout << "Building recompiler tools...\n" << std::flush;
         if (build_tools() != 0) return 1;
+        std::cout << "Translating game code...\n" << std::flush;
         if (translate_game(elf, entries, generated, modules, programs) != 0) return 1;
         if (build_native_target && build_native(name, generated, quick) != 0) return 1;
 
@@ -993,7 +1000,11 @@ int port_game(int argc, char** argv)
             if (has_programs && run_process({vu_recompiler.string(), vu1.string(), generated.string()}) != 0) return 1;
             if (build_native_target && build_native(name, generated, quick) != 0) return 1;
         }
-        if (!native_only && build_browser(name, elf, generated, game / "boot.txt", game / "patches.txt") != 0) return 1;
+        if (!native_only)
+        {
+            std::cout << "Building browser game...\n" << std::flush;
+            if (build_browser(name, elf, generated, game / "boot.txt", game / "patches.txt") != 0) return 1;
+        }
         if (build_native_target) std::cout << "Ready: ps2ctl run " << name << '\n';
         else std::cout << "Browser build ready for " << name << '\n';
         if (!native_only) std::cout << "Serve: ps2ctl serve " << name << '\n';
