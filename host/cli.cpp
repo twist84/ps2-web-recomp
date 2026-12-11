@@ -105,6 +105,11 @@ fs::path llvm_root_setting()
     return g_root / "build" / "workbench" / "llvm-root.txt";
 }
 
+fs::path tool_build_directory()
+{
+    return g_root / "build" / "tools-llvm";
+}
+
 std::optional<fs::path> configured_llvm_root()
 {
     if (const auto environment = environment_value("PS2_LLVM_ROOT"))
@@ -455,7 +460,7 @@ int build_tools(const std::optional<fs::path>& llvm_override = std::nullopt)
         std::cerr << "clang-cl.exe was not found under " << llvm_root->string() << "\\bin.\n";
         return 1;
     }
-    const fs::path build = g_root / "build" / "tools-llvm";
+    const fs::path build = tool_build_directory();
     if (cmake_configure(build, {"-DCMAKE_CXX_COMPILER=" + compiler.string()}) != 0) return 1;
     return cmake_build(build, {"eerecomp", "vurecomp"});
 #else
@@ -588,7 +593,11 @@ bool extract_modules(ps2ctl::c_disc_image& image, const std::vector<ps2ctl::s_di
 int translate_game(const fs::path& elf, const fs::path& entries, const fs::path& generated,
                    const fs::path& modules, const std::vector<fs::path>& programs)
 {
+#ifdef _WIN32
+    const fs::path recompiler = tool_build_directory() / ("eerecomp" + executable_suffix());
+#else
     const fs::path recompiler = g_root / "build" / "tools" / ("eerecomp" + executable_suffix());
+#endif
     std::vector<std::string> arguments{recompiler.string(), elf.string(), "--entries", entries.string()};
     if (fs::is_directory(modules))
     {
@@ -973,7 +982,11 @@ int port_game(int argc, char** argv)
             }
             std::error_code ec;
             fs::remove(start_state, ec);
+#ifdef _WIN32
+            const fs::path vu_recompiler = tool_build_directory() / ("vurecomp" + executable_suffix());
+#else
             const fs::path vu_recompiler = g_root / "build" / "tools" / ("vurecomp" + executable_suffix());
+#endif
             bool has_programs = false;
             for (const auto& entry : fs::directory_iterator(vu1))
                 has_programs |= entry.is_regular_file() && entry.path().extension() == ".bin";
