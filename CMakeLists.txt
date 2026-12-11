@@ -25,7 +25,7 @@ if(EMSCRIPTEN)
 endif()
 
 if(NOT EMSCRIPTEN)
-    add_executable(ps2ctl host/cli.cpp host/code_windows.cpp host/core_elf.cpp host/disc_image.cpp host/patches.cpp host/web_server.cpp)
+    add_executable(ps2ctl host/cli.cpp host/capture_view.cpp host/code_windows.cpp host/core_elf.cpp host/disc_image.cpp host/patches.cpp host/web_server.cpp)
     target_compile_features(ps2ctl PRIVATE cxx_std_23)
     file(TO_CMAKE_PATH "${CMAKE_SOURCE_DIR}" PS2_SOURCE_DIR_NORMALIZED)
     target_compile_definitions(ps2ctl PRIVATE "PS2_SOURCE_DIR=\"${PS2_SOURCE_DIR_NORMALIZED}\"")

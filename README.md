@@ -89,6 +89,8 @@ Use `--extra FILE` to include windows that the ELF does not declare.
 `ps2ctl templates build <game>`
 replaces MGS2/MGS3 stage-template extraction when zlib is available.
 `ps2ctl report gpu <profile-file>` summarizes GPU profiling output.
+`ps2ctl capture-view <capture-dir>` builds the GS capture report and converts
+its PPM screenshots to browser-viewable BMP images.
 
 Playing finds what those runs missed. Code the translation lacks runs in an interpreter instead of stopping the game, and vector-unit programs the build lacks are compiled on the fly in the page and interpreted natively. `ps2ctl serve mygame` keeps discoveries from the browser for the next `ps2ctl port mygame "My Game.iso" --no-explore` run.
 

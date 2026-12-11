@@ -1,4 +1,5 @@
 #include "disc_image.hpp"
+#include "capture_view.hpp"
 #include "code_windows.hpp"
 #include "core_elf.hpp"
 #include "patches.hpp"
@@ -76,6 +77,7 @@ void print_usage()
         "  core dump <ram.bin> <start> <end> <entry> <output.elf>\n"
         "  windows <list|capture|disc|seed|pointers> ...\n"
         "  report gpu <profile-file> [rows]            Summarize GPU profiling output\n"
+        "  capture-view <capture-dir>                  Generate a GS capture viewer\n"
         "  pnach <crc|apply> ...                     Inspect or apply PCSX2 patches\n"
         "  templates build <game>                    Build MGS2/MGS3 code templates\n"
         "  help                                       Show this help\n\n"
@@ -2124,6 +2126,24 @@ int main_impl(int argc, char** argv)
     if (command == "core") return core_command(argc, argv);
     if (command == "windows") return windows_command(argc, argv);
     if (command == "report") return gpu_report_command(argc, argv);
+    if (command == "capture-view")
+    {
+        if (argc != 3)
+        {
+            std::cerr << "Usage: ps2ctl capture-view <capture-directory>\n";
+            return 2;
+        }
+        try
+        {
+            ps2ctl::build_gs_capture_view(fs::absolute(unquote_path(argv[2])));
+            return 0;
+        }
+        catch (const std::exception& exception)
+        {
+            std::cerr << "Capture viewer generation failed: " << exception.what() << '\n';
+            return 1;
+        }
+    }
     if (command == "pnach") return pnach_command(argc, argv);
     if (command == "templates") return templates_command(argc, argv);
     if (command == "disc") return disc_command(argc, argv);
