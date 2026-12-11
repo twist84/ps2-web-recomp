@@ -52,7 +52,7 @@ Along the way it also needed a boot path like the BIOS gives, a module loaded fr
 
 ## Port a game of your own
 
-You need CMake, Ninja and a C++23 compiler. The native workbench runs on Linux and macOS; SDL2 development files enable native window, audio and controller support. `ps2ctl setup` prepares the pinned Emscripten SDK and wgpu-native. You can point it at an existing Emscripten install with `EMSDK`. The workbench accepts ISO images and raw BIN/CUE images. Expect about 300 MB of disk space per game for generated code and builds.
+You need CMake, Ninja and a C++23 compiler. Browser builds are supported from Windows, Linux and macOS. The native runtime is supported on Linux and macOS; SDL2 development files enable its window, audio and controller support. `ps2ctl setup` prepares the pinned Emscripten SDK and installs wgpu-native where the native renderer uses it. You can point it at an existing Emscripten install with `EMSDK`. The workbench accepts ISO images and raw BIN/CUE images. Expect about 300 MB of disk space per game for generated code and builds.
 
 ```bash
 git clone https://github.com/snuri00/ps2-web-recomp.git
@@ -70,6 +70,8 @@ PCSX2 PNACH file and enabled section while adding a game. For automation or
 more control, `ps2ctl help` lists the direct commands; `ps2ctl port` accepts
 `--frames`, `--rounds`, repeatable `--press`, `--state`, `--no-explore`,
 `--native-only`, `--quick`, repeatable `--pnach`, and `--pnach-section`.
+On Windows, porting runs the static translation and browser build; native
+exploration and the SDL runner remain Linux/macOS workflows.
 
 `ps2ctl port` reads the boot program from the disc's `SYSTEM.CNF`, extracts relocatable modules and referenced secondary executables, translates the code to C++, and explores the game in the native runner to discover code reached through pointers. Exploration also compiles recorded vector-unit programs, saves screenshots, and can start from a raw or gzip-compressed snapshot. Raw CD sectors are converted into ISO sectors automatically. The builds go into `build/web-mygame` and `build/native-mygame`.
 

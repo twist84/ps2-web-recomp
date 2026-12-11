@@ -90,6 +90,15 @@ std::string trim(std::string value)
     return value.substr(first, last - first + 1);
 }
 
+std::string unquote_path(std::string value)
+{
+    value = trim(std::move(value));
+    if (value.size() >= 2 && value.front() == value.back() &&
+        (value.front() == '"' || value.front() == '\''))
+        value = value.substr(1, value.size() - 2);
+    return value;
+}
+
 std::optional<fs::path> find_program(std::string_view name)
 {
     const auto path_value = environment_value("PATH");
@@ -350,6 +359,55 @@ int cmake_build(const fs::path& build, const std::vector<std::string>& targets)
     return run_process(args);
 }
 
+std::optional<fs::path> find_emsdk_tool(const fs::path& emsdk, const fs::path& category,
+                                        const std::string& executable)
+{
+    const fs::path versions = emsdk / category;
+    std::error_code ec;
+    if (!fs::is_directory(versions, ec)) return std::nullopt;
+    std::vector<fs::path> candidates;
+    for (const auto& entry : fs::directory_iterator(versions, ec))
+        if (entry.is_directory()) candidates.push_back(entry.path());
+    std::sort(candidates.rbegin(), candidates.rend());
+    for (const fs::path& candidate : candidates)
+    {
+        const fs::path tool = candidate / executable;
+        if (fs::is_regular_file(tool, ec)) return tool;
+    }
+    return std::nullopt;
+}
+
+std::map<std::string, std::string> emsdk_environment(const fs::path& emsdk)
+{
+#ifdef _WIN32
+    constexpr char path_separator = ';';
+    constexpr const char* node_name = "node.exe";
+    constexpr const char* python_name = "python.exe";
+#else
+    constexpr char path_separator = ':';
+    constexpr const char* node_name = "bin/node";
+    constexpr const char* python_name = "bin/python3";
+#endif
+    const std::string current_path = environment_value("PATH").value_or(std::string());
+    std::string path = (emsdk / "upstream" / "emscripten").string();
+    path.push_back(path_separator);
+    path += (emsdk / "node").string();
+    path.push_back(path_separator);
+    path += (emsdk / "python").string();
+    if (!current_path.empty())
+    {
+        path.push_back(path_separator);
+        path += current_path;
+    }
+    std::map<std::string, std::string> environment{
+        {"EMSDK", emsdk.string()}, {"PATH", std::move(path)}};
+    if (const auto node = find_emsdk_tool(emsdk, "node", node_name))
+        environment.emplace("EMSDK_NODE", node->string());
+    if (const auto python = find_emsdk_tool(emsdk, "python", python_name))
+        environment.emplace("EMSDK_PYTHON", python->string());
+    return environment;
+}
+
 void open_browser(const std::string& url)
 {
 #ifdef _WIN32
@@ -562,7 +620,7 @@ int build_browser(const std::string& name, const fs::path& elf, const fs::path& 
         "-DPS2_WEB_ELF=" + elf.string(),
         "-DPS2_WEB_BOOT_FILE=" + boot_file.string(),
         "-DPS2_WEB_PATCHES=" + (fs::is_regular_file(patch_file) ? patch_file.string() : "")};
-    const std::map<std::string, std::string> environment{{"EMSDK", emsdk.string()}};
+    const auto environment = emsdk_environment(emsdk);
     c_environment_scope scope(environment);
     if (cmake_configure(build, options) != 0) return 1;
     return cmake_build(build, {"ps2web"});
@@ -601,29 +659,24 @@ int setup_workbench(bool native_only)
             return 1;
     }
     const fs::path wgpu = g_root / "third_party" / "wgpu-native";
+#ifdef _WIN32
+    std::cout << "The Windows workbench builds browser games only; skipping the native wgpu package.\n";
+    std::error_code archive_ec;
+    fs::remove(wgpu / "wgpu.zip", archive_ec);
+#else
     if (!fs::is_regular_file(wgpu / "lib" / "libwgpu_native.a"))
     {
-#ifdef _WIN32
-        if (!find_program("curl") || !find_program("tar"))
-        {
-            std::cerr << "curl and tar are required to install wgpu-native.\n";
-            return 1;
-        }
-#else
         if (!find_program("curl") || !find_program("unzip"))
         {
             std::cerr << "curl and unzip are required to install wgpu-native.\n";
             return 1;
         }
-#endif
-#if defined(_WIN32)
-        const std::string platform = "windows";
-#elif defined(__APPLE__)
+#if defined(__APPLE__)
         const std::string platform = "macos";
 #else
         const std::string platform = "linux";
 #endif
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__)
         const std::string architecture = "aarch64";
 #else
         const std::string architecture = "x86_64";
@@ -633,14 +686,11 @@ int setup_workbench(bool native_only)
         const std::string url = "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-" +
             platform + "-" + architecture + "-release.zip";
         if (run_process({"curl", "-L", "--fail", "-o", archive.string(), url}) != 0) return 1;
-#ifdef _WIN32
-        if (run_process({"tar", "-xf", archive.string(), "-C", wgpu.string()}) != 0) return 1;
-#else
         if (run_process({"unzip", "-o", "-q", archive.string(), "-d", wgpu.string()}) != 0) return 1;
-#endif
         std::error_code ec;
         fs::remove(archive, ec);
     }
+#endif
     return build_tools();
 }
 
@@ -660,10 +710,16 @@ int port_game(int argc, char** argv)
         std::cerr << "Game name may contain only letters, digits, underscore and hyphen.\n";
         return 2;
     }
-    const fs::path source = fs::absolute(argv[3]);
+    const fs::path source = fs::absolute(unquote_path(argv[3]));
     bool native_only = false;
     bool explore = true;
     bool quick = false;
+#ifdef _WIN32
+    const bool build_native_target = false;
+    explore = false;
+#else
+    const bool build_native_target = true;
+#endif
     std::uint64_t frames = 3600;
     unsigned rounds = 8;
     std::vector<std::string> presses;
@@ -679,8 +735,8 @@ int port_game(int argc, char** argv)
         else if (option == "--frames" && i + 1 < argc) frames = std::strtoull(argv[++i], nullptr, 10);
         else if (option == "--rounds" && i + 1 < argc) rounds = static_cast<unsigned>(std::strtoul(argv[++i], nullptr, 10));
         else if (option == "--press" && i + 1 < argc) presses.emplace_back(argv[++i]);
-        else if (option == "--state" && i + 1 < argc) snapshot = fs::absolute(argv[++i]);
-        else if (option == "--pnach" && i + 1 < argc) pnach_files.emplace_back(fs::absolute(argv[++i]));
+        else if (option == "--state" && i + 1 < argc) snapshot = fs::absolute(unquote_path(argv[++i]));
+        else if (option == "--pnach" && i + 1 < argc) pnach_files.emplace_back(fs::absolute(unquote_path(argv[++i])));
         else if (option == "--pnach-section" && i + 1 < argc) pnach_sections.emplace_back(argv[++i]);
         else
         {
@@ -693,6 +749,13 @@ int port_game(int argc, char** argv)
         std::cerr << "Exploration frames must be nonzero and rounds must be from 1 to 64.\n";
         return 2;
     }
+#ifdef _WIN32
+    if (native_only)
+    {
+        std::cerr << "This Windows workbench build produces browser games; native runtime builds are supported on Linux and macOS.\n";
+        return 2;
+    }
+#endif
     if (presses.empty())
     {
         presses.emplace_back("300:start");
@@ -786,7 +849,7 @@ int port_game(int argc, char** argv)
         std::cout << "Preparing " << name << " from " << source.filename().string() << '\n';
         if (build_tools() != 0) return 1;
         if (translate_game(elf, entries, generated, modules, programs) != 0) return 1;
-        if (build_native(name, generated, quick) != 0) return 1;
+        if (build_native_target && build_native(name, generated, quick) != 0) return 1;
 
         if (explore)
         {
@@ -846,8 +909,8 @@ int port_game(int argc, char** argv)
                 for (const std::string& token : added) append << token << '\n';
                 append.close();
                 std::cout << "Discovery round " << (round + 1) << ": " << added.size() << " new entry points\n";
-                if (translate_game(elf, entries, generated, modules, programs) != 0 ||
-                    build_native(name, generated, quick) != 0) return 1;
+                if (translate_game(elf, entries, generated, modules, programs) != 0) return 1;
+                if (build_native_target && build_native(name, generated, quick) != 0) return 1;
             }
             std::error_code ec;
             fs::remove(start_state, ec);
@@ -856,10 +919,11 @@ int port_game(int argc, char** argv)
             for (const auto& entry : fs::directory_iterator(vu1))
                 has_programs |= entry.is_regular_file() && entry.path().extension() == ".bin";
             if (has_programs && run_process({vu_recompiler.string(), vu1.string(), generated.string()}) != 0) return 1;
-            if (build_native(name, generated, quick) != 0) return 1;
+            if (build_native_target && build_native(name, generated, quick) != 0) return 1;
         }
         if (!native_only && build_browser(name, elf, generated, game / "boot.txt", game / "patches.txt") != 0) return 1;
-        std::cout << "Ready: ps2ctl run " << name << '\n';
+        if (build_native_target) std::cout << "Ready: ps2ctl run " << name << '\n';
+        else std::cout << "Browser build ready for " << name << '\n';
         if (!native_only) std::cout << "Serve: ps2ctl serve " << name << '\n';
         return 0;
     }
@@ -966,14 +1030,49 @@ int interactive_workbench()
             continue;
         }
         const std::string& name = games[static_cast<std::size_t>(selected - 2)];
+#ifdef _WIN32
+        std::cout << "\n" << name << "\n"
+                     "  1. Start the browser version\n"
+                     "  2. Rebuild the browser version\n"
+                     "  0. Back\n";
+#else
         std::cout << "\n" << name << "\n"
                      "  1. Play in a native window\n"
                      "  2. Start the browser version\n"
                      "  3. Rebuild the browser version\n"
                      "  4. Rebuild the native version\n"
                      "  0. Back\n";
+#endif
         const std::string action = prompt("Select: ");
         if (action == "0" || action.empty()) continue;
+#ifdef _WIN32
+        if (action == "1")
+        {
+            std::vector<std::string> arguments{"ps2ctl", "serve", name};
+            std::vector<char*> raw;
+            for (std::string& argument : arguments) raw.push_back(argument.data());
+            raw.push_back(nullptr);
+            if (main_impl(static_cast<int>(arguments.size()), raw.data()) != 0)
+                std::cerr << "Could not start the browser server.\n";
+        }
+        else if (action == "2")
+        {
+            const fs::path game = g_root / "games" / name;
+            const auto elf = boot_elf(game);
+            const fs::path generated = g_root / "generated" / name;
+            if (!elf || !fs::is_directory(generated))
+            {
+                std::cerr << "This game has no translated code yet. Port it first.\n";
+                continue;
+            }
+            if (build_browser(name, *elf, generated, game / "boot.txt", game / "patches.txt") != 0)
+                std::cerr << "Browser build did not complete.\n";
+        }
+        else
+        {
+            std::cerr << "Choose one of the listed actions.\n";
+        }
+#else
         if (action == "1")
         {
             std::vector<std::string> arguments{"ps2ctl", "run", name};
@@ -1011,6 +1110,7 @@ int interactive_workbench()
         {
             std::cerr << "Choose one of the listed actions.\n";
         }
+#endif
     }
 }
 
@@ -1047,6 +1147,12 @@ int doctor()
 
 int run_command(int argc, char** argv)
 {
+#ifdef _WIN32
+    static_cast<void>(argc);
+    static_cast<void>(argv);
+    std::cerr << "Native runtime builds are supported on Linux and macOS. Use the browser version on Windows.\n";
+    return 2;
+#else
     if (argc < 3)
     {
         std::cerr << "Usage: ps2ctl run <name> [runtime-options]\n";
@@ -1054,10 +1160,7 @@ int run_command(int argc, char** argv)
     }
     const std::string name = argv[2];
     const fs::path game = g_root / "games" / name;
-    fs::path runner = g_root / "build" / ("native-" + name) / "ps2run";
-#ifdef _WIN32
-    runner += ".exe";
-#endif
+    const fs::path runner = g_root / "build" / ("native-" + name) / "ps2run";
     const auto elf = boot_elf(game);
     if (!fs::is_regular_file(runner) || !elf)
     {
@@ -1082,6 +1185,7 @@ int run_command(int argc, char** argv)
     auto extra = tail_arguments(argc, argv, 3);
     arguments.insert(arguments.end(), extra.begin(), extra.end());
     return run_process(arguments);
+#endif
 }
 
 int main_impl(int argc, char** argv)
@@ -1119,6 +1223,13 @@ int main_impl(int argc, char** argv)
             std::cerr << "Unknown build option: " << argv[3] << '\n';
             return 2;
         }
+#ifdef _WIN32
+        if (native)
+        {
+            std::cerr << "Native runtime builds are supported on Linux and macOS.\n";
+            return 2;
+        }
+#endif
         if (native) return build_native(name, generated, false);
         return build_browser(name, *elf, generated, game / "boot.txt", game / "patches.txt");
     }
