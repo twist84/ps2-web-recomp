@@ -72,7 +72,7 @@ void print_usage()
         "Commands:\n"
         "  games                                      List configured games\n"
         "  port <name> <disc-image> [port-options]    Prepare and build a game\n"
-        "  build <name>                               Rebuild the browser version\n"
+        "  build <name> [--native]                    Rebuild a game version\n"
         "  serve <name> [port] [--host ADDRESS] [--game DIR] [--record DIR]\n"
         "  serve --build DIR --disc IMAGE [port] [--host ADDRESS] [--game DIR] [--record DIR]\n"
         "  run <name> [runtime-options]               Launch the native version\n"
@@ -129,6 +129,21 @@ fs::path llvm_root_setting()
 fs::path tool_build_directory()
 {
     return g_root / "build" / "tools-llvm";
+}
+
+fs::path sdl2_setting()
+{
+    return g_root / "build" / "workbench" / "sdl2-dir.txt";
+}
+
+std::optional<fs::path> configured_sdl2_dir()
+{
+    std::ifstream input(sdl2_setting());
+    std::string value;
+    if (!std::getline(input, value)) return std::nullopt;
+    value = unquote_path(std::move(value));
+    if (value.empty()) return std::nullopt;
+    return fs::path(value);
 }
 
 fs::path native_build_directory(const std::string& name)
@@ -590,6 +605,25 @@ int build_native(const std::string& name, const fs::path& generated, bool quick)
         return 1;
     }
     options.emplace_back("-DCMAKE_CXX_COMPILER=" + (*llvm_root / "bin" / "clang-cl.exe").string());
+    const fs::path wgpu = g_root / "third_party" / "wgpu-native";
+    const fs::path sdl2_config = configured_sdl2_dir().value_or(fs::path{});
+    if (!fs::is_regular_file(wgpu / "include" / "webgpu" / "webgpu.h") ||
+        !fs::is_regular_file(wgpu / "lib" / "wgpu_native.dll"))
+    {
+        std::cerr << "Windows native graphics packages are missing. Run: ps2ctl setup --llvm "
+                  << llvm_root->string() << '\n';
+        return 1;
+    }
+    if (sdl2_config.empty() ||
+        (!fs::is_regular_file(sdl2_config / "sdl2-config.cmake") &&
+         !fs::is_regular_file(sdl2_config / "SDL2Config.cmake")))
+    {
+        std::cerr << "SDL2 window and audio support is missing. Run: ps2ctl setup --llvm "
+                  << llvm_root->string() << '\n';
+        return 1;
+    }
+    options.emplace_back("-DPS2_WGPU_DIR=" + wgpu.string());
+    options.emplace_back("-DSDL2_DIR=" + sdl2_config.string());
 #endif
     if (cmake_configure(build, options) != 0) return 1;
     return cmake_build(build, {"ps2run"});
@@ -1205,6 +1239,116 @@ int build_browser(const std::string& name, const fs::path& elf, const fs::path& 
     return cmake_build(build, {"ps2web"});
 }
 
+#ifdef _WIN32
+std::string powershell_literal(const fs::path& path)
+{
+    std::string value = path.string();
+    std::string escaped;
+    escaped.reserve(value.size());
+    for (const char c : value)
+    {
+        escaped.push_back(c);
+        if (c == '\'') escaped.push_back(c);
+    }
+    return "'" + escaped + "'";
+}
+
+bool download_and_extract_zip(const std::string& url, const fs::path& archive, const fs::path& destination)
+{
+    if (!find_program("curl"))
+    {
+        std::cerr << "curl is required to download native Windows dependencies.\n";
+        return false;
+    }
+    fs::create_directories(destination);
+    if (run_process({"curl.exe", "--fail", "--location", "--retry", "3", "--output", archive.string(), url}) != 0)
+        return false;
+    const std::string command = "$ErrorActionPreference='Stop'; Expand-Archive -LiteralPath " +
+        powershell_literal(archive) + " -DestinationPath " + powershell_literal(destination) + " -Force";
+    const int result = run_process({"powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command});
+    std::error_code ec;
+    fs::remove(archive, ec);
+    return result == 0;
+}
+
+std::optional<fs::path> locate_sdl2_config(const fs::path& root)
+{
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
+         it != end; it.increment(ec))
+    {
+        if (ec)
+        {
+            ec.clear();
+            continue;
+        }
+        if (!it->is_regular_file()) continue;
+        const std::string filename = lowercase(it->path().filename().string());
+        if (filename == "sdl2-config.cmake" || filename == "sdl2config.cmake") return it->path().parent_path();
+    }
+    return std::nullopt;
+}
+
+bool setup_windows_native_packages()
+{
+    constexpr const char* wgpu_version = "v29.0.1.1";
+    constexpr const char* sdl_version = "2.32.10";
+    const fs::path wgpu = g_root / "third_party" / "wgpu-native";
+    const bool has_wgpu = fs::is_regular_file(wgpu / "include" / "webgpu" / "webgpu.h") &&
+        fs::is_regular_file(wgpu / "lib" / "wgpu_native.dll") &&
+        (fs::is_regular_file(wgpu / "lib" / "wgpu_native.dll.lib") ||
+         fs::is_regular_file(wgpu / "lib" / "wgpu_native.lib"));
+    if (!has_wgpu)
+    {
+        std::cout << "Downloading wgpu-native " << wgpu_version << " for Windows MSVC...\n";
+        const fs::path archive = g_root / "third_party" / "wgpu-windows.zip";
+        if (!download_and_extract_zip("https://github.com/gfx-rs/wgpu-native/releases/download/" +
+            std::string(wgpu_version) + "/wgpu-windows-x86_64-msvc-release.zip", archive, wgpu)) return false;
+    }
+    if (!fs::is_regular_file(wgpu / "include" / "webgpu" / "webgpu.h") ||
+        !fs::is_regular_file(wgpu / "lib" / "wgpu_native.dll") ||
+        (!fs::is_regular_file(wgpu / "lib" / "wgpu_native.dll.lib") &&
+         !fs::is_regular_file(wgpu / "lib" / "wgpu_native.lib")))
+    {
+        std::cerr << "The wgpu-native archive is missing its Windows headers, DLL or import library.\n";
+        return false;
+    }
+
+    const fs::path sdl_root = g_root / "third_party" / "SDL2";
+    auto sdl_config = locate_sdl2_config(sdl_root);
+    if (!sdl_config)
+    {
+        std::cout << "Downloading SDL2 " << sdl_version << " development package...\n";
+        const fs::path archive = g_root / "third_party" / "SDL2-windows.zip";
+        if (!download_and_extract_zip("https://github.com/libsdl-org/SDL/releases/download/release-" +
+            std::string(sdl_version) + "/SDL2-devel-" + sdl_version + "-VC.zip", archive, sdl_root)) return false;
+        sdl_config = locate_sdl2_config(sdl_root);
+    }
+    if (!sdl_config)
+    {
+        std::cerr << "SDL2 package extracted, but its CMake config was not found.\n";
+        return false;
+    }
+    const fs::path sdl_root_from_config = sdl_config->parent_path().parent_path();
+    if (!fs::is_regular_file(sdl_root_from_config / "include" / "SDL.h") ||
+        !fs::is_regular_file(sdl_root_from_config / "lib" / "x64" / "SDL2.lib") ||
+        !fs::is_regular_file(sdl_root_from_config / "lib" / "x64" / "SDL2.dll"))
+    {
+        std::cerr << "SDL2 package is missing its x64 headers, import library or runtime DLL.\n";
+        return false;
+    }
+    fs::create_directories(sdl2_setting().parent_path());
+    std::ofstream output(sdl2_setting(), std::ios::trunc);
+    output << sdl_config->string() << '\n';
+    if (!output)
+    {
+        std::cerr << "Cannot save the SDL2 package location.\n";
+        return false;
+    }
+    return true;
+}
+#endif
+
 int setup_workbench(bool native_only, const std::optional<fs::path>& requested_llvm_root)
 {
     if (!find_program("cmake") || !find_program("ninja") || !has_cxx_compiler())
@@ -1260,9 +1404,7 @@ int setup_workbench(bool native_only, const std::optional<fs::path>& requested_l
     }
     const fs::path wgpu = g_root / "third_party" / "wgpu-native";
 #ifdef _WIN32
-    std::cout << "The Windows workbench uses software rendering for headless native exploration; skipping the native wgpu package.\n";
-    std::error_code archive_ec;
-    fs::remove(wgpu / "wgpu.zip", archive_ec);
+    if (!setup_windows_native_packages()) return 1;
 #else
     if (!fs::is_regular_file(wgpu / "lib" / "libwgpu_native.a"))
     {
@@ -1344,12 +1486,7 @@ int port_game(int argc, char** argv)
         return 2;
     }
 #ifdef _WIN32
-    if (native_only)
-    {
-        std::cerr << "This Windows workbench produces browser games; native-only playback is supported on Linux and macOS.\n";
-        return 2;
-    }
-    const bool build_native_target = explore;
+    const bool build_native_target = true;
 #else
     const bool build_native_target = true;
 #endif
@@ -1657,11 +1794,12 @@ int port_game(int argc, char** argv)
             std::cout << "Building browser game...\n" << std::flush;
             if (build_browser(name, elf, generated, game / "boot.txt", game / "patches.txt") != 0) return 1;
         }
-#ifndef _WIN32
         if (build_native_target) std::cout << "Ready: ps2ctl run " << name << '\n';
-#endif
-        std::cout << "Browser build ready for " << name << '\n';
-        if (!native_only) std::cout << "Serve: ps2ctl serve " << name << '\n';
+        if (!native_only)
+        {
+            std::cout << "Browser build ready for " << name << '\n';
+            std::cout << "Serve: ps2ctl serve " << name << '\n';
+        }
         return 0;
     }
     catch (const std::exception& error)
@@ -1772,49 +1910,14 @@ int interactive_workbench()
             continue;
         }
         const std::string& name = games[static_cast<std::size_t>(selected - 2)];
-#ifdef _WIN32
-        std::cout << "\n" << name << "\n"
-                     "  1. Start the browser version\n"
-                     "  2. Rebuild the browser version\n"
-                     "  0. Back\n";
-#else
         std::cout << "\n" << name << "\n"
                      "  1. Play in a native window\n"
                      "  2. Start the browser version\n"
                      "  3. Rebuild the browser version\n"
                      "  4. Rebuild the native version\n"
                      "  0. Back\n";
-#endif
         const std::string action = prompt("Select: ");
         if (action == "0" || action.empty()) continue;
-#ifdef _WIN32
-        if (action == "1")
-        {
-            std::vector<std::string> arguments{"ps2ctl", "serve", name};
-            std::vector<char*> raw;
-            for (std::string& argument : arguments) raw.push_back(argument.data());
-            raw.push_back(nullptr);
-            if (main_impl(static_cast<int>(arguments.size()), raw.data()) != 0)
-                std::cerr << "Could not start the browser server.\n";
-        }
-        else if (action == "2")
-        {
-            const fs::path game = g_root / "games" / name;
-            const auto elf = boot_elf(game);
-            const fs::path generated = g_root / "generated" / name;
-            if (!elf || !fs::is_directory(generated))
-            {
-                std::cerr << "This game has no translated code yet. Port it first.\n";
-                continue;
-            }
-            if (build_browser(name, *elf, generated, game / "boot.txt", game / "patches.txt") != 0)
-                std::cerr << "Browser build did not complete.\n";
-        }
-        else
-        {
-            std::cerr << "Choose one of the listed actions.\n";
-        }
-#else
         if (action == "1")
         {
             std::vector<std::string> arguments{"ps2ctl", "run", name};
@@ -1852,7 +1955,6 @@ int interactive_workbench()
         {
             std::cerr << "Choose one of the listed actions.\n";
         }
-#endif
     }
 }
 
@@ -1872,10 +1974,18 @@ int doctor()
     const bool compiler_found = has_cxx_compiler();
     std::cout << (compiler_found ? "[ok]   " : "[missing] ") << "C++ compiler\n";
     missing |= !compiler_found;
-#ifdef PS2CTL_HAS_SDL
-    std::cout << "[ok]   SDL2 window and audio support\n";
+#ifdef _WIN32
+    const auto sdl2 = configured_sdl2_dir();
+    const fs::path wgpu = g_root / "third_party" / "wgpu-native";
+    const bool has_sdl2 = sdl2 && (fs::is_regular_file(*sdl2 / "sdl2-config.cmake") ||
+        fs::is_regular_file(*sdl2 / "SDL2Config.cmake"));
+    const bool has_wgpu = fs::is_regular_file(wgpu / "include" / "webgpu" / "webgpu.h") &&
+        fs::is_regular_file(wgpu / "lib" / "wgpu_native.dll");
+    std::cout << (has_sdl2 ? "[ok]   " : "[missing] ") << "SDL2 window and audio package\n";
+    std::cout << (has_wgpu ? "[ok]   " : "[missing] ") << "wgpu-native Windows package\n";
+    missing |= !has_sdl2 || !has_wgpu;
 #else
-    std::cout << "[missing] SDL2 development files (native play unavailable)\n";
+    std::cout << "[ok]   SDL2 window and audio support (when development files are installed)\n";
 #endif
     const auto emsdk = environment_value("EMSDK");
     const fs::path toolchain = (emsdk ? fs::path(*emsdk) : g_root / "tools" / "emsdk") /
@@ -1889,12 +1999,6 @@ int doctor()
 
 int run_command(int argc, char** argv)
 {
-#ifdef _WIN32
-    static_cast<void>(argc);
-    static_cast<void>(argv);
-    std::cerr << "Native runtime builds are supported on Linux and macOS. Use the browser version on Windows.\n";
-    return 2;
-#else
     if (argc < 3)
     {
         std::cerr << "Usage: ps2ctl run <name> [runtime-options]\n";
@@ -1902,22 +2006,31 @@ int run_command(int argc, char** argv)
     }
     const std::string name = argv[2];
     const fs::path game = g_root / "games" / name;
+#ifdef _WIN32
+    const fs::path build = native_build_directory(name);
+    const fs::path runner = build / ("ps2run" + executable_suffix());
+#else
     const fs::path runner = g_root / "build" / ("native-" + name) / "ps2run";
+#endif
     const auto elf = boot_elf(game);
     if (!fs::is_regular_file(runner) || !elf)
     {
         std::cerr << "This game has no native build yet. Run: ps2ctl port " << name << " <disc-image> --native-only\n";
         return 2;
     }
+#ifdef _WIN32
+    std::ifstream cache(build / "CMakeCache.txt");
+    const std::string cache_text((std::istreambuf_iterator<char>(cache)), std::istreambuf_iterator<char>());
+    if (cache_text.find("PS2_SDL2_ENABLED:BOOL=ON") == std::string::npos)
+    {
+        std::cerr << "This native build has no SDL window support. Run: ps2ctl build " << name << " --native\n";
+        return 2;
+    }
+#endif
     std::vector<std::string> arguments{runner.string(), elf->string(), "--disc",
                                        (game / "disc.iso").string(), "--memcard",
                                        (game / (name + ".ps2")).string()};
-#ifdef PS2CTL_HAS_SDL
     arguments.emplace_back("--window");
-#else
-    std::cerr << "Native window support was not built. Install SDL2 development files and rebuild ps2ctl.\n";
-    return 2;
-#endif
     const fs::path patches = game / "patches.txt";
     if (fs::is_regular_file(patches))
     {
@@ -1927,7 +2040,6 @@ int run_command(int argc, char** argv)
     auto extra = tail_arguments(argc, argv, 3);
     arguments.insert(arguments.end(), extra.begin(), extra.end());
     return run_process(arguments);
-#endif
 }
 
 bool glob_match(std::string_view pattern, std::string_view value)
@@ -2731,13 +2843,6 @@ int main_impl(int argc, char** argv)
             std::cerr << "Unknown build option: " << argv[3] << '\n';
             return 2;
         }
-#ifdef _WIN32
-        if (native)
-        {
-            std::cerr << "Native runtime builds are supported on Linux and macOS.\n";
-            return 2;
-        }
-#endif
         if (native) return build_native(name, generated, false);
         return build_browser(name, *elf, generated, game / "boot.txt", game / "patches.txt");
     }

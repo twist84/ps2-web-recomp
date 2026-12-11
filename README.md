@@ -52,7 +52,7 @@ Along the way it also needed a boot path like the BIOS gives, a module loaded fr
 
 ## Port a game of your own
 
-You need CMake, Ninja and a C++23 compiler. Browser builds are supported from Windows, Linux and macOS. The native runtime is supported on Linux and macOS; SDL2 development files enable its window, audio and controller support. `ps2ctl setup` prepares the pinned Emscripten SDK and installs wgpu-native where the native renderer uses it. You can point it at an existing Emscripten install with `EMSDK`. The workbench accepts ISO, raw BIN/CUE, ZIP and 7z disc images; 7-Zip must be on `PATH` for archive input. Expect about 300 MB of disk space per game for generated code and builds.
+You need CMake, Ninja and a C++23 compiler. Browser and native builds are supported from Windows, Linux and macOS. On Windows, `ps2ctl setup --llvm ROOT` saves the LLVM SDK root, prepares Emscripten, and installs SDL2 plus the MSVC wgpu-native package. On Linux and macOS, install SDL2 development files for native window support. You can point the workbench at an existing Emscripten install with `EMSDK`. The workbench accepts ISO, raw BIN/CUE, ZIP and 7z disc images; 7-Zip must be on `PATH` for archive input. Expect about 300 MB of disk space per game for generated code and builds.
 
 ```bash
 git clone https://github.com/snuri00/ps2-web-recomp.git
@@ -72,9 +72,10 @@ more control, `ps2ctl help` lists the direct commands; `ps2ctl port` accepts
 `--native-only`, `--quick`, repeatable `--pnach`, and `--pnach-section`.
 On Windows, provide the LLVM SDK root through `setup --llvm ROOT` (or the
 interactive setup prompt). The workbench uses that SDK's `clang-cl.exe` for
-the recompiler tools and headless native discovery runner. Porting performs
-the repeated discovery passes with the software renderer, then builds the
-browser game. Native windowed play remains a Linux/macOS workflow.
+the recompiler tools and native runner. Native play uses SDL2 for window,
+audio and controller input, and wgpu-native for GPU presentation. Porting
+performs repeated discovery passes before building the browser and native
+games; `--native-only` skips the browser build.
 
 `ps2ctl port` reads the boot program from the disc's `SYSTEM.CNF`, extracts relocatable modules and referenced secondary executables, translates the code to C++, and explores the game in the native runner to discover code reached through pointers. Exploration also compiles recorded vector-unit programs, saves screenshots, and can start from a raw or gzip-compressed snapshot. Raw CD sectors are converted into ISO sectors automatically. The builds go into `build/web-mygame` and `build/native-mygame`.
 
@@ -125,7 +126,7 @@ The keyboard maps the face buttons to Z (cross), X (circle), A (square) and S (t
 
 ## Playing natively
 
-The native runner, `build/native-mygame/ps2run`, plays the game in a window when SDL2 is installed; `ps2ctl port mygame "My Game.iso" --native-only` builds only this one. It draws through wgpu-native on Vulkan and plays sound through SDL. The keyboard uses the page's keys, the arrow keys for the D-pad, I, J, K and L for the left stick and 8, 4, 5 and 6 for the right stick, and any game controller SDL recognizes works too, the Steam Deck's own controls included, with the same trigger pressure and vibration as in the browser.
+The native runner, `ps2run`, plays the game in a window through SDL2 and wgpu-native. On Windows it is built under `build/native-mygame-llvm`; on Linux and macOS it is under `build/native-mygame`. `ps2ctl port mygame "My Game.iso" --native-only` builds only the native version. The keyboard uses the page's keys, the arrow keys for the D-pad, I, J, K and L for the left stick and 8, 4, 5 and 6 for the right stick, and any game controller SDL recognizes works too, the Steam Deck's own controls included, with the same trigger pressure and vibration as in the browser.
 
 ```bash
 ps2ctl run mygame

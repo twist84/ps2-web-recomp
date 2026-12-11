@@ -2,6 +2,15 @@
 #include "ps2/system.hpp"
 #include "ps2/video.hpp"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <webgpu/webgpu.h>
 #ifndef __EMSCRIPTEN__
 #include <webgpu/wgpu.h>
@@ -1709,6 +1718,9 @@ bool attach_surface(const SurfaceTarget &target) {
     WGPUSurfaceSourceXlibWindow xlib = WGPU_SURFACE_SOURCE_XLIB_WINDOW_INIT;
     WGPUSurfaceSourceWaylandSurface wayland = WGPU_SURFACE_SOURCE_WAYLAND_SURFACE_INIT;
     WGPUSurfaceSourceMetalLayer metal = WGPU_SURFACE_SOURCE_METAL_LAYER_INIT;
+#ifdef _WIN32
+    WGPUSurfaceSourceWindowsHWND win32 = WGPU_SURFACE_SOURCE_WINDOWS_HWND_INIT;
+#endif
     if (target.kind == SurfaceTarget::Metal) {
         metal.layer = target.surface;
         sd.nextInChain = &metal.chain;
@@ -1720,6 +1732,10 @@ bool attach_surface(const SurfaceTarget &target) {
         wayland.display = target.display;
         wayland.surface = target.surface;
         sd.nextInChain = &wayland.chain;
+    } else if (target.kind == SurfaceTarget::Win32) {
+        win32.hinstance = target.display;
+        win32.hwnd = reinterpret_cast<HWND>(target.window);
+        sd.nextInChain = &win32.chain;
     } else {
         return false;
     }
