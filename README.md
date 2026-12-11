@@ -14,7 +14,7 @@ This is the sibling of [psp-web-recomp](https://github.com/snuri00/psp-web-recom
 
 God of War II followed through the same scripts. It needed no game-specific code, but it found two bugs that Gran Turismo 4 had never triggered, one in the recompiler and one in the vector unit timing, and a few missing pieces of the PS2's input/output processor. It now plays from the menus through its cutscenes into combat, and holds 60 frames per second in heavy combat at the PS2's resolution in Chrome. At twice the resolution it runs at 48 to 60, limited by the laptop's integrated GPU.
 
-No game data is included here. You bring a disc image of a game you own, and the scripts in this repository turn it into a web page on your machine.
+No game data is included here. You bring a disc image of a game you own, and the native workbench turns it into a web page on your machine.
 
 ## How it works
 
@@ -52,35 +52,36 @@ Along the way it also needed a boot path like the BIOS gives, a module loaded fr
 
 ## Port a game of your own
 
-You need git, CMake, Ninja, a C++23 compiler, Bash, Python 3, and 7-Zip if your disc image is in a `.7z`. Everything has been run on Linux on x86-64, and the build also supports macOS on Apple silicon, where the native runner links wgpu-native against Metal. The first setup installs the Emscripten SDK into `tools/emsdk`, or uses the one `EMSDK` points to, and downloads wgpu-native for the native runner. With `--native-only` the browser build and Emscripten SDK are skipped; the native window then needs the SDL2 development files. Expect about 300 MB of disk space per game for the generated code and the builds; an ISO is linked, not copied, while an archive or a BIN is unpacked into `games/<name>/disc.iso`.
+You need CMake, Ninja and a C++23 compiler. The native workbench runs on Linux and macOS; SDL2 development files enable native window, audio and controller support. `ps2ctl setup` prepares the pinned Emscripten SDK and wgpu-native. You can point it at an existing Emscripten install with `EMSDK`. The workbench accepts ISO images and raw BIN/CUE images. Expect about 300 MB of disk space per game for generated code and builds.
 
 ```bash
 git clone https://github.com/snuri00/ps2-web-recomp.git
 cd ps2-web-recomp
 cmake -S . -B build/workbench -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build/workbench --target ps2ctl
-build/workbench/ps2ctl doctor
-build/workbench/ps2ctl port mygame "My Game.iso"
-build/workbench/ps2ctl serve mygame    # http://localhost:8620/
+build/workbench/ps2ctl
 ```
 
-`ps2ctl` is the workbench entry point. It lists configured games, checks the
-toolchain, prepares a game, rebuilds its browser version, serves it with the
-runtime's required headers, and launches its native build. Run `ps2ctl help`
-for the complete command list. Port-specific options such as `--frames`,
-`--press`, `--pnach` and `--native-only` follow the game image argument.
+`ps2ctl` is the single workbench entry point. Starting it without arguments
+opens a guided launcher to set up tools, add a disc, play a prepared game,
+start its browser build, or rebuild either target. The browser action starts
+the isolated local server and opens the page. The launcher asks for an optional
+PCSX2 PNACH file and enabled section while adding a game. For automation or
+more control, `ps2ctl help` lists the direct commands; `ps2ctl port` accepts
+`--frames`, `--no-explore`, `--native-only`, `--quick`, `--pnach`, and
+`--pnach-section`.
 
-`port.sh` takes a disc image (an ISO, a CD dumped as BIN and CUE, or a ZIP or 7z archive holding one) and does the whole job. CD images with 2352-byte sectors are turned into an ISO on the way, so the BIN/CUE pair needs no converting by hand. It reads the boot program named in the disc's `SYSTEM.CNF`, translates its machine code to C++, and then runs the game headless a few times. Static analysis cannot see every function a game reaches through pointers, so each run writes down the addresses it could not find, the script adds them as entry points and translates again, until a run gets through without new ones. The same runs record the vector unit microprograms the game uploads, which are compiled ahead of time as well. Last it builds the page into `build/web-mygame` and the native runner into `build/native-mygame`. God of War II goes from ISO to page in three and a half minutes on an 8-core laptop.
+`ps2ctl port` reads the boot program from the disc's `SYSTEM.CNF`, translates it to C++, explores the game in the native runner to discover code reached through pointers, compiles the recorded vector-unit programs and builds the native and browser versions. Raw CD sectors are converted into ISO sectors automatically. The builds go into `build/web-mygame` and `build/native-mygame`.
 
-The exploring runs press start and then cross every five seconds, which gets most games through their title screens, and put an empty memory card in slot 1 the way the page does, so they follow the path a player takes. `--press 900:cross` replaces that with your own inputs and `--frames` sets how long each run lasts. Frames from the last run land in `games/mygame/shots`, which is the quickest way to see how far a new game gets. `ps2ctl build mygame` rebuilds only the page.
+The exploring runs press start and then cross every five seconds, and put an empty memory card in slot 1. `--frames 900` sets how long each run lasts. `ps2ctl build mygame` rebuilds the browser version; `ps2ctl build mygame --native` rebuilds the native version.
 
-Playing finds what those runs missed. Code the translation lacks runs in an interpreter instead of stopping the game, and vector unit programs the build lacks are compiled on the fly in the page and interpreted natively. Both are written down for the next build: `ps2ctl serve mygame` keeps what the page meets, the native runner does the same on its own, and `ps2ctl port mygame "My Game.iso" --no-explore` then translates them.
+Playing finds what those runs missed. Code the translation lacks runs in an interpreter instead of stopping the game, and vector-unit programs the build lacks are compiled on the fly in the page and interpreted natively. `ps2ctl serve mygame` keeps discoveries from the browser for the next `ps2ctl port mygame "My Game.iso" --no-explore` run.
 
-Patch files made for PCSX2 work as well. `ps2ctl port` prints the CRC that PCSX2 puts in a game's patch file name, and `--pnach SCUS-97481_2F123FD8.pnach --pnach-section "Widescreen 16:9"` applies the lines outside any section plus the sections you name, the way ticking them in PCSX2 does. Patches that land in the executable are written into it before it is translated, so patches to code take effect, and every patch is also written into memory at boot or every frame as its line asks.
+The native runtime accepts the selected patch list at boot or every frame. PNACH patches that modify executable bytes are applied before translation; other patches are recorded for the runtime.
 
 A game may also rewrite its own code: its executable declares an executable segment with no file contents and unpacks a different image into it as the game goes, the way Kingdom Hearts II swaps the module running its boot and menus. No single translation of such a segment can be right, so the exploring runs capture each image the game puts there, translate one per distinct code, and the runtime serves a call into the window from the image whose code is actually in place, checking it word by word. Data in the window the game rewrites freely never matches wrong, and a recapture of a known image folds into the image of the same code.
 
-Some games boot a small program that plays the intros and then starts the real game from another executable on the disc with `LoadExecPS2`. `port.sh` translates every executable on the disc that the boot program names, and the runtime switches to the right translation when the game asks for it.
+Some games boot a small program that plays the intros and then starts the real game from another executable on the disc with `LoadExecPS2`. The original porting pipeline translates every executable on the disc that the boot program names, and the runtime switches to the right translation when the game asks for it. The current native workbench migration is still filling in this and code-overlay capture support.
 
 About a dozen games have been tried since, and how far each gets varies. A game nobody has tried may still stop at a system call or an IOP library function that is not implemented, which the runner logs as `[sys] unhandled syscall` or `[iop] missing <library> #<n>`, or use a GS feature the renderer does not handle.
 
@@ -112,7 +113,7 @@ The page puts a memory card in slot 1 and keeps it in the browser's storage for 
 
 ## Hosting
 
-The page uses SharedArrayBuffer for its threads, so it has to be served cross-origin isolated, with `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`. `scripts/serve.py` sends both headers and supports the Range requests the disc streaming relies on. Anyone who can reach the server can load the game, so keep it to yourself.
+The page uses SharedArrayBuffer for its threads, so it has to be served cross-origin isolated, with `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`. The workbench's built-in server sends both headers and supports the Range requests the disc streaming relies on. Anyone who can reach the server can load the game, so keep it to yourself.
 
 ## Legal
 
