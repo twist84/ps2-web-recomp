@@ -939,7 +939,15 @@ int port_game(int argc, char** argv)
         if (build_tools() != 0) return 1;
         std::cout << "Translating game code...\n" << std::flush;
         if (translate_game(elf, entries, generated, modules, programs) != 0) return 1;
-        if (build_native_target && build_native(name, generated, quick) != 0) return 1;
+        if (build_native_target)
+        {
+#ifdef _WIN32
+            std::cout << "Building headless discovery runner...\n" << std::flush;
+#else
+            std::cout << "Building native game...\n" << std::flush;
+#endif
+            if (build_native(name, generated, quick) != 0) return 1;
+        }
 
         if (explore)
         {
@@ -965,6 +973,8 @@ int port_game(int argc, char** argv)
             }
             for (unsigned round = 0; round < rounds; ++round)
             {
+                std::cout << "Running discovery round " << (round + 1) << '/' << rounds
+                          << " for " << frames << " frames...\n" << std::flush;
                 std::error_code ec;
                 fs::remove(misses, ec);
                 fs::remove(memory_card, ec);
@@ -998,7 +1008,11 @@ int port_game(int argc, char** argv)
                 for (std::string token; miss_input >> token;)
                     if (std::find(known.begin(), known.end(), token) == known.end() &&
                         std::find(added.begin(), added.end(), token) == added.end()) added.push_back(token);
-                if (added.empty()) break;
+                if (added.empty())
+                {
+                    std::cout << "No new entry points; discovery is complete.\n";
+                    break;
+                }
                 std::ofstream append(entries, std::ios::app);
                 for (const std::string& token : added) append << token << '\n';
                 append.close();
