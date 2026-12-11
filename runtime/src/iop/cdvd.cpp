@@ -1,6 +1,7 @@
 #include "kernel.hpp"
 
 #include "ps2/disc.hpp"
+#include "ps2/system.hpp"
 
 #include "ps2/state.hpp"
 
@@ -85,14 +86,22 @@ void install_cdvd() {
         std::vector<std::uint8_t> data(static_cast<std::size_t>(j.b) * disc::kSector);
         disc::read(j.a, j.b, data.data());
         for (std::size_t i = 0; i < data.size(); ++i) write8(j.c + static_cast<std::uint32_t>(i), data[i]);
+        if (g_options.trace_iop_modules)
+        {
+            std::fprintf(stderr, "[cdvd] completed lsn %u count %u to IOP %08X callback %08X\n", j.a, j.b, j.c, g_cd.callback);
+        }
         finish_command(kCdFuncRead);
     });
     register_hle_library("cdvdman", 0x0101);
     def("cdvdman", 4, "sceCdInit", [](Cpu &c) { c.r[2] = 1; });
     def("cdvdman", 5, "sceCdStandby", [](Cpu &c) { c.r[2] = 1; });
     def("cdvdman", 6, "sceCdRead", [](Cpu &c) {
-        if (g_trace_hle) std::fprintf(stderr, "[cdvd] read lsn %u count %u to 0x%08X\n", arg(c, 0), arg(c, 1), arg(c, 2));
         c.r[2] = start_read(arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3), false) ? 1u : 0u;
+        if (g_trace_hle || g_options.trace_iop_modules)
+        {
+            std::fprintf(stderr, "[cdvd] read lsn %u count %u to 0x%08X %s\n",
+                         arg(c, 0), arg(c, 1), arg(c, 2), c.r[2] ? "accepted" : "busy");
+        }
     });
     register_job(kJobCdSeek, [](const Job &) { finish_command(kCdFuncSeek); });
     def("cdvdman", 7, "sceCdSeek", [](Cpu &c) {

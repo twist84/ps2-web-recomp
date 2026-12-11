@@ -204,7 +204,10 @@ void command(std::uint32_t src, std::uint32_t size) {
         std::memcpy(words, packet, sizeof words);
         if (h->cid == 0x8000000Au) {
             std::fprintf(stderr, "[sif] call server 0x%08X fn %u send %u recv %u mode %u args", words[13] ^ kServerXor, words[8], words[9], words[11], words[12]);
-            for (int i = 0; i < 8; ++i) std::fprintf(stderr, " %08X", ee_read<std::uint32_t>(g_data_addr + i * 4));
+            for (std::uint32_t i = 0; i < std::min(8u, words[9] / 4u); ++i)
+            {
+                std::fprintf(stderr, " %08X", ee_read<std::uint32_t>(g_data_addr + i * 4));
+            }
             std::fprintf(stderr, "\n");
         }
         else if (h->cid == 0x80000009u) std::fprintf(stderr, "[sif] bind 0x%08X\n", words[8]);
@@ -347,6 +350,21 @@ void rpc_finish(iop::Cpu &c) {
         const Call call = it->second;
         g_held_calls.erase(it);
         const std::uint32_t result = c.r[2];
+        if (g_options.trace_iop_modules && call.recv_size)
+        {
+            std::fprintf(stderr, "[sif-reply] server 0x%08X fn %u rpc %u IOP %08X -> EE %08X bytes %u",
+                         t->rpc_server, call.rpc_number, call.rpc_id, result, call.recv, call.recv_size);
+            if (call.recv && result)
+            {
+                for (std::uint32_t i = 0; i < std::min(4u, call.recv_size / 4u); ++i)
+                {
+                    std::uint32_t word;
+                    std::memcpy(&word, iop::ram_ptr(result) + i * 4, sizeof word);
+                    std::fprintf(stderr, " %08X", word);
+                }
+            }
+            std::fprintf(stderr, "\n");
+        }
         if (call.recv && result && call.recv_size) {
             std::memcpy(g_ram + (call.recv & (kRamSize - 1)), iop::ram_ptr(result), (call.recv_size + 3u) & ~3u);
             watch_span(call.recv, (call.recv_size + 3u) & ~3u, "sif:rpc_finish");
@@ -382,8 +400,13 @@ void install_iop_side() {
                 std::fprintf(stderr, "[sif] iop dma 0x%08X -> ee 0x%08X size 0x%X nonzero %u words %08X %08X %08X %08X\n", src, dst, size, nonzero,
                              iop::read32(src), iop::read32(src + 4), iop::read32(src + 8), iop::read32(src + 12));
             }
-            std::memcpy(g_ram + (dst & (kRamSize - 1)), iop::ram_ptr(src), std::min(size, kRamSize - (dst & (kRamSize - 1))));
-            watch_span(dst, std::min(size, kRamSize - (dst & (kRamSize - 1))), "sif:iop_dma");
+            const auto copied = std::min(size, kRamSize - (dst & (kRamSize - 1)));
+            std::memcpy(g_ram + (dst & (kRamSize - 1)), iop::ram_ptr(src), copied);
+            if (g_options.trace_iop_modules && size >= disc::kSector)
+            {
+                std::fprintf(stderr, "[sif-transfer] IOP %08X -> EE %08X copied %u of %u bytes\n", src, dst, copied, size);
+            }
+            watch_span(dst, copied, "sif:iop_dma");
         }
         c.r[2] = g_iop_dma_id++;
         if (callback) iop::kernel::schedule(iop::kernel::now() + 32, iop::kernel::Job{iop::kernel::kJobSifDmaCallback, callback, data});
