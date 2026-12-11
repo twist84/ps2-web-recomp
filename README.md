@@ -96,7 +96,8 @@ the runner's symbols (`nm` must be available).
 `ps2ctl capture-view <capture-dir>` builds the GS capture report and converts
 its PPM screenshots to browser-viewable BMP images.
 `ps2ctl regress record <game>` stores a deterministic native run and its frame
-hashes; `ps2ctl regress [game...]` replays and compares recordings.
+hashes; `ps2ctl regress [game...]` replays and compares recordings, including
+recordings previously made by `scripts/regress.sh`.
 `ps2ctl bench <game> <state...> [--frames N] [--scale N] [--gpu]` runs the
 native save-state benchmark and prints CPU profiling and optional GPU reports.
 `ps2ctl serve` accepts `--host` with an IPv4/IPv6 address or hostname and
