@@ -75,6 +75,7 @@ void print_usage()
         "  core convert <CORE.GT3/GT4> <output.elf>  Convert a GT CORE image\n"
         "  core dump <ram.bin> <start> <end> <entry> <output.elf>\n"
         "  windows <list|capture|disc|seed|pointers> ...\n"
+        "  report gpu <profile-file> [rows]            Summarize GPU profiling output\n"
         "  pnach <crc|apply> ...                     Inspect or apply PCSX2 patches\n"
         "  templates build <game>                    Build MGS2/MGS3 code templates\n"
         "  help                                       Show this help\n\n"
@@ -1797,6 +1798,123 @@ int windows_command(int argc, char** argv)
     }
 }
 
+int gpu_report_command(int argc, char** argv)
+{
+    if ((argc != 4 && argc != 5) || std::string_view(argv[2]) != "gpu")
+    {
+        std::cerr << "Usage: ps2ctl report gpu <profile-file> [rows]\n";
+        return 2;
+    }
+    std::size_t rows = 15;
+    if (argc == 5)
+    {
+        char* end = nullptr;
+        const unsigned long parsed = std::strtoul(argv[4], &end, 10);
+        if (!end || *end || parsed == 0 || parsed > 10000)
+        {
+            std::cerr << "Rows must be an integer from 1 to 10000.\n";
+            return 2;
+        }
+        rows = static_cast<std::size_t>(parsed);
+    }
+    struct s_batch
+    {
+        std::uint64_t m_ns = 0;
+        std::uint64_t m_count = 0;
+        std::uint64_t m_primitives = 0;
+        std::uint64_t m_tiles = 0;
+    };
+    using t_key = std::array<std::string, 7>;
+    std::ifstream input(fs::absolute(unquote_path(argv[3])));
+    if (!input)
+    {
+        std::cerr << "Cannot open GPU profile: " << argv[3] << '\n';
+        return 1;
+    }
+    std::set<std::string> frames;
+    std::map<std::string, std::uint64_t> pipelines;
+    std::map<t_key, s_batch> batches;
+    std::uint64_t total_ns = 0;
+    for (std::string line; std::getline(input, line);)
+    {
+        std::istringstream parser(line);
+        std::vector<std::string> fields;
+        for (std::string value; parser >> value;) fields.push_back(std::move(value));
+        if (fields.size() < 4) continue;
+        auto parse = [&](std::size_t at, std::uint64_t& value)
+        {
+            if (at >= fields.size()) return false;
+            char* end = nullptr;
+            value = std::strtoull(fields[at].c_str(), &end, 10);
+            return end && *end == '\0';
+        };
+        std::uint64_t ns = 0;
+        if (!parse(3, ns)) continue;
+        frames.insert(fields[0]);
+        pipelines[fields[2]] += ns;
+        total_ns += ns;
+        if (fields.size() < 14) continue;
+        std::uint64_t primitives = 0, tiles = 0, kind = 0, formats = 0, flags = 0, textured = 0;
+        if (!parse(6, primitives) || !parse(7, tiles) || !parse(10, kind) ||
+            !parse(11, formats) || !parse(12, flags) || !parse(13, textured)) continue;
+        const std::string size = primitives > 1000 ? "over 1000" : primitives > 16 ? "over 16" : "up to 16";
+        static constexpr std::array<std::string_view, 4> kinds{"triangle", "sprite", "line", "point"};
+        const std::string kind_name = kind < kinds.size() ? std::string(kinds[kind]) : "?";
+        auto hex_byte = [](std::uint64_t value)
+        {
+            std::ostringstream text;
+            text << std::hex << std::setfill('0') << std::setw(2) << (value & 0xff);
+            return text.str();
+        };
+        const t_key key{fields[2], size, kind_name, "frame " + hex_byte(formats),
+            textured ? "texture " + hex_byte(formats >> 8) : "untextured",
+            (flags & 512) ? "z " + hex_byte(formats >> 16) : "no z test",
+            (flags & 8) ? "blend" : ""};
+        s_batch& batch = batches[key];
+        batch.m_ns += ns;
+        ++batch.m_count;
+        batch.m_primitives += primitives;
+        batch.m_tiles += tiles;
+    }
+    if (frames.empty())
+    {
+        std::cerr << "No GPU profile samples.\n";
+        return 1;
+    }
+    const double frame_count = static_cast<double>(frames.size());
+    std::cout << frames.size() << " frames, " << std::fixed << std::setprecision(2)
+              << static_cast<double>(total_ns) / frame_count / 1e6 << " ms of GPU time per frame\n";
+    std::vector<std::pair<std::string, std::uint64_t>> sorted_pipelines(pipelines.begin(), pipelines.end());
+    std::sort(sorted_pipelines.begin(), sorted_pipelines.end(), [](const auto& left, const auto& right)
+        { return left.second > right.second; });
+    for (const auto& [name, ns] : sorted_pipelines)
+        std::cout << "  " << std::left << std::setw(12) << name << std::right << std::setw(6)
+                  << std::setprecision(2) << static_cast<double>(ns) / frame_count / 1e6 << " ms\n";
+    std::cout << "batches per frame by kind: ms, batches, primitives, tiles\n";
+    std::vector<std::pair<t_key, s_batch>> sorted_batches(batches.begin(), batches.end());
+    std::sort(sorted_batches.begin(), sorted_batches.end(), [](const auto& left, const auto& right)
+        { return left.second.m_ns > right.second.m_ns; });
+    for (std::size_t i = 0; i < std::min(rows, sorted_batches.size()); ++i)
+    {
+        const auto& [key, batch] = sorted_batches[i];
+        std::cout << "  " << std::fixed << std::setprecision(2)
+                  << std::setw(6) << static_cast<double>(batch.m_ns) / frame_count / 1e6 << ' '
+                  << std::setw(6) << static_cast<double>(batch.m_count) / frame_count << ' '
+                  << std::setw(8) << static_cast<double>(batch.m_primitives) / frame_count << ' '
+                  << std::setw(8) << static_cast<double>(batch.m_tiles) / frame_count << "  ";
+        bool first = true;
+        for (const auto& field : key)
+        {
+            if (field.empty()) continue;
+            if (!first) std::cout << ", ";
+            std::cout << field;
+            first = false;
+        }
+        std::cout << '\n';
+    }
+    return 0;
+}
+
 int pnach_command(int argc, char** argv)
 {
     if (argc == 4 && std::string_view(argv[2]) == "crc")
@@ -2005,6 +2123,7 @@ int main_impl(int argc, char** argv)
     if (command == "disc") return disc_command(argc, argv);
     if (command == "core") return core_command(argc, argv);
     if (command == "windows") return windows_command(argc, argv);
+    if (command == "report") return gpu_report_command(argc, argv);
     if (command == "pnach") return pnach_command(argc, argv);
     if (command == "templates") return templates_command(argc, argv);
     if (command == "disc") return disc_command(argc, argv);

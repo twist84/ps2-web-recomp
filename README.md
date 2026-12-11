@@ -88,6 +88,7 @@ overlay images stored in AFS archives, and seed window functions or pointers.
 Use `--extra FILE` to include windows that the ELF does not declare.
 `ps2ctl templates build <game>`
 replaces MGS2/MGS3 stage-template extraction when zlib is available.
+`ps2ctl report gpu <profile-file>` summarizes GPU profiling output.
 
 Playing finds what those runs missed. Code the translation lacks runs in an interpreter instead of stopping the game, and vector-unit programs the build lacks are compiled on the fly in the page and interpreted natively. `ps2ctl serve mygame` keeps discoveries from the browser for the next `ps2ctl port mygame "My Game.iso" --no-explore` run.
 
