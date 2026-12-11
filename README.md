@@ -83,9 +83,10 @@ The exploring runs press start and then cross every five seconds, and put an emp
 The lower-level script utilities are also available as native CLI commands:
 `ps2ctl disc info|list|extract|modules|iso`, `ps2ctl core convert|dump`,
 `ps2ctl pnach crc|apply`, and `ps2ctl windows list|capture|disc`. The windows
-commands inspect executable code windows, capture them from RAM dumps, and
-find overlay images stored in AFS archives on the disc. Use `--extra FILE` to
-include windows that the ELF does not declare. `ps2ctl templates build <game>`
+commands inspect executable code windows, capture them from RAM dumps, find
+overlay images stored in AFS archives, and seed window functions or pointers.
+Use `--extra FILE` to include windows that the ELF does not declare.
+`ps2ctl templates build <game>`
 replaces MGS2/MGS3 stage-template extraction when zlib is available.
 
 Playing finds what those runs missed. Code the translation lacks runs in an interpreter instead of stopping the game, and vector-unit programs the build lacks are compiled on the fly in the page and interpreted natively. `ps2ctl serve mygame` keeps discoveries from the browser for the next `ps2ctl port mygame "My Game.iso" --no-explore` run.

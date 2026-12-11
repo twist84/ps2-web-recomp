@@ -74,7 +74,7 @@ void print_usage()
         "  disc <info|list|extract|modules|iso> ...   Inspect and extract disc images\n"
         "  core convert <CORE.GT3/GT4> <output.elf>  Convert a GT CORE image\n"
         "  core dump <ram.bin> <start> <end> <entry> <output.elf>\n"
-        "  windows <list|capture|disc> ...           Inspect or capture executable overlays\n"
+        "  windows <list|capture|disc|seed|pointers> ...\n"
         "  pnach <crc|apply> ...                     Inspect or apply PCSX2 patches\n"
         "  templates build <game>                    Build MGS2/MGS3 code templates\n"
         "  help                                       Show this help\n\n"
@@ -1734,7 +1734,9 @@ int windows_command(int argc, char** argv)
     {
         std::cerr << "Usage: ps2ctl windows list <elf> [--extra FILE]\n"
                      "       ps2ctl windows capture <elf> <ram-dump> <output-dir> [misses] [--extra FILE]\n"
-                     "       ps2ctl windows disc <elf> <disc-image> <output-dir> [--extra FILE]\n";
+                     "       ps2ctl windows disc <elf> <disc-image> <output-dir> [--extra FILE]\n"
+                     "       ps2ctl windows seed <overlay-dir> <entries-file>\n"
+                     "       ps2ctl windows pointers <elf> <ram-dump> <misses-file> [windows.txt] [seed_pointers]\n";
         return 2;
     }
     const std::string_view action(argv[2]);
@@ -1766,6 +1768,23 @@ int windows_command(int argc, char** argv)
         {
             ps2ctl::capture_disc_overlays(fs::absolute(unquote_path(positional[0])),
                 fs::absolute(unquote_path(positional[1])), fs::absolute(unquote_path(positional[2])), extra);
+            return 0;
+        }
+        if (action == "seed" && positional.size() == 2)
+        {
+            const std::size_t count = ps2ctl::seed_overlay_functions(
+                fs::absolute(unquote_path(positional[0])), fs::absolute(unquote_path(positional[1])));
+            std::cout << count << " new overlay function entries\n";
+            return 0;
+        }
+        if (action == "pointers" && positional.size() >= 3 && positional.size() <= 5)
+        {
+            const std::size_t count = ps2ctl::seed_pointer_entries(
+                fs::absolute(unquote_path(positional[0])), fs::absolute(unquote_path(positional[1])),
+                fs::absolute(unquote_path(positional[2])),
+                positional.size() >= 4 ? fs::absolute(unquote_path(positional[3])) : fs::path{},
+                positional.size() >= 5 ? fs::absolute(unquote_path(positional[4])) : fs::path{});
+            std::cout << count << " code pointers found\n";
             return 0;
         }
         std::cerr << "Invalid windows command arguments. Run 'ps2ctl help' for usage.\n";
