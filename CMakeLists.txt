@@ -12,6 +12,16 @@ if(EMSCRIPTEN)
 endif()
 
 if(NOT EMSCRIPTEN)
+    add_executable(ps2ctl host/cli.cpp)
+    target_compile_features(ps2ctl PRIVATE cxx_std_23)
+    file(TO_CMAKE_PATH "${CMAKE_SOURCE_DIR}" PS2_SOURCE_DIR_NORMALIZED)
+    target_compile_definitions(ps2ctl PRIVATE "PS2_SOURCE_DIR=\"${PS2_SOURCE_DIR_NORMALIZED}\"")
+    if(MSVC)
+        target_compile_options(ps2ctl PRIVATE /W4 /WX /permissive-)
+    else()
+        target_compile_options(ps2ctl PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+
     add_executable(eerecomp
         recomp/main.cpp
         recomp/r5900.cpp
