@@ -3,6 +3,15 @@ project(ps2-web-recomp CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+function(ps2_apply_warnings target)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /W4)
+    else()
+        target_compile_options(${target} PRIVATE -Wall -Wextra)
+    endif()
+endfunction()
+
 find_package(Threads REQUIRED)
 if(NOT EMSCRIPTEN)
     find_package(SDL2 QUIET)
@@ -40,10 +49,10 @@ if(NOT EMSCRIPTEN)
         recomp/analysis.cpp
         recomp/codegen.cpp
         recomp/snr2.cpp)
-    target_compile_options(eerecomp PRIVATE -Wall -Wextra)
+    ps2_apply_warnings(eerecomp)
 
     add_executable(eetemplates recomp/templates.cpp)
-    target_compile_options(eetemplates PRIVATE -Wall -Wextra)
+    ps2_apply_warnings(eetemplates)
 
     find_package(ZLIB)
     if(ZLIB_FOUND)
@@ -57,7 +66,7 @@ if(NOT EMSCRIPTEN)
     target_include_directories(vujit_dump PRIVATE runtime/include runtime/src)
     add_executable(vurecomp recomp/vurecomp.cpp)
     target_include_directories(vurecomp PRIVATE runtime/include)
-    target_compile_options(vurecomp PRIVATE -Wall -Wextra)
+    ps2_apply_warnings(vurecomp)
 endif()
 
 add_library(ps2runtime STATIC
@@ -92,7 +101,7 @@ add_library(ps2runtime STATIC
     runtime/src/iop/cdvdfsv.cpp)
 target_include_directories(ps2runtime PUBLIC runtime/include)
 target_include_directories(ps2runtime PRIVATE recomp)
-target_compile_options(ps2runtime PRIVATE -Wall -Wextra)
+ps2_apply_warnings(ps2runtime)
 
 set(PS2_WGPU_DIR "${CMAKE_SOURCE_DIR}/third_party/wgpu-native" CACHE PATH "wgpu-native release folder")
 if(EMSCRIPTEN OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
