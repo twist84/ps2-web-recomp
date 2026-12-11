@@ -570,6 +570,25 @@ fn fetch(s: Setup, xi: i32, yi: i32, k: u32) -> u32 {
     return convert(s, load_texel(addr(s.tf, x, y), k));
 }
 
+const UPSCALED_DECODE: u32 = 0x80000000u;
+
+fn upscaled_wrap(v: i32, size: u32, m: u32, mn: u32, mx: u32) -> u32 {
+    switch m {
+        case 0u { return u32(v) & (size - 1u); }
+        case 1u { return u32(clamp(v, 0, i32(size) - 1)); }
+        case 2u { return u32(clamp(v, i32(mn * 2u), i32((mx + 1u) * 2u) - 1)); }
+        default { return (u32(v) & (mn * 2u + 1u)) | (mx * 2u); }
+    }
+}
+
+fn upscaled_fetch(s: Setup, xi: i32, yi: i32) -> u32 {
+    let width = 2u << s.tw;
+    let height = 2u << s.th;
+    let x = upscaled_wrap(xi, width, mode(s, 24u, 2u), s.minu, s.maxu);
+    let y = upscaled_wrap(yi, height, mode(s, 26u, 2u), s.minv, s.maxv);
+    return decoded[(s.dec & ~UPSCALED_DECODE) + y * width + x];
+}
+
 fn convert(s: Setup, raw: u32) -> u32 {
     switch s.tpsm {
         case 0x00u, 0x30u {
@@ -606,6 +625,20 @@ fn convert(s: Setup, raw: u32) -> u32 {
 }
 
 fn sample(s: Setup, uin: f32, vin: f32, k: u32) -> u32 {
+    if (s.dec != 0xFFFFFFFFu && (s.dec & UPSCALED_DECODE) != 0u) {
+        let su = uin * 2.0;
+        let sv = vin * 2.0;
+        if (!has(s, F_BILINEAR)) {
+            return upscaled_fetch(s, i32(floor(su)), i32(floor(sv)));
+        }
+        let u = su - 0.5;
+        let v = sv - 0.5;
+        let x0 = i32(floor(u));
+        let y0 = i32(floor(v));
+        return blend4(upscaled_fetch(s, x0, y0), upscaled_fetch(s, x0 + 1, y0),
+            upscaled_fetch(s, x0, y0 + 1), upscaled_fetch(s, x0 + 1, y0 + 1),
+            u - f32(x0), v - f32(y0));
+    }
     if (!has(s, F_BILINEAR)) {
         return fetch(s, i32(floor(uin)), i32(floor(vin)), k);
     }
@@ -1078,6 +1111,10 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
 }
 
 @compute @workgroup_size(64)
+fn decode_source(s: Setup, xi: i32, yi: i32) -> u32 {
+    return convert(s, load_at(addr(s.tf, texel_x(s, xi), texel_y(s, yi)), 0u));
+}
+
 fn decode(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x + gid.y * 64u * 1024u;
     if (i >= prm(2u)) {
@@ -1086,7 +1123,22 @@ fn decode(@builtin(global_invocation_id) gid: vec3<u32>) {
     let s = load_setup(prm(0u));
     let x = i & ((1u << s.tw) - 1u);
     let y = i >> s.tw;
-    decoded[prm(1u) + i] = convert(s, load_at(addr(s.tf, x, y), 0u));
+    let center = decode_source(s, i32(x), i32(y));
+    if ((s.dec & UPSCALED_DECODE) == 0u) {
+        decoded[prm(1u) + i] = center;
+        return;
+    }
+    let north = decode_source(s, i32(x), i32(y) - 1);
+    let west = decode_source(s, i32(x) - 1, i32(y));
+    let east = decode_source(s, i32(x) + 1, i32(y));
+    let south = decode_source(s, i32(x), i32(y) + 1);
+    let edge = north != south && west != east;
+    let width = 2u << s.tw;
+    let out = prm(1u) + (y * 2u) * width + x * 2u;
+    decoded[out] = select(center, west, edge && west == north);
+    decoded[out + 1u] = select(center, east, edge && north == east);
+    decoded[out + width] = select(center, west, edge && west == south);
+    decoded[out + width + 1u] = select(center, east, edge && south == east);
 }
 
 @compute @workgroup_size(64)

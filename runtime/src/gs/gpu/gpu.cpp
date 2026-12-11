@@ -48,6 +48,8 @@ constexpr std::uint32_t kPrimWords = 28;
 constexpr std::uint32_t kSetupWords = 25;
 constexpr std::uint32_t kDecodedWords = 4u << 20;
 constexpr std::uint32_t kDecodePrims = 64;
+constexpr std::uint32_t kUpscaledDecode = 0x80000000u;
+constexpr std::uint32_t kUpscaleSourceWords = 65536u;
 
 Mode g_mode = Mode::off;
 std::uint64_t g_dispatches[kPipelines] = {}, g_submits = 0;
@@ -78,6 +80,7 @@ WGPUBuffer g_vram = nullptr, g_tables = nullptr, g_params = nullptr, g_data = nu
 std::uint32_t g_decoded_used = 0;
 bool g_rendered[512] = {};
 bool g_decode = true;
+bool g_texture_upscale = false;
 std::uint64_t g_params_size = 0, g_data_size = 0;
 WGPUBindGroupLayout g_layout = nullptr;
 WGPUPipelineLayout g_pipeline_layout = nullptr;
@@ -476,34 +479,56 @@ std::vector<Decode> g_decodes;
 void plan_decodes(std::uint32_t prims) {
     Batch &b = g_batch;
     g_decodes.clear();
-    if (!g_decode || prims <= kDecodePrims) return;
+    if (!g_decode || (prims <= kDecodePrims && !g_texture_upscale)) return;
     const std::uint32_t setups = static_cast<std::uint32_t>(b.setups.size() / kSetupWords);
     static const int kKey[] = {12, 13, 14, 15, 16, 17, 20, 22};
     for (std::uint32_t i = 0; i < setups; ++i) {
         std::uint32_t *w = b.setups.data() + i * kSetupWords;
         if (!(w[0] & 2u)) continue;
+        bool upscale = g_texture_upscale && w[24] == 0xFFFFFFFFu && w[13] != 0u;
+        switch (w[14]) {
+        case 0x00u: case 0x01u: case 0x02u: case 0x0Au: case 0x13u: case 0x14u:
+            break;
+        default:
+            upscale = false;
+            break;
+        }
+        const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
+        const std::uint32_t width = 1u << tw, height = 1u << th;
+        const std::uint32_t words = width * height;
+        const auto valid_axis = [](std::uint32_t mode, std::uint32_t region, std::uint32_t size) {
+            const auto lo = region & 0x3FFu, hi = region >> 16;
+            return mode < 2u || (mode == 2u && lo <= hi && hi < size);
+        };
+        upscale = upscale && words <= kUpscaleSourceWords &&
+            valid_axis((w[7] >> 24) & 3u, w[18], width) &&
+            valid_axis((w[7] >> 26) & 3u, w[19], height) &&
+            !rendered(pages(w[12], w[13], w[14], 0, 0,
+                static_cast<int>(width) - 1, static_cast<int>(height) - 1));
         bool shared = false;
         for (const Decode &d : g_decodes) {
             const std::uint32_t *o = b.setups.data() + d.setup * kSetupWords;
+            if (((o[24] & kUpscaledDecode) != 0u) != upscale) continue;
             bool same = (o[0] & 32768u) == (w[0] & 32768u);
             for (int k : kKey) same = same && o[k] == w[k];
+            if (upscale) same = same && o[7] == w[7] && o[18] == w[18] && o[19] == w[19];
             if (same) {
-                w[24] = d.offset;
+                w[24] = d.offset | (upscale ? kUpscaledDecode : 0u);
                 shared = true;
                 break;
             }
         }
         if (shared) continue;
-        const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
         const std::uint32_t mu = (w[7] >> 24) & 3u, mv = (w[7] >> 26) & 3u;
         const auto inside = [](std::uint32_t mode, std::uint32_t region, std::uint32_t size) { return mode < 2 || ((region & 0x3FFu) < (1u << size) && (region >> 16) < (1u << size)); };
         if (!inside(mu, w[18], tw) || !inside(mv, w[19], th)) continue;
         const std::uint32_t words = 1u << (tw + th);
-        if (g_decoded_used + words > kDecodedWords) continue;
+        const std::uint32_t output_words = words * (upscale ? 4u : 1u);
+        if (g_decoded_used + output_words > kDecodedWords) continue;
         if (g_scale > 1 && rendered(pages(w[12], w[13], w[14], 0, 0, (1 << tw) - 1, (1 << th) - 1))) continue;
-        w[24] = g_decoded_used;
+        w[24] = g_decoded_used | (upscale ? kUpscaledDecode : 0u);
         g_decodes.push_back({i, g_decoded_used, words});
-        g_decoded_used += words;
+        g_decoded_used += output_words;
     }
 }
 
@@ -1250,6 +1275,15 @@ bool init(Mode m) {
         }
     }
     if (const char *scale = std::getenv("PS2_SCALE")) g_scale = std::clamp<std::uint32_t>(static_cast<std::uint32_t>(std::atoi(scale)), 1u, 3u);
+    g_texture_upscale = false;
+    if (const char *upscale = std::getenv("PS2_TEXTURE_UPSCALE")) {
+        g_texture_upscale = std::strcmp(upscale, "2") == 0;
+        if (!g_texture_upscale && std::strcmp(upscale, "0") != 0) {
+            std::fprintf(stderr, "[gpu] invalid PS2_TEXTURE_UPSCALE (expected 0 or 2)\n");
+            return false;
+        }
+    }
+    std::fprintf(stderr, "[gpu] texture upscale=%u (Scale2x)\n", g_texture_upscale ? 2u : 0u);
     g_copy_words = (1u << 20) * g_scale * g_scale;
     g_tiles_per_row = (2048 * static_cast<int>(g_scale) + 15) / 16;
     g_tile_count.assign(static_cast<std::size_t>(g_tiles_per_row) * g_tiles_per_row, 0);
