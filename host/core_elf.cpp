@@ -207,4 +207,20 @@ void convert_core_to_elf(const std::filesystem::path& core,
     if (!file) throw std::runtime_error("cannot write converted CORE ELF");
 }
 
+void convert_dump_to_elf(const std::filesystem::path& dump,
+                         std::uint32_t start, std::uint32_t end,
+                         std::uint32_t entry, const std::filesystem::path& elf)
+{
+    if (start >= end || entry < start || entry >= end)
+        throw std::runtime_error("entry must lie inside a non-empty dump range");
+    const auto image = read_file(dump);
+    if (end > image.size()) throw std::runtime_error("dump range exceeds the RAM image");
+    s_core_segment segment{start, {image.begin() + start, image.begin() + end}};
+    const auto output = make_elf(entry, {segment});
+    std::filesystem::create_directories(elf.parent_path());
+    std::ofstream file(elf, std::ios::binary | std::ios::trunc);
+    file.write(reinterpret_cast<const char*>(output.data()), static_cast<std::streamsize>(output.size()));
+    if (!file) throw std::runtime_error("cannot write dump ELF");
+}
+
 }

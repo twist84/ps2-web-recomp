@@ -71,6 +71,7 @@ void print_usage()
         "  setup [--native-only] [--llvm ROOT]         Prepare the toolchain\n"
         "  disc <info|list|extract|modules|iso> ...   Inspect and extract disc images\n"
         "  core convert <CORE.GT3/GT4> <output.elf>  Convert a GT CORE image\n"
+        "  core dump <ram.bin> <start> <end> <entry> <output.elf>\n"
         "  pnach <crc|apply> ...                     Inspect or apply PCSX2 patches\n"
         "  templates build <game>                    Build MGS2/MGS3 code templates\n"
         "  help                                       Show this help\n\n"
@@ -1600,22 +1601,60 @@ int disc_command(int argc, char** argv)
 
 int core_command(int argc, char** argv)
 {
-    if (argc != 5 || std::string_view(argv[2]) != "convert")
+    if (argc == 5 && std::string_view(argv[2]) == "convert")
     {
-        std::cerr << "Usage: ps2ctl core convert <CORE.GT3|CORE.GT4> <output.elf>\n";
+        try
+        {
+            ps2ctl::convert_core_to_elf(fs::absolute(unquote_path(argv[3])),
+                                        fs::absolute(unquote_path(argv[4])));
+            return 0;
+        }
+        catch (const std::exception& exception)
+        {
+            std::cerr << "CORE conversion failed: " << exception.what() << '\n';
+            return 1;
+        }
+    }
+    if (argc == 8 && std::string_view(argv[2]) == "dump")
+    {
+        auto parse_address = [](const char* value, std::uint32_t& result)
+        {
+            char* end = nullptr;
+            const unsigned long parsed = std::strtoul(value, &end, 16);
+            if (!end || *end || end == value || parsed > 0xfffffffful) return false;
+            result = static_cast<std::uint32_t>(parsed);
+            return true;
+        };
+        std::uint32_t start = 0, end = 0, entry = 0;
+        if (!parse_address(argv[4], start) || !parse_address(argv[5], end) ||
+            !parse_address(argv[6], entry))
+        {
+            std::cerr << "Dump addresses must be hexadecimal values.\n";
+            return 2;
+        }
+        try
+        {
+            ps2ctl::convert_dump_to_elf(fs::absolute(unquote_path(argv[3])), start, end, entry,
+                                        fs::absolute(unquote_path(argv[7])));
+            std::cout << "0x" << std::hex << std::setfill('0') << std::setw(8) << start << "-0x"
+                      << std::setw(8) << end << " entry 0x" << std::setw(8) << entry << " -> "
+                      << argv[7] << '\n';
+            return 0;
+        }
+        catch (const std::exception& exception)
+        {
+            std::cerr << "RAM dump conversion failed: " << exception.what() << '\n';
+            return 1;
+        }
+    }
+    if (std::string_view(argv[2]) != "convert")
+    {
+        std::cerr << "Usage: ps2ctl core convert <CORE.GT3|CORE.GT4> <output.elf>\n"
+                     "       ps2ctl core dump <ram.bin> <start> <end> <entry> <output.elf>\n";
         return 2;
     }
-    try
-    {
-        ps2ctl::convert_core_to_elf(fs::absolute(unquote_path(argv[3])),
-                                    fs::absolute(unquote_path(argv[4])));
-        return 0;
-    }
-    catch (const std::exception& exception)
-    {
-        std::cerr << "CORE conversion failed: " << exception.what() << '\n';
-        return 1;
-    }
+    std::cerr << "Usage: ps2ctl core convert <CORE.GT3|CORE.GT4> <output.elf>\n";
+    return 2;
 }
 
 int pnach_command(int argc, char** argv)
