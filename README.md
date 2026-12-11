@@ -52,7 +52,7 @@ Along the way it also needed a boot path like the BIOS gives, a module loaded fr
 
 ## Port a game of your own
 
-You need CMake, Ninja and a C++23 compiler. Browser builds are supported from Windows, Linux and macOS. The native runtime is supported on Linux and macOS; SDL2 development files enable its window, audio and controller support. `ps2ctl setup` prepares the pinned Emscripten SDK and installs wgpu-native where the native renderer uses it. You can point it at an existing Emscripten install with `EMSDK`. The workbench accepts ISO images and raw BIN/CUE images. Expect about 300 MB of disk space per game for generated code and builds.
+You need CMake, Ninja and a C++23 compiler. Browser builds are supported from Windows, Linux and macOS. The native runtime is supported on Linux and macOS; SDL2 development files enable its window, audio and controller support. `ps2ctl setup` prepares the pinned Emscripten SDK and installs wgpu-native where the native renderer uses it. You can point it at an existing Emscripten install with `EMSDK`. The workbench accepts ISO, raw BIN/CUE, ZIP and 7z disc images; 7-Zip must be on `PATH` for archive input. Expect about 300 MB of disk space per game for generated code and builds.
 
 ```bash
 git clone https://github.com/snuri00/ps2-web-recomp.git
@@ -79,6 +79,11 @@ browser game. Native windowed play remains a Linux/macOS workflow.
 `ps2ctl port` reads the boot program from the disc's `SYSTEM.CNF`, extracts relocatable modules and referenced secondary executables, translates the code to C++, and explores the game in the native runner to discover code reached through pointers. Exploration also compiles recorded vector-unit programs, saves screenshots, and can start from a raw or gzip-compressed snapshot. Raw CD sectors are converted into ISO sectors automatically. The builds go into `build/web-mygame` and `build/native-mygame`.
 
 The exploring runs press start and then cross every five seconds, and put an empty memory card in slot 1. `--frames 900` sets how long each run lasts. `ps2ctl build mygame` rebuilds the browser version; `ps2ctl build mygame --native` rebuilds the native version.
+
+The lower-level script utilities are also available as native CLI commands:
+`ps2ctl disc info|list|extract|modules|iso`, `ps2ctl core convert`, and
+`ps2ctl pnach crc|apply`. `ps2ctl templates build <game>` replaces the MGS2/MGS3
+stage-template script workflow when zlib is available.
 
 Playing finds what those runs missed. Code the translation lacks runs in an interpreter instead of stopping the game, and vector-unit programs the build lacks are compiled on the fly in the page and interpreted natively. `ps2ctl serve mygame` keeps discoveries from the browser for the next `ps2ctl port mygame "My Game.iso" --no-explore` run.
 

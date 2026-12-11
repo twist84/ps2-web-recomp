@@ -6,9 +6,11 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <map>
 #include <optional>
@@ -67,6 +69,10 @@ void print_usage()
         "  run <name> [runtime-options]               Launch the native version\n"
         "  doctor                                     Check local build tools\n"
         "  setup [--native-only] [--llvm ROOT]         Prepare the toolchain\n"
+        "  disc <info|list|extract|modules|iso> ...   Inspect and extract disc images\n"
+        "  core convert <CORE.GT3/GT4> <output.elf>  Convert a GT CORE image\n"
+        "  pnach <crc|apply> ...                     Inspect or apply PCSX2 patches\n"
+        "  templates build <game>                    Build MGS2/MGS3 code templates\n"
         "  help                                       Show this help\n\n"
         "Port options: --frames N, --rounds N, --press F:BUTTON, --state FILE,\n"
         "             --no-explore, --native-only, --quick, --pnach FILE,\n"
@@ -467,12 +473,20 @@ int build_tools(const std::optional<fs::path>& llvm_override = std::nullopt)
     }
     const fs::path build = tool_build_directory();
     if (cmake_configure(build, {"-DCMAKE_CXX_COMPILER=" + compiler.string()}) != 0) return 1;
-    return cmake_build(build, {"eerecomp", "vurecomp"});
+    std::vector<std::string> targets{"eerecomp", "vurecomp", "eetemplates"};
+#ifdef PS2CTL_HAS_ZLIB
+    targets.emplace_back("mgs_stages");
+#endif
+    return cmake_build(build, targets);
 #else
     static_cast<void>(llvm_override);
     const fs::path build = g_root / "build" / "tools";
     if (cmake_configure(build, {}) != 0) return 1;
-    return cmake_build(build, {"eerecomp", "vurecomp"});
+    std::vector<std::string> targets{"eerecomp", "vurecomp", "eetemplates"};
+#ifdef PS2CTL_HAS_ZLIB
+    targets.emplace_back("mgs_stages");
+#endif
+    return cmake_build(build, targets);
 #endif
 }
 
@@ -537,6 +551,75 @@ std::string source_fingerprint(const fs::path& path)
     const auto modified = fs::last_write_time(absolute).time_since_epoch().count();
     return absolute.string() + "\t" + std::to_string(size) + "\t" +
            std::to_string(static_cast<long long>(modified));
+}
+
+class c_temporary_directory
+{
+public:
+    explicit c_temporary_directory(fs::path path) : m_path(std::move(path))
+    {
+        std::error_code ec;
+        fs::remove_all(m_path, ec);
+        fs::create_directories(m_path);
+    }
+
+    ~c_temporary_directory()
+    {
+        std::error_code ec;
+        fs::remove_all(m_path, ec);
+    }
+
+    const fs::path& path() const { return m_path; }
+
+private:
+    fs::path m_path;
+};
+
+fs::path archived_disc_image(const fs::path& source, const fs::path& destination)
+{
+    std::optional<fs::path> archiver = find_program("7z");
+    if (!archiver) archiver = find_program("7zz");
+    if (!archiver) archiver = find_program("7za");
+    if (!archiver)
+        throw std::runtime_error("ZIP/7z input needs 7-Zip (7z/7zz) on PATH");
+    const std::string output_option = "-o" + destination.string();
+    if (run_process({archiver->string(), "x", "-y", output_option, source.string()}) != 0)
+        throw std::runtime_error("could not extract disc archive");
+
+    std::vector<fs::path> candidates;
+    for (const auto& entry : fs::recursive_directory_iterator(destination))
+    {
+        if (!entry.is_regular_file()) continue;
+        const std::string extension = lowercase(entry.path().extension().string());
+        if (extension == ".iso" || extension == ".bin" || extension == ".img") candidates.push_back(entry.path());
+    }
+    const auto rank = [](const fs::path& path)
+    {
+        const std::string extension = lowercase(path.extension().string());
+        return extension == ".iso" ? 0 : extension == ".bin" ? 1 : 2;
+    };
+    std::sort(candidates.begin(), candidates.end(), [&](const fs::path& left, const fs::path& right)
+    {
+        if (rank(left) != rank(right)) return rank(left) < rank(right);
+        return fs::file_size(left) > fs::file_size(right);
+    });
+    if (candidates.empty()) throw std::runtime_error("archive contains no ISO, BIN, or IMG image");
+    return candidates.front();
+}
+
+void normalize_disc_source(const fs::path& source, const fs::path& iso, const std::string& game_name)
+{
+    const std::string extension = lowercase(source.extension().string());
+    if (extension != ".zip" && extension != ".7z")
+    {
+        ps2ctl::make_iso(source, iso);
+        return;
+    }
+    const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
+    c_temporary_directory temporary(g_root / "build" / "workbench" /
+        ("disc-archive-" + game_name + "-" + std::to_string(nonce)));
+    const fs::path contained_image = archived_disc_image(source, temporary.path());
+    ps2ctl::make_iso(contained_image, iso);
 }
 
 std::vector<std::uint8_t> read_file(const fs::path& path)
@@ -866,8 +949,9 @@ int port_game(int argc, char** argv)
     {
         if (!fs::is_regular_file(source)) throw std::runtime_error("disc image does not exist: " + source.string());
         const std::string extension = lowercase(source.extension().string());
-        if (extension != ".iso" && extension != ".bin" && extension != ".img" && extension != ".cue")
-            throw std::runtime_error("use an ISO, raw BIN/IMG, or CUE image");
+        if (extension != ".iso" && extension != ".bin" && extension != ".img" &&
+            extension != ".cue" && extension != ".zip" && extension != ".7z")
+            throw std::runtime_error("use an ISO, raw BIN/IMG, CUE sheet, ZIP, or 7z archive");
         const fs::path game = g_root / "games" / name;
         const fs::path disc_root = game / "disc";
         const fs::path generated = g_root / "generated" / name;
@@ -910,7 +994,7 @@ int port_game(int argc, char** argv)
         else
         {
             std::cout << "Copying/normalizing disc image...\n" << std::flush;
-            ps2ctl::make_iso(source, iso);
+            normalize_disc_source(source, iso, name);
         }
         std::cout << "Reading ISO filesystem...\n" << std::flush;
         ps2ctl::c_disc_image image(iso);
@@ -1375,6 +1459,275 @@ int run_command(int argc, char** argv)
 #endif
 }
 
+bool glob_match(std::string_view pattern, std::string_view value)
+{
+    std::size_t p = 0;
+    std::size_t v = 0;
+    std::size_t star = std::string_view::npos;
+    std::size_t retry = 0;
+    while (v < value.size())
+    {
+        const char pc = p < pattern.size() ? static_cast<char>(std::toupper(static_cast<unsigned char>(pattern[p]))) : '\0';
+        const char vc = static_cast<char>(std::toupper(static_cast<unsigned char>(value[v])));
+        if (p < pattern.size() && (pc == '?' || pc == vc))
+        {
+            ++p;
+            ++v;
+        }
+        else if (p < pattern.size() && pc == '*')
+        {
+            star = p++;
+            retry = v;
+        }
+        else if (star != std::string_view::npos)
+        {
+            p = star + 1;
+            v = ++retry;
+        }
+        else return false;
+    }
+    while (p < pattern.size() && pattern[p] == '*') ++p;
+    return p == pattern.size();
+}
+
+int disc_command(int argc, char** argv)
+{
+    if (argc < 4)
+    {
+        std::cerr << "Usage: ps2ctl disc <info|list|extract|modules|iso> <image> [destination] [patterns...]\n";
+        return 2;
+    }
+    const std::string action = argv[2];
+    const fs::path source = fs::absolute(unquote_path(argv[3]));
+    try
+    {
+        if (action == "iso")
+        {
+            if (argc != 5)
+            {
+                std::cerr << "Usage: ps2ctl disc iso <source.bin|source.cue|source.zip|source.7z> <destination.iso>\n";
+                return 2;
+            }
+            const fs::path destination = fs::absolute(unquote_path(argv[4]));
+            normalize_disc_source(source, destination, destination.stem().string());
+            return 0;
+        }
+        if (action != "info" && action != "list" && action != "extract" && action != "modules")
+        {
+            std::cerr << "Unknown disc action: " << action << '\n';
+            return 2;
+        }
+        if ((action == "extract" || action == "modules") && argc < 5)
+        {
+            std::cerr << "Usage: ps2ctl disc " << action << " <image> <destination> [patterns...]\n";
+            return 2;
+        }
+        ps2ctl::c_disc_image image(source);
+        const auto files = image.files();
+        if (action == "info")
+        {
+            const auto layers = image.layers();
+            for (std::size_t i = 0; i < layers.size(); ++i)
+                std::cout << "layer " << i << ": volume " << layers[i].m_volume << ", base sector "
+                          << layers[i].m_base << ", " << layers[i].m_sectors << " sectors\n";
+            const auto system = image.find("SYSTEM.CNF");
+            if (system)
+            {
+                const auto bytes = image.read_range(*system, 0, system->m_size);
+                std::cout.write(reinterpret_cast<const char*>(bytes.data()),
+                                static_cast<std::streamsize>(bytes.size()));
+                if (!bytes.empty() && bytes.back() != '\n') std::cout << '\n';
+            }
+            else std::cout << "SYSTEM.CNF not found\n";
+            return 0;
+        }
+        if (action == "list")
+        {
+            for (const auto& file : files)
+                std::cout << file.m_layer << ' ' << std::setw(10) << (file.m_offset / 2048) << ' '
+                          << std::setw(12) << file.m_size << "  " << file.m_path << '\n';
+            return 0;
+        }
+        const fs::path destination = fs::absolute(unquote_path(argv[4]));
+        if (action == "modules")
+        {
+            extract_modules(image, files, destination);
+            return 0;
+        }
+        std::vector<std::string> patterns;
+        std::uint64_t limit = 64ull << 20;
+        for (int i = 5; i < argc; ++i)
+        {
+            const std::string argument = argv[i];
+            if (argument == "--limit" && i + 1 < argc)
+            {
+                char* end = nullptr;
+                const unsigned long long mib = std::strtoull(argv[++i], &end, 10);
+                if (!end || *end)
+                {
+                    std::cerr << "--limit must be an integer number of MiB.\n";
+                    return 2;
+                }
+                limit = mib << 20;
+            }
+            else patterns.push_back(argument);
+        }
+        std::size_t extracted = 0;
+        for (const auto& file : files)
+        {
+            if (!patterns.empty() && std::none_of(patterns.begin(), patterns.end(), [&](const std::string& pattern)
+                { return glob_match(pattern, file.m_path); })) continue;
+            if (patterns.empty() && limit && file.m_size > limit)
+            {
+                std::cout << "left in the image: " << file.m_path << " (" << (file.m_size >> 20) << " MiB)\n";
+                continue;
+            }
+            const fs::path relative = fs::path(file.m_path).lexically_normal();
+            if (relative.empty() || relative.is_absolute() || *relative.begin() == "..")
+                throw std::runtime_error("unsafe path on disc: " + file.m_path);
+            image.extract(file, destination / relative);
+            ++extracted;
+        }
+        std::cout << extracted << " files extracted to " << destination.string() << '\n';
+        return 0;
+    }
+    catch (const std::exception& exception)
+    {
+        std::cerr << "Disc operation failed: " << exception.what() << '\n';
+        return 1;
+    }
+}
+
+int core_command(int argc, char** argv)
+{
+    if (argc != 5 || std::string_view(argv[2]) != "convert")
+    {
+        std::cerr << "Usage: ps2ctl core convert <CORE.GT3|CORE.GT4> <output.elf>\n";
+        return 2;
+    }
+    try
+    {
+        ps2ctl::convert_core_to_elf(fs::absolute(unquote_path(argv[3])),
+                                    fs::absolute(unquote_path(argv[4])));
+        return 0;
+    }
+    catch (const std::exception& exception)
+    {
+        std::cerr << "CORE conversion failed: " << exception.what() << '\n';
+        return 1;
+    }
+}
+
+int pnach_command(int argc, char** argv)
+{
+    if (argc == 4 && std::string_view(argv[2]) == "crc")
+    {
+        try
+        {
+            std::cout << std::uppercase << std::hex << ps2ctl::pnach_crc(fs::absolute(unquote_path(argv[3]))) << '\n';
+            return 0;
+        }
+        catch (const std::exception& exception)
+        {
+            std::cerr << "Could not read ELF CRC: " << exception.what() << '\n';
+            return 1;
+        }
+    }
+    if (argc < 7 || std::string_view(argv[2]) != "apply")
+    {
+        std::cerr << "Usage: ps2ctl pnach crc <elf>\n"
+                     "       ps2ctl pnach apply <elf> <patched-elf> <runtime-list> [--section NAME]... <file.pnach>...\n";
+        return 2;
+    }
+    const fs::path input = fs::absolute(unquote_path(argv[3]));
+    const fs::path output = fs::absolute(unquote_path(argv[4]));
+    const fs::path runtime = fs::absolute(unquote_path(argv[5]));
+    std::vector<fs::path> files;
+    std::vector<std::string> sections;
+    for (int i = 6; i < argc; ++i)
+    {
+        const std::string argument = argv[i];
+        if (argument == "--section" && i + 1 < argc) sections.emplace_back(argv[++i]);
+        else files.emplace_back(fs::absolute(unquote_path(argument)));
+    }
+    if (files.empty())
+    {
+        std::cerr << "At least one PNACH file is required.\n";
+        return 2;
+    }
+    try
+    {
+        ps2ctl::apply_patches(input, output, runtime, files, sections);
+        std::cout << "PCSX2 ELF CRC: " << std::uppercase << std::hex << ps2ctl::pnach_crc(input) << '\n';
+        return 0;
+    }
+    catch (const std::exception& exception)
+    {
+        std::cerr << "PNACH application failed: " << exception.what() << '\n';
+        return 1;
+    }
+}
+
+int templates_command(int argc, char** argv)
+{
+    if (argc != 4 || std::string_view(argv[2]) != "build")
+    {
+        std::cerr << "Usage: ps2ctl templates build <game>\n";
+        return 2;
+    }
+#ifndef PS2CTL_HAS_ZLIB
+    std::cerr << "MGS2/MGS3 template extraction requires zlib. Reconfigure with zlib installed.\n";
+    return 1;
+#else
+    const std::string name = argv[3];
+    if (name.empty() || name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != std::string::npos)
+    {
+        std::cerr << "Invalid game name.\n";
+        return 2;
+    }
+    const fs::path game = g_root / "games" / name;
+    const fs::path disc = game / "disc.iso";
+    if (!fs::is_regular_file(disc))
+    {
+        std::cerr << "Disc image is missing: " << disc.string() << '\n';
+        return 2;
+    }
+    if (build_tools() != 0) return 1;
+#ifdef _WIN32
+    const fs::path tools = tool_build_directory();
+#else
+    const fs::path tools = g_root / "build" / "tools";
+#endif
+    const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
+    c_temporary_directory temporary(g_root / "build" / "workbench" /
+        ("template-images-" + name + "-" + std::to_string(nonce)));
+    if (run_process({(tools / ("mgs_stages" + executable_suffix())).string(),
+                     disc.string(), temporary.path().string()}) != 0) return 1;
+    std::ifstream load_file(temporary.path() / "load.txt");
+    std::string load_address;
+    if (!load_file || !(load_file >> load_address))
+    {
+        std::cerr << "Stage extractor did not produce a load address.\n";
+        return 1;
+    }
+    std::vector<fs::path> images;
+    for (const auto& entry : fs::directory_iterator(temporary.path()))
+        if (entry.is_regular_file() && entry.path().extension() == ".bin") images.push_back(entry.path());
+    std::sort(images.begin(), images.end());
+    if (images.empty())
+    {
+        std::cerr << "Stage extractor produced no code images.\n";
+        return 1;
+    }
+    std::vector<std::string> arguments{(tools / ("eetemplates" + executable_suffix())).string(),
+                                       load_address, (game / "templates").string()};
+    for (const fs::path& image : images) arguments.push_back(image.string());
+    std::error_code ec;
+    fs::remove_all(game / "templates", ec);
+    return run_process(arguments);
+#endif
+}
+
 int main_impl(int argc, char** argv)
 {
     if (argc < 2) return interactive_workbench();
@@ -1470,6 +1823,13 @@ int main_impl(int argc, char** argv)
         }
         return setup_workbench(native_only, llvm_root);
     }
+    if (command == "disc") return disc_command(argc, argv);
+    if (command == "core") return core_command(argc, argv);
+    if (command == "pnach") return pnach_command(argc, argv);
+    if (command == "templates") return templates_command(argc, argv);
+    if (command == "disc") return disc_command(argc, argv);
+    if (command == "core") return core_command(argc, argv);
+    if (command == "pnach") return pnach_command(argc, argv);
     std::cerr << "Unknown command: " << command << "\n\n";
     print_usage();
     return 2;

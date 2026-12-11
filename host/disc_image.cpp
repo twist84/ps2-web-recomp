@@ -70,7 +70,9 @@ c_disc_image::c_disc_image(const std::filesystem::path& path)
         {
             throw std::runtime_error("invalid ISO9660 root directory record");
         }
-        return s_layer{base, sectors, read_u32_le(root + 2), read_u32_le(root + 10)};
+        std::string volume(reinterpret_cast<const char*>(block.data() + 40), 32);
+        while (!volume.empty() && (volume.back() == ' ' || volume.back() == '\0')) volume.pop_back();
+        return s_layer{base, sectors, read_u32_le(root + 2), read_u32_le(root + 10), volume};
     };
 
     auto first = read_pvd(16, 0);
@@ -130,7 +132,8 @@ void c_disc_image::walk(const s_layer& layer, std::uint32_t sector, std::uint32_
         if ((record[25] & 2) != 0)
             walk(layer, child_sector, child_size, path, entries, visited);
         else
-            entries.push_back({path, (static_cast<std::uint64_t>(layer.m_base) + child_sector) * k_sector_size,
+            entries.push_back({path, static_cast<std::uint32_t>(&layer - m_layers.data()),
+                               (static_cast<std::uint64_t>(layer.m_base) + child_sector) * k_sector_size,
                                child_size});
     }
 }
@@ -144,6 +147,15 @@ std::vector<s_disc_file> c_disc_image::files()
         walk(layer, layer.m_root_sector, layer.m_root_size, {}, entries, visited);
     }
     return entries;
+}
+
+std::vector<s_disc_layer> c_disc_image::layers() const
+{
+    std::vector<s_disc_layer> result;
+    result.reserve(m_layers.size());
+    for (const s_layer& layer : m_layers)
+        result.push_back({layer.m_volume, layer.m_base, layer.m_sectors});
+    return result;
 }
 
 std::optional<s_disc_file> c_disc_image::find(std::string path)
