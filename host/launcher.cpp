@@ -1,0 +1,644 @@
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <commdlg.h>
+#include <shellapi.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <system_error>
+#include <vector>
+
+namespace
+{
+namespace fs = std::filesystem;
+using strings = std::vector<std::wstring>;
+const fs::path root = PS2_SOURCE_DIR;
+const fs::path preferences = root / "build/workbench";
+const fs::path recent = preferences / "last-game.txt";
+constexpr COLORREF background = RGB(15, 19, 29), panel = RGB(24, 30, 44), field = RGB(35, 43, 61);
+constexpr COLORREF ink = RGB(241, 245, 255), muted = RGB(162, 178, 204), mint = RGB(98, 235, 204);
+constexpr int width = 940, height = 624;
+enum e_page { library, add_game, settings };
+enum e_id
+{
+    home = 100, add, setup, games, play, web, rebuild, folder, fullscreen,
+    game_name, image_path, image_pick, patch_path, patch_pick, import_game,
+    llvm_path, llvm_pick, install, install_web, log_view, log_open, stop, last
+};
+
+HWND window_handle;
+HWND controls[last]{};
+HFONT normal, bold, title, small_font, mono;
+HBRUSH field_brush;
+e_page page = library;
+fs::path cli, log_path;
+std::wstring selected, status = L"Ready", compiled;
+strings queue_next;
+HANDLE process_handle = nullptr, log_handle = INVALID_HANDLE_VALUE;
+bool serving = false, failed = false;
+int dpi = 96;
+int px(int value) { return MulDiv(value, dpi, 96); }
+
+std::wstring value(int id)
+{
+    std::wstring text(GetWindowTextLengthW(controls[id]) + 1, L'\0');
+    text.resize(GetWindowTextW(controls[id], text.data(), static_cast<int>(text.size())));
+    return text;
+}
+
+void set(int id, const std::wstring& text)
+{
+    SetWindowTextW(controls[id], text.c_str());
+}
+
+void control(int id, const wchar_t* cls, const wchar_t* text, DWORD style,
+             int x, int y, int w, int h, HFONT font)
+{
+    HWND handle = CreateWindowExW(0, cls, text, WS_CHILD | WS_TABSTOP | style,
+        px(x), px(y), px(w), px(h), window_handle, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+        GetModuleHandleW(nullptr), nullptr);
+    controls[id] = handle;
+    SendMessageW(handle, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
+}
+
+void button(int id, const wchar_t* text, int x, int y, int w, int h = 40)
+{
+    control(id, L"BUTTON", text, BS_OWNERDRAW, x, y, w, h, bold);
+}
+
+void edit(int id, int x, int y, int w)
+{
+    control(id, L"EDIT", L"", ES_AUTOHSCROLL, x, y, w, 30, normal);
+    SendMessageW(controls[id], EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(px(8), px(8)));
+}
+
+void fill(HDC dc, RECT rect, COLORREF color)
+{
+    SetDCBrushColor(dc, color);
+    FillRect(dc, &rect, reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+}
+
+void label(HDC dc, const std::wstring& text, int x, int y, int w, int h,
+           HFONT font, COLORREF color, UINT align = DT_LEFT)
+{
+    RECT r{px(x), px(y), px(x + w), px(y + h)};
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, color);
+    SelectObject(dc, font);
+    DrawTextW(dc, text.c_str(), -1, &r, align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+}
+
+void draw_item(const DRAWITEMSTRUCT& item)
+{
+    const int id = static_cast<int>(item.CtlID);
+    const bool list = id == games;
+    const bool active = list ? (item.itemState & ODS_SELECTED) != 0 :
+        (id == home + static_cast<int>(page) || id == play || id == import_game || id == install);
+    const bool disabled = (item.itemState & ODS_DISABLED) != 0;
+    HDC dc = item.hDC;
+    RECT r = item.rcItem;
+    fill(dc, r, disabled ? panel : (item.itemState & ODS_SELECTED) && !list ? muted :
+         active ? (list ? RGB(30, 68, 72) : mint) : list ? panel : field);
+    if (list && item.itemID == static_cast<UINT>(-1)) return;
+    std::wstring text;
+    if (list)
+    {
+        text.resize(1 + static_cast<size_t>(SendMessageW(item.hwndItem, LB_GETTEXTLEN, item.itemID, 0)));
+        SendMessageW(item.hwndItem, LB_GETTEXT, item.itemID, reinterpret_cast<LPARAM>(text.data()));
+        r.left += px(14);
+    }
+    else
+    {
+        text = value(id);
+    }
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, disabled ? muted : active ? (list ? mint : background) : ink);
+    SelectObject(dc, bold);
+    DrawTextW(dc, text.c_str(), -1, &r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS |
+              (list ? DT_LEFT : DT_CENTER));
+    if (item.itemState & ODS_FOCUS) DrawFocusRect(dc, &r);
+}
+
+void paint(HDC dc)
+{
+    fill(dc, {0, 0, px(width), px(height)}, background);
+    label(dc, L"PS2", 26, 14, 68, 46, title, mint);
+    label(dc, L"Web Recomp", 103, 17, 220, 42, bold, ink);
+    if (page == library)
+    {
+        label(dc, L"YOUR GAMES", 27, 84, 215, 24, small_font, muted);
+        fill(dc, {px(272), px(89), px(914), px(286)}, panel);
+        // Draw a perspective grid on the right of the game banner.
+        for (int i = 0; i < 20; ++i)
+        {
+            HPEN pen = CreatePen(PS_SOLID, 1, RGB(36, 65 + i * 3, 88 + i * 3));
+            HGDIOBJ old = SelectObject(dc, pen);
+            for (int x = 0; x <= 230; ++x)
+            {
+                const double t = x * 0.027 + i * 0.12;
+                const int y = px(166 + i * 4 + static_cast<int>((36 * std::sin(t) + 14 * std::cos(t * 1.6)) * x / 230));
+                if (!x) MoveToEx(dc, px(684), y, nullptr);
+                else LineTo(dc, px(684 + x), y);
+            }
+            SelectObject(dc, old);
+            DeleteObject(pen);
+        }
+        label(dc, L"NATIVE   /   WINDOWS", 296, 108, 365, 23, small_font, mint);
+        label(dc, selected.empty() ? L"Add your first game" : selected, 295, 140, 380, 56, title, ink);
+        label(dc, selected.empty() ? L"Choose Add game to import a disc image." : compiled,
+              297, 211, 380, 28, normal, muted);
+        label(dc, L"Double-click a game to play", 27, 365, 239, 24, small_font, muted);
+    }
+    else if (page == add_game)
+    {
+        label(dc, L"Add a game", 26, 78, 460, 46, title, ink);
+        label(dc, L"Profile name", 27, 138, 190, 28, bold, muted);
+        label(dc, L"Letters, numbers, underscores and hyphens", 530, 138, 390, 28, small_font, muted);
+        label(dc, L"Disc image", 27, 192, 190, 28, bold, muted);
+        label(dc, L"PNACH (optional)", 27, 246, 190, 28, bold, muted);
+        label(dc, L"Imports the disc, discovers code and builds the native version.", 27, 326, 630, 40, normal, muted);
+    }
+    else
+    {
+        label(dc, L"Tool setup", 26, 78, 500, 46, title, ink);
+        label(dc, L"LLVM SDK", 27, 148, 180, 30, bold, muted);
+        label(dc, L"Choose clang-cl.exe or enter the SDK root. The workbench saves this location.", 27, 192, 880, 30, normal, muted);
+        label(dc, L"Native setup installs SDL2 and wgpu. Browser support also installs Emscripten.", 27, 230, 880, 30, normal, muted);
+    }
+    label(dc, status, 27, 403, 625, 38, bold, failed ? RGB(255, 141, 130) : mint);
+}
+
+void refresh()
+{
+    for (int id = home; id < last; ++id)
+    {
+        const bool visible = id <= setup || (page == library && id >= games && id <= fullscreen) ||
+            (page == add_game && id >= game_name && id <= import_game) ||
+            (page == settings && id >= llvm_path && id <= install_web) ||
+            id == log_view || id == log_open || (id == stop && serving);
+        ShowWindow(controls[id], visible ? SW_SHOW : SW_HIDE);
+        const bool needs_game = id >= play && id <= fullscreen;
+        const bool enabled = id == log_open ? !log_path.empty() :
+            id >= log_view || (!process_handle && (!needs_game || !selected.empty()));
+        EnableWindow(controls[id], enabled);
+        InvalidateRect(controls[id], nullptr, TRUE);
+    }
+    InvalidateRect(window_handle, nullptr, FALSE);
+}
+
+void select_game()
+{
+    const auto index = SendMessageW(controls[games], LB_GETCURSEL, 0, 0);
+    selected.clear();
+    compiled.clear();
+    if (index != LB_ERR)
+    {
+        std::vector<wchar_t> name(1 + static_cast<size_t>(SendMessageW(controls[games], LB_GETTEXTLEN, index, 0)));
+        SendMessageW(controls[games], LB_GETTEXT, index, reinterpret_cast<LPARAM>(name.data()));
+        selected = name.data();
+        std::error_code ec;
+        int count = 0;
+        for (const auto& entry : fs::directory_iterator(root / "games" / selected / "vu1", ec))
+        {
+            if (entry.path().extension() == ".bin") ++count;
+        }
+        compiled = std::to_wstring(count) + L" VU1 recordings";
+        std::ifstream table(root / "generated" / selected / "vu1_table.cpp");
+        int programs = 0;
+        for (std::string line; std::getline(table, line);)
+        {
+            if (line.starts_with("    {0x")) ++programs;
+        }
+        compiled += L"    /    " + std::to_wstring(programs) + L" generated programs";
+    }
+    refresh();
+}
+
+void load_library()
+{
+    std::error_code ec;
+    HWND list = controls[games];
+    SendMessageW(list, LB_RESETCONTENT, 0, 0);
+    for (const auto& entry : fs::directory_iterator(root / "games", ec))
+    {
+        if (!entry.is_directory()) continue;
+        const auto name = entry.path().filename().wstring();
+        SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name.c_str()));
+    }
+    const auto index = SendMessageW(list, LB_FINDSTRINGEXACT, static_cast<WPARAM>(-1),
+                                    reinterpret_cast<LPARAM>(selected.c_str()));
+    SendMessageW(list, LB_SETCURSEL, index == LB_ERR ? 0 : index, 0);
+    select_game();
+}
+
+void browse(int id, const wchar_t* filter)
+{
+    std::array<wchar_t, 32768> file{};
+    OPENFILENAMEW dialog{};
+    dialog.lStructSize = sizeof(dialog);
+    dialog.hwndOwner = window_handle;
+    dialog.lpstrFile = file.data();
+    dialog.nMaxFile = static_cast<DWORD>(file.size());
+    dialog.lpstrFilter = filter;
+    dialog.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST;
+    if (!GetOpenFileNameW(&dialog)) return;
+    const fs::path path(file.data());
+    set(id, id == llvm_path ? path.parent_path().parent_path().wstring() : path.wstring());
+    if (id == image_path && value(game_name).empty())
+    {
+        std::wstring name;
+        for (const auto c : path.stem().wstring())
+        {
+            if ((c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9'))
+            {
+                name += c;
+            }
+            else if (!name.empty() && name.back() != L'_') name += L'_';
+        }
+        if (!name.empty() && name.back() == L'_') name.pop_back();
+        set(game_name, name);
+    }
+}
+
+std::wstring quote(const std::wstring& arg)
+{
+    std::wstring result = L"\"";
+    size_t slashes = 0;
+    for (const auto c : arg)
+    {
+        if (c == L'\\')
+        {
+            ++slashes;
+            continue;
+        }
+        result.append(c == L'"' ? 2 * slashes + 1 : slashes, L'\\');
+        result += c;
+        slashes = 0;
+    }
+    result.append(slashes * 2, L'\\');
+    return result + L'"';
+}
+
+void read_log()
+{
+    if (log_handle == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER size{}, offset{};
+    if (!GetFileSizeEx(log_handle, &size)) return;
+    offset.QuadPart = std::max<LONGLONG>(0, size.QuadPart - 24000);
+    SetFilePointerEx(log_handle, offset, nullptr, FILE_BEGIN);
+    std::array<char, 24000> bytes{};
+    DWORD length = 0;
+    if (!ReadFile(log_handle, bytes.data(), static_cast<DWORD>(bytes.size()), &length, nullptr)) return;
+    std::wstring text(length, 0);
+    if (length)
+    {
+        text.resize(MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(length),
+                                      text.data(), static_cast<int>(length)));
+    }
+    if (text != value(log_view))
+    {
+        set(log_view, text);
+        SendMessageW(controls[log_view], EM_SETSEL, text.size(), text.size());
+        SendMessageW(controls[log_view], EM_SCROLLCARET, 0, 0);
+    }
+}
+
+void error(const std::wstring& message)
+{
+    failed = true;
+    status = message;
+    queue_next.clear();
+    refresh();
+}
+
+void start(const strings& args)
+{
+    if (process_handle || args.empty()) return;
+    const auto& command = args.front();
+    std::wstring line = quote(cli.wstring());
+    for (const auto& arg : args) line += L" " + quote(arg);
+    std::error_code ec;
+    fs::create_directories(preferences, ec);
+    log_path = preferences / (L"launcher-" + command + L".log");
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE output = CreateFileW(log_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (output == INVALID_HANDLE_VALUE) return error(L"Could not open the activity log.");
+    HANDLE input = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               &sa, OPEN_EXISTING, 0, nullptr);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = input;
+    si.hStdOutput = output;
+    si.hStdError = output;
+    PROCESS_INFORMATION pi{};
+    const BOOL ok = CreateProcessW(cli.c_str(), line.data(), nullptr, nullptr, TRUE,
+                                    CREATE_NEW_CONSOLE, nullptr, root.c_str(), &si, &pi);
+    const auto code = GetLastError();
+    CloseHandle(output);
+    if (input != INVALID_HANDLE_VALUE) CloseHandle(input);
+    if (!ok) return error(L"Could not start ps2ctl.exe. Windows error " + std::to_wstring(code));
+    CloseHandle(pi.hThread);
+    process_handle = pi.hProcess;
+    log_handle = CreateFileW(log_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             nullptr, OPEN_EXISTING, 0, nullptr);
+    serving = command == L"serve";
+    failed = false;
+    status = serving ? L"Browser server" : command == L"run" ? L"Native session    /    " + selected :
+             command == L"port" ? L"Importing " + args[1] :
+             command == L"setup" ? L"Preparing tools" : L"Building " + selected;
+    set(log_view, L"");
+    SetTimer(window_handle, 1, 350, nullptr);
+    refresh();
+}
+
+void poll()
+{
+    if (!process_handle) return;
+    read_log();
+    if (WaitForSingleObject(process_handle, 0) != WAIT_OBJECT_0) return;
+    KillTimer(window_handle, 1);
+    DWORD exit_code = 1;
+    GetExitCodeProcess(process_handle, &exit_code);
+    CloseHandle(process_handle);
+    process_handle = nullptr;
+    if (log_handle != INVALID_HANDLE_VALUE) CloseHandle(log_handle);
+    log_handle = INVALID_HANDLE_VALUE;
+    serving = false;
+    if (exit_code)
+    {
+        return error(L"Command failed (" + std::to_wstring(exit_code) + L"). See the activity log.");
+    }
+    if (!queue_next.empty())
+    {
+        const strings next = queue_next;
+        queue_next.clear();
+        if (next.front() == L"run")
+        {
+            selected = next[1];
+            std::ofstream(recent) << fs::path(selected).string();
+            page = library;
+            load_library();
+        }
+        start(next);
+        return;
+    }
+    status = L"Ready";
+    load_library();
+}
+
+void action(int id)
+{
+    if (id == log_open)
+    {
+        if (!log_path.empty()) ShellExecuteW(window_handle, L"open", L"notepad.exe", quote(log_path.wstring()).c_str(), nullptr, SW_SHOW);
+        return;
+    }
+    if (process_handle)
+    {
+        if (id == stop && serving) TerminateProcess(process_handle, 0);
+        return;
+    }
+    switch (id)
+    {
+    case home:
+        page = library;
+        load_library();
+        break;
+    case add:
+    case setup:
+        page = id == add ? add_game : settings;
+        refresh();
+        break;
+    case image_pick:
+        browse(image_path, L"Disc images and archives\0*.iso;*.bin;*.img;*.cue;*.zip;*.7z\0\0");
+        break;
+    case patch_pick:
+        browse(patch_path, L"PCSX2 patches\0*.pnach\0\0");
+        break;
+    case llvm_pick:
+        browse(llvm_path, L"LLVM compiler\0clang-cl.exe\0\0");
+        break;
+    case install:
+    case install_web:
+    {
+        strings args{L"setup"};
+        if (id == install) args.push_back(L"--native-only");
+        fs::path sdk(value(llvm_path));
+        if (sdk.filename() == L"clang-cl.exe") sdk = sdk.parent_path();
+        if (sdk.filename() == L"bin") sdk = sdk.parent_path();
+        if (!sdk.empty()) args.insert(args.end(), {L"--llvm", sdk.wstring()});
+        start(args);
+        break;
+    }
+    case import_game:
+    {
+        const auto name = value(game_name);
+        if (name.empty() || name.find_first_not_of(L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") != std::wstring::npos)
+            return error(L"Choose a valid profile name.");
+        if (value(image_path).empty()) return error(L"Choose a disc image first.");
+        if (fs::exists(root / "games" / name / "boot.txt") &&
+            MessageBoxW(window_handle, L"Reimport this existing profile? Its disc and patches may be replaced.",
+                        L"Confirm import", MB_OKCANCEL | MB_ICONWARNING) != IDOK) return;
+        strings args{L"port", name, value(image_path), L"--native-only"};
+        if (!value(patch_path).empty()) args.insert(args.end(), {L"--pnach", value(patch_path)});
+        queue_next = {L"run", name};
+        start(args);
+        break;
+    }
+    case play:
+    case fullscreen:
+        if (!selected.empty())
+        {
+            std::error_code ec;
+            fs::create_directories(preferences, ec);
+            std::ofstream(recent) << fs::path(selected).string();
+            strings args{L"run", selected};
+            if (id == fullscreen) args.push_back(L"--fullscreen");
+            start(args);
+        }
+        break;
+    case rebuild:
+        start({L"build", selected, L"--native"});
+        break;
+    case web:
+        queue_next = {L"serve", selected};
+        start({L"build", selected});
+        break;
+    case folder:
+        ShellExecuteW(window_handle, L"open", (root / "games" / selected).c_str(), nullptr, nullptr, SW_SHOW);
+        break;
+    }
+}
+
+HFONT font(int size, int weight, const wchar_t* face = L"Segoe UI")
+{
+    return CreateFontW(-px(size), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                      OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, face);
+}
+
+void initialize()
+{
+    normal = font(16, FW_NORMAL);
+    bold = font(16, FW_SEMIBOLD);
+    title = font(34, FW_BOLD);
+    small_font = font(14, FW_SEMIBOLD);
+    mono = font(14, FW_NORMAL, L"Consolas");
+    field_brush = CreateSolidBrush(field);
+    button(home, L"Library", 518, 18, 122);
+    button(add, L"+ Add game", 650, 18, 132);
+    button(setup, L"Setup", 792, 18, 122);
+    control(games, L"LISTBOX", L"", LBS_NOTIFY | LBS_SORT | LBS_HASSTRINGS | LBS_OWNERDRAWFIXED |
+            LBS_NOINTEGRALHEIGHT | WS_VSCROLL, 26, 116, 224, 240, normal);
+    SendMessageW(controls[games], LB_SETITEMHEIGHT, 0, px(40));
+    button(play, L"Play", 272, 301, 176, 52);
+    button(fullscreen, L"Fullscreen", 458, 301, 130, 52);
+    button(web, L"Browser", 598, 301, 102, 52);
+    button(rebuild, L"Rebuild", 710, 301, 98, 52);
+    button(folder, L"Folder", 818, 301, 96, 52);
+    edit(game_name, 212, 138, 302);
+    edit(image_path, 212, 192, 574);
+    button(image_pick, L"Browse...", 798, 187, 116);
+    edit(patch_path, 212, 246, 574);
+    button(patch_pick, L"Browse...", 798, 241, 116);
+    button(import_game, L"Import and play", 698, 320, 216, 50);
+    edit(llvm_path, 212, 148, 574);
+    button(llvm_pick, L"Browse...", 798, 143, 116);
+    button(install, L"Set up native", 26, 296, 202, 50);
+    button(install_web, L"Set up native + browser", 240, 296, 244, 50);
+    control(log_view, L"EDIT", L"", ES_MULTILINE | ES_READONLY | WS_VSCROLL |
+            ES_AUTOVSCROLL, 26, 449, 888, 150, mono);
+    button(log_open, L"Open log", 796, 403, 118, 36);
+    button(stop, L"Stop server", 650, 403, 136, 36);
+    std::string line;
+    if (std::getline(std::ifstream(preferences / "llvm-root.txt"), line)) set(llvm_path, fs::path(line).wstring());
+    if (std::getline(std::ifstream(recent), line)) selected = fs::path(line).wstring();
+    set(log_view, L"Build and game output will appear here.");
+    load_library();
+    if (selected.empty())
+    {
+        page = value(llvm_path).empty() ? settings : add_game;
+        refresh();
+    }
+    SetFocus(controls[selected.empty() ? (page == settings ? llvm_pick : image_pick) : play]);
+}
+
+LRESULT CALLBACK window_proc(HWND handle, UINT message, WPARAM w, LPARAM l)
+{
+    switch (message)
+    {
+    case WM_CREATE:
+        window_handle = handle;
+        initialize();
+        return 0;
+    case WM_COMMAND:
+        if (LOWORD(w) == games)
+        {
+            if (HIWORD(w) == LBN_SELCHANGE) select_game();
+            else if (HIWORD(w) == LBN_DBLCLK) action(play);
+        }
+        else if (HIWORD(w) == BN_CLICKED) action(LOWORD(w));
+        return 0;
+    case WM_TIMER:
+        poll();
+        return 0;
+    case WM_DRAWITEM:
+        draw_item(*reinterpret_cast<DRAWITEMSTRUCT*>(l));
+        return TRUE;
+    case WM_MEASUREITEM:
+        reinterpret_cast<MEASUREITEMSTRUCT*>(l)->itemHeight = px(40);
+        return TRUE;
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX:
+    case WM_CTLCOLORSTATIC:
+        SetTextColor(reinterpret_cast<HDC>(w), ink);
+        SetBkColor(reinterpret_cast<HDC>(w), field);
+        return reinterpret_cast<LRESULT>(field_brush);
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT:
+    {
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(handle, &ps);
+        paint(dc);
+        EndPaint(handle, &ps);
+        return 0;
+    }
+    case WM_CLOSE:
+        if (process_handle && !serving)
+        {
+            MessageBoxW(handle, L"Close the game or wait for the current command to finish.", L"PS2 Web Recomp", MB_OK);
+            return 0;
+        }
+        if (serving) TerminateProcess(process_handle, 0);
+        DestroyWindow(handle);
+        return 0;
+    case WM_DESTROY:
+        if (process_handle) CloseHandle(process_handle);
+        if (log_handle != INVALID_HANDLE_VALUE) CloseHandle(log_handle);
+        for (HFONT f : {normal, bold, title, small_font, mono}) DeleteObject(f);
+        DeleteObject(field_brush);
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(handle, message, w, l);
+}
+}
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
+{
+    // Explorer launches may not have the same PATH as the build prompt.
+    const DWORD length = GetEnvironmentVariableW(L"PATH", nullptr, 0);
+    std::wstring inherited(length, L'\0');
+    if (length) inherited.resize(GetEnvironmentVariableW(L"PATH", inherited.data(), length));
+    const auto tools = fs::path(PS2_CMAKE_PATH).parent_path().wstring() + L";" +
+                       fs::path(PS2_BUILD_TOOL).parent_path().wstring() + L";" + inherited;
+    SetEnvironmentVariableW(L"PATH", tools.c_str());
+    SetProcessDPIAware();
+    HDC screen = GetDC(nullptr);
+    dpi = GetDeviceCaps(screen, LOGPIXELSX);
+    ReleaseDC(nullptr, screen);
+    std::array<wchar_t, 32768> path{};
+    GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+    cli = fs::path(path.data()).parent_path() / "ps2ctl.exe";
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = window_proc;
+    wc.hInstance = instance;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.lpszClassName = L"PS2WebRecompLauncher";
+    if (!RegisterClassW(&wc)) return 1;
+    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+    RECT rect{0, 0, px(width), px(height)};
+    AdjustWindowRect(&rect, style, FALSE);
+    HWND handle = CreateWindowExW(0, wc.lpszClassName, L"PS2 Web Recomp", style,
+        CW_USEDEFAULT, CW_USEDEFAULT, rect.right - rect.left, rect.bottom - rect.top,
+        nullptr, nullptr, instance, nullptr);
+    if (!handle) return 1;
+    ShowWindow(handle, show);
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0)
+    {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN && !process_handle)
+        {
+            HWND focused = GetFocus();
+            if (focused == controls[games]) action(play);
+            else if (focused && (GetWindowLongPtrW(focused, GWL_STYLE) & BS_TYPEMASK) == BS_OWNERDRAW)
+                SendMessageW(focused, BM_CLICK, 0, 0);
+            continue;
+        }
+        if (!IsDialogMessageW(handle, &msg))
+        {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    return 0;
+}

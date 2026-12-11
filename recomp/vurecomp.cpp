@@ -1,6 +1,7 @@
 #include "ps2/vu_ops.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -12,6 +13,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -705,7 +707,32 @@ int main(int argc, char **argv) {
             if (keys.insert(key).second) programs.push_back(Program{key, target, programs[i].code});
         }
     }
-    std::sort(programs.begin(), programs.end(), [](const Program &a, const Program &b) { return a.key < b.key; });
+    // Keep the previous table order so appending discoveries only changes the
+    // last partial unit and new units. The runtime indexes programs by key.
+    std::map<std::uint64_t, std::size_t> previous;
+    {
+        std::ifstream table(out_dir / "vu1_table.cpp");
+        for (std::string line; std::getline(table, line);)
+        {
+            constexpr std::string_view prefix = "    {0x";
+            if (!line.starts_with(prefix)) continue;
+            std::uint64_t key = 0;
+            const auto result = std::from_chars(line.data() + prefix.size(), line.data() + line.size(), key, 16);
+            if (result.ec == std::errc{})
+            {
+                previous.emplace(key, previous.size());
+            }
+        }
+    }
+    std::sort(programs.begin(), programs.end(), [&previous](const Program &a, const Program &b)
+    {
+        const auto left = previous.find(a.key);
+        const auto right = previous.find(b.key);
+        if (left == previous.end() && right == previous.end()) return a.key < b.key;
+        if (left == previous.end()) return false;
+        if (right == previous.end()) return true;
+        return left->second < right->second;
+    });
     fs::create_directories(out_dir);
     std::set<fs::path> generated;
     const std::size_t per_file = 16;

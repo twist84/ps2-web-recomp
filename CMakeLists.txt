@@ -38,6 +38,15 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2ctl PRIVATE ws2_32)
     endif()
+    if(WIN32 AND MSVC)
+        add_executable(ps2launcher WIN32 host/launcher.cpp)
+        add_dependencies(ps2launcher ps2ctl)
+        target_compile_definitions(ps2launcher PRIVATE UNICODE _UNICODE
+            "PS2_SOURCE_DIR=\"${PS2_SOURCE_DIR_NORMALIZED}\""
+            "PS2_CMAKE_PATH=\"${CMAKE_COMMAND}\""
+            "PS2_BUILD_TOOL=\"${CMAKE_MAKE_PROGRAM}\"")
+        target_link_libraries(ps2launcher PRIVATE user32 gdi32 comdlg32 shell32)
+    endif()
 
     add_executable(eerecomp
         recomp/main.cpp
