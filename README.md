@@ -88,7 +88,9 @@ overlay images stored in AFS archives, and seed window functions or pointers.
 Use `--extra FILE` to include windows that the ELF does not declare.
 `ps2ctl templates build <game>`
 replaces MGS2/MGS3 stage-template extraction when zlib is available.
-`ps2ctl report gpu <profile-file>` summarizes GPU profiling output.
+`ps2ctl report gpu <profile-file>` summarizes GPU profiles, and
+`ps2ctl report cpu <ps2run> <profile-file>` summarizes CPU profiles using
+the runner's symbols (`nm` must be available).
 `ps2ctl capture-view <capture-dir>` builds the GS capture report and converts
 its PPM screenshots to browser-viewable BMP images.
 

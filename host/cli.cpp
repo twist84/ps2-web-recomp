@@ -9,11 +9,13 @@
 #include <array>
 #include <cctype>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <set>
@@ -76,7 +78,7 @@ void print_usage()
         "  core convert <CORE.GT3/GT4> <output.elf>  Convert a GT CORE image\n"
         "  core dump <ram.bin> <start> <end> <entry> <output.elf>\n"
         "  windows <list|capture|disc|seed|pointers> ...\n"
-        "  report gpu <profile-file> [rows]            Summarize GPU profiling output\n"
+        "  report <cpu|gpu> ...                       Summarize CPU or GPU profiling output\n"
         "  capture-view <capture-dir>                  Generate a GS capture viewer\n"
         "  pnach <crc|apply> ...                     Inspect or apply PCSX2 patches\n"
         "  templates build <game>                    Build MGS2/MGS3 code templates\n"
@@ -1917,6 +1919,146 @@ int gpu_report_command(int argc, char** argv)
     return 0;
 }
 
+int cpu_report_command(int argc, char** argv)
+{
+    if ((argc != 5 && argc != 6) || std::string_view(argv[2]) != "cpu")
+    {
+        std::cerr << "Usage: ps2ctl report cpu <ps2run> <profile-file> [rows]\n";
+        return 2;
+    }
+    std::size_t rows = 20;
+    if (argc == 6)
+    {
+        char* end = nullptr;
+        const unsigned long parsed = std::strtoul(argv[5], &end, 10);
+        if (!end || *end || parsed == 0 || parsed > 10000)
+        {
+            std::cerr << "Rows must be an integer from 1 to 10000.\n";
+            return 2;
+        }
+        rows = static_cast<std::size_t>(parsed);
+    }
+    const fs::path binary = fs::absolute(unquote_path(argv[3]));
+    std::string command = "nm -C ";
+#ifdef _WIN32
+    command += "\"" + binary.string() + "\"";
+    FILE* pipe = _popen(command.c_str(), "r");
+#else
+    command += "'";
+    for (const char c : binary.string()) command += c == '\'' ? "'\\''" : std::string(1, c);
+    command += "'";
+    FILE* pipe = popen(command.c_str(), "r");
+#endif
+    if (!pipe)
+    {
+        std::cerr << "Could not start nm to read runner symbols.\n";
+        return 1;
+    }
+    std::vector<std::pair<std::uint64_t, std::string>> symbols;
+    std::array<char, 8192> buffer{};
+    while (std::fgets(buffer.data(), static_cast<int>(buffer.size()), pipe))
+    {
+        std::istringstream line(buffer.data());
+        std::string address, type, name;
+        if (!(line >> address >> type) || type.size() != 1 || std::string_view("tTwW").find(type[0]) == std::string_view::npos)
+            continue;
+        std::getline(line >> std::ws, name);
+        if (name.empty()) continue;
+        try { symbols.emplace_back(std::stoull(address, nullptr, 16), std::move(name)); }
+        catch (...) { }
+    }
+#ifdef _WIN32
+    const int nm_status = _pclose(pipe);
+#else
+    const int nm_status = pclose(pipe);
+#endif
+    if (nm_status != 0 || symbols.empty())
+    {
+        std::cerr << "Could not read symbols from " << binary.string() << ". Ensure nm is installed.\n";
+        return 1;
+    }
+    std::sort(symbols.begin(), symbols.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::ifstream input(fs::absolute(unquote_path(argv[4])));
+    if (!input)
+    {
+        std::cerr << "Cannot open CPU profile: " << argv[4] << '\n';
+        return 1;
+    }
+    std::map<std::string, std::uint64_t> functions;
+    std::map<std::string, std::uint64_t> groups;
+    std::uint64_t total = 0;
+    for (std::string line; std::getline(input, line);)
+    {
+        if (line.empty() || line.front() == '#' || line.front() == '^') continue;
+        std::istringstream fields(line);
+        std::string first, second, library;
+        if (!(fields >> first >> second)) continue;
+        if (first == "@")
+        {
+            try
+            {
+                const std::uint64_t hits = std::stoull(second);
+                groups["outside the binary"] += hits;
+                total += hits;
+            }
+            catch (...) { }
+            continue;
+        }
+        std::uint64_t address = 0, hits = 0;
+        try
+        {
+            address = std::stoull(first, nullptr, 16);
+            hits = std::stoull(second);
+        }
+        catch (...) { continue; }
+        const auto upper = std::upper_bound(symbols.begin(), symbols.end(), address,
+            [](std::uint64_t value, const auto& symbol) { return value < symbol.first; });
+        std::string name = upper == symbols.begin() ? "?" : std::prev(upper)->second;
+        const std::size_t arguments = name.find('(');
+        if (arguments != std::string::npos) name.resize(arguments);
+        std::string group = "runtime: other";
+        if (name.starts_with("gen::m_"))
+        {
+            const std::size_t begin = 7;
+            const std::size_t end = name.find("_unit_", begin);
+            if (end != std::string::npos) group = "game code: module " + name.substr(begin, end - begin);
+            else group = "game code: main program";
+        }
+        else if (name.starts_with("gen::")) group = "game code: main program";
+        else if (name.starts_with("ps2::vu") || name.find("vu1_") != std::string::npos) group = "runtime: VU";
+        else if (name.starts_with("ps2::gs") || name.starts_with("ps2::gif")) group = "runtime: GS";
+        else if (name.starts_with("ps2::iop")) group = "runtime: IOP";
+        functions[name] += hits;
+        groups[group] += hits;
+        total += hits;
+    }
+    if (!total)
+    {
+        std::cout << "no samples\n";
+        return 1;
+    }
+    const auto sorted = [](const auto& source)
+    {
+        std::vector<std::pair<std::string, std::uint64_t>> result(source.begin(), source.end());
+        std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+        return result;
+    };
+    std::cout << total << " samples\n";
+    for (const auto& [name, hits] : sorted(groups))
+        std::cout << std::fixed << std::setprecision(1) << std::setw(6)
+                  << static_cast<double>(hits) * 100.0 / total << "%  " << name << '\n';
+    std::cout << '\n';
+    std::size_t shown = 0;
+    for (const auto& [name, hits] : sorted(functions))
+    {
+        if (shown++ >= rows) break;
+        const std::string display = name.substr(0, 110);
+        std::cout << std::fixed << std::setprecision(1) << std::setw(6)
+                  << static_cast<double>(hits) * 100.0 / total << "%  " << display << '\n';
+    }
+    return 0;
+}
+
 int pnach_command(int argc, char** argv)
 {
     if (argc == 4 && std::string_view(argv[2]) == "crc")
@@ -2125,7 +2267,11 @@ int main_impl(int argc, char** argv)
     if (command == "disc") return disc_command(argc, argv);
     if (command == "core") return core_command(argc, argv);
     if (command == "windows") return windows_command(argc, argv);
-    if (command == "report") return gpu_report_command(argc, argv);
+    if (command == "report")
+    {
+        if (argc >= 3 && std::string_view(argv[2]) == "cpu") return cpu_report_command(argc, argv);
+        return gpu_report_command(argc, argv);
+    }
     if (command == "capture-view")
     {
         if (argc != 3)
