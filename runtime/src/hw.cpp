@@ -119,6 +119,7 @@ bool is_timer(std::uint32_t a) { return a >= 0x10000000u && a < 0x10002000u && (
 
 void reset() {
     g_intc_stat = g_intc_mask = g_intc_latched = g_dmac_stat = 0;
+    std::memset(g_crt, 0, sizeof g_crt);
     gs::reset();
     gif::reset();
     vif::reset();
@@ -172,6 +173,8 @@ bool dmac_set_mask(unsigned channel, bool enabled) {
 std::uint64_t gs_imr() { return gs::read_privileged(0x12001010u); }
 std::uint64_t gs_csr() { return gs::read_privileged(0x12001000u); }
 void gs_set_imr(std::uint64_t value) { gs::write_privileged(0x12001010u, value); }
+
+std::uint32_t gs_crt_mode() { return g_crt[1]; }
 
 void gs_set_crt(std::uint32_t interlace, std::uint32_t mode, std::uint32_t field) {
     g_crt[0] = interlace;

@@ -1089,15 +1089,45 @@ double gpu_busy_ms() {
 #endif
 }
 
-std::uint32_t shown_lines(std::uint32_t dh, std::uint32_t dy, std::uint64_t smode2) {
-    const std::uint32_t scale = (smode2 & 1u) ? 2u : 1u;
-    const std::uint32_t lines = (ps2::g_options.pal ? 288u : 240u) * scale;
-    const std::uint32_t top = (ps2::g_options.pal ? 36u : 25u) * scale, span = (ps2::g_options.pal ? 256u : 224u) * scale;
+static std::uint32_t display_height(const DisplayRegs &regs, std::uint64_t disp, bool raw_copy = false)
+{
+    const auto dh = (static_cast<std::uint32_t>(disp >> 44) & 0x7FFu) + 1;
+    const auto magv = (static_cast<std::uint32_t>(disp >> 27) & 3u) + 1;
+    // DTV 480p supplies full rows. DY is a timing offset, not an analog field crop.
+    if (regs.crt_mode == 0x50u)
+    {
+        if (regs.smode2 & 1u) return 0;
+        return std::min(dh, 480u) / magv;
+    }
+    if (raw_copy) return dh / magv;
+    const auto dy = static_cast<std::uint32_t>(disp >> 12) & 0x7FFu;
+    const std::uint32_t scale = (regs.smode2 & 1u) ? 2u : 1u;
+    const std::uint32_t lines = (regs.pal ? 288u : 240u) * scale;
+    const std::uint32_t top = (regs.pal ? 36u : 25u) * scale, span = (regs.pal ? 256u : 224u) * scale;
     const std::uint32_t below = dy > top ? std::min(dy - top, span) : 0u;
-    return std::min({dh, lines, below ? span - below : lines});
+    return std::min({dh, lines, below ? span - below : lines}) / magv;
 }
 
-DisplayRegs display_regs() { return DisplayRegs{g_pmode, g_smode2, {g_dispfb[0], g_dispfb[1]}, {g_display[0], g_display[1]}}; }
+DisplayRegs display_regs()
+{
+    const DisplayRegs regs{g_pmode, g_smode2, {g_dispfb[0], g_dispfb[1]}, {g_display[0], g_display[1]},
+                           hw::gs_crt_mode(), g_options.pal};
+    if (regs.crt_mode == 0x50u && (regs.pmode & 3u))
+    {
+        const auto disp = regs.display[(regs.pmode & 2u) ? 1 : 0];
+        const auto magh = (static_cast<std::uint32_t>(disp >> 23) & 0xFu) + 1;
+        const auto width = ((static_cast<std::uint32_t>(disp >> 32) & 0xFFFu) + 1) / magh;
+        const auto height = display_height(regs, disp);
+        static thread_local std::uint32_t last_width = 0, last_height = 0;
+        if (height && (width != last_width || height != last_height))
+        {
+            std::fprintf(stderr, "[gs] 480p scanout %ux%u\n", width, height);
+            last_width = width;
+            last_height = height;
+        }
+    }
+    return regs;
+}
 
 bool present() { return present(display_regs()); }
 
@@ -1107,8 +1137,8 @@ bool present(const DisplayRegs &r) {
     const int circuit = (r.pmode & 2u) ? 1 : (r.pmode & 1u) ? 0 : -1;
     if (circuit < 0) return true;
     const std::uint64_t fb = r.dispfb[circuit], disp = r.display[circuit];
-    const std::uint32_t magh = (static_cast<std::uint32_t>(disp >> 23) & 0xFu) + 1, magv = (static_cast<std::uint32_t>(disp >> 27) & 3u) + 1;
-    const std::uint32_t width = ((static_cast<std::uint32_t>(disp >> 32) & 0xFFFu) + 1) / magh, height = shown_lines((static_cast<std::uint32_t>(disp >> 44) & 0x7FFu) + 1, static_cast<std::uint32_t>(disp >> 12) & 0x7FFu, r.smode2) / magv;
+    const std::uint32_t magh = (static_cast<std::uint32_t>(disp >> 23) & 0xFu) + 1;
+    const std::uint32_t width = ((static_cast<std::uint32_t>(disp >> 32) & 0xFFFu) + 1) / magh, height = display_height(r, disp);
     if (!width || !height || width > 2048 || height > 2048) return true;
     const gpu::DisplaySource src{(static_cast<std::uint32_t>(fb) & 0x1FFu) * 32, static_cast<std::uint32_t>(fb >> 9) & 0x3Fu, static_cast<std::uint32_t>(fb >> 15) & 0x1Fu,
                                  static_cast<std::uint32_t>(fb >> 32) & 0x7FFu, static_cast<std::uint32_t>(fb >> 43) & 0x7FFu, width, height, (r.smode2 & 3u) == 3u};
@@ -1127,10 +1157,10 @@ bool display(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uint32
     const std::uint32_t fbp = static_cast<std::uint32_t>(fb) & 0x1FFu, fbw = static_cast<std::uint32_t>(fb >> 9) & 0x3Fu;
     const std::uint32_t psm = static_cast<std::uint32_t>(fb >> 15) & 0x1Fu;
     const std::uint32_t dbx = static_cast<std::uint32_t>(fb >> 32) & 0x7FFu, dby = static_cast<std::uint32_t>(fb >> 43) & 0x7FFu;
-    const std::uint32_t magh = (static_cast<std::uint32_t>(disp >> 23) & 0xFu) + 1, magv = (static_cast<std::uint32_t>(disp >> 27) & 3u) + 1;
-    const std::uint32_t dw = (static_cast<std::uint32_t>(disp >> 32) & 0xFFFu) + 1, dh = shown_lines((static_cast<std::uint32_t>(disp >> 44) & 0x7FFu) + 1, static_cast<std::uint32_t>(disp >> 12) & 0x7FFu, r.smode2);
+    const std::uint32_t magh = (static_cast<std::uint32_t>(disp >> 23) & 0xFu) + 1;
+    const std::uint32_t dw = (static_cast<std::uint32_t>(disp >> 32) & 0xFFFu) + 1;
     width = dw / magh;
-    height = dh / magv;
+    height = display_height(r, disp);
     if (!width || !height || width > 2048 || height > 2048) return false;
     const bool halved = (r.smode2 & 3u) == 3u;
 #ifdef PS2_GPU
@@ -1178,8 +1208,8 @@ bool copy_frame(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uin
         const int circuit = (r.pmode & 2u) ? 1 : (r.pmode & 1u) ? 0 : -1;
         if (circuit < 0) return false;
         const std::uint64_t fb = r.dispfb[circuit], disp = r.display[circuit];
-        const std::uint32_t magh = (static_cast<std::uint32_t>(disp >> 23) & 0xFu) + 1, magv = (static_cast<std::uint32_t>(disp >> 27) & 3u) + 1;
-        const std::uint32_t w = ((static_cast<std::uint32_t>(disp >> 32) & 0xFFFu) + 1) / magh, h = ((static_cast<std::uint32_t>(disp >> 44) & 0x7FFu) + 1) / magv;
+        const std::uint32_t magh = (static_cast<std::uint32_t>(disp >> 23) & 0xFu) + 1;
+        const std::uint32_t w = ((static_cast<std::uint32_t>(disp >> 32) & 0xFFFu) + 1) / magh, h = display_height(r, disp, true);
         if (!w || !h || w > 2048 || h > 2048) return false;
         const gpu::DisplaySource src{(static_cast<std::uint32_t>(fb) & 0x1FFu) * 32, static_cast<std::uint32_t>(fb >> 9) & 0x3Fu, static_cast<std::uint32_t>(fb >> 15) & 0x1Fu,
                                      static_cast<std::uint32_t>(fb >> 32) & 0x7FFu, static_cast<std::uint32_t>(fb >> 43) & 0x7FFu, w, h, (r.smode2 & 3u) == 3u};

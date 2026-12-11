@@ -70,6 +70,8 @@ void write_pixel(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, std::uin
 
 struct DisplayRegs {
     std::uint64_t pmode, smode2, dispfb[2], display[2];
+    std::uint32_t crt_mode;
+    bool pal;
 };
 DisplayRegs display_regs();
 
