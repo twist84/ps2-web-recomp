@@ -11,6 +11,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <set>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -271,6 +272,11 @@ void rename_misses(const std::filesystem::path& misses, const s_window& window,
 
 }
 
+bool code_windows_exist(const std::filesystem::path& elf, const std::filesystem::path& extra)
+{
+    return !read_windows(elf, extra).empty();
+}
+
 void list_code_windows(const std::filesystem::path& elf, const std::filesystem::path& extra)
 {
     for (const auto& window : read_windows(elf, extra))
@@ -278,13 +284,14 @@ void list_code_windows(const std::filesystem::path& elf, const std::filesystem::
                   << ' ' << window.m_size << '\n';
 }
 
-void capture_code_windows(const std::filesystem::path& elf, const std::filesystem::path& dump,
+std::size_t capture_code_windows(const std::filesystem::path& elf, const std::filesystem::path& dump,
                           const std::filesystem::path& output, const std::filesystem::path& misses,
                           const std::filesystem::path& extra)
 {
     const auto windows = read_windows(elf, extra);
     const auto memory = read_file(dump);
     const auto fixed = read_extra_windows(extra);
+    std::size_t captured = 0;
     for (const auto& window : windows)
     {
         const auto explicit_window = std::find_if(fixed.begin(), fixed.end(), [&](const auto& item)
@@ -298,10 +305,14 @@ void capture_code_windows(const std::filesystem::path& elf, const std::filesyste
         const std::string stem = image_stem(window.m_base, blob);
         const bool created = save_image(output, window.m_base, blob);
         if (created)
+        {
+            ++captured;
             std::cout << "captured " << stem << ", " << blob.size() << " bytes\n";
+        }
         else if (read_file(output / (stem + ".bin")) != blob) continue;
         rename_misses(misses, window, static_cast<std::uint32_t>(blob.size()), stem);
     }
+    return captured;
 }
 
 void capture_disc_overlays(const std::filesystem::path& elf, const std::filesystem::path& disc,
@@ -333,6 +344,100 @@ void capture_disc_overlays(const std::filesystem::path& elf, const std::filesyst
         }
     }
     std::cout << found << " overlays in disc archives, " << saved << " new window images\n";
+}
+
+std::size_t seed_overlay_functions(const std::filesystem::path& overlays,
+                                   const std::filesystem::path& entries)
+{
+    std::set<std::string> known;
+    {
+        std::ifstream input(entries);
+        for (std::string token; input >> token;) known.insert(std::move(token));
+    }
+    std::vector<std::filesystem::path> files;
+    if (std::filesystem::is_directory(overlays))
+    {
+        for (const auto& item : std::filesystem::directory_iterator(overlays))
+            if (item.is_regular_file() && item.path().extension() == ".bin") files.push_back(item.path());
+    }
+    std::sort(files.begin(), files.end());
+    std::vector<std::string> added;
+    constexpr std::size_t max_padding = 4;
+    constexpr std::size_t leaf_reach = 256;
+    for (const auto& file : files)
+    {
+        const auto blob = read_file(file);
+        const auto code = words(blob);
+        std::vector<std::size_t> returns;
+        for (std::size_t i = 0; i < code.size(); ++i)
+            if (code[i] == k_jr_ra) returns.push_back(i);
+        for (std::size_t i = 0; i + 2 < code.size(); ++i)
+        {
+            const std::uint32_t end = code[i];
+            const bool is_end = end == k_jr_ra || (end >> 16) == 0x1000 || (end >> 26) == 2 ||
+                ((end & 0xfc1fffffu) == 0x00000008u);
+            if (!is_end) continue;
+            std::size_t at = i + 2;
+            while (at < std::min(code.size(), i + 2 + max_padding) && code[at] == 0) ++at;
+            if (at >= code.size()) continue;
+            const std::uint32_t word = code[at];
+            std::size_t return_index = 0;
+            if ((word >> 16) == 0x27bd && (word & 0x8000u))
+            {
+                // The common framed-function prologue starts after a return or tail transfer.
+            }
+            else if ((end == k_jr_ra || at > i + 2) && word && word != k_jr_ra)
+            {
+                return_index = static_cast<std::size_t>(std::upper_bound(returns.begin(), returns.end(), at) - returns.begin());
+                if (return_index >= returns.size() || returns[return_index] >= at + leaf_reach) continue;
+            }
+            else continue;
+            std::ostringstream token;
+            token << file.stem().string() << ':' << std::hex << (at * 4);
+            if (known.insert(token.str()).second) added.push_back(token.str());
+        }
+    }
+    if (!added.empty())
+    {
+        std::ofstream output(entries, std::ios::app);
+        if (!output) throw std::runtime_error("cannot append overlay seeds to " + entries.string());
+        for (const auto& token : added) output << token << '\n';
+        if (!output) throw std::runtime_error("cannot append overlay seeds to " + entries.string());
+    }
+    return added.size();
+}
+
+std::size_t seed_pointer_entries(const std::filesystem::path& elf,
+                                 const std::filesystem::path& dump,
+                                 const std::filesystem::path& misses,
+                                 const std::filesystem::path& windows_extra,
+                                 const std::filesystem::path& pointer_extra)
+{
+    std::vector<s_window> windows = read_windows(elf, windows_extra);
+    const auto additional = read_extra_windows(pointer_extra);
+    windows.insert(windows.end(), additional.begin(), additional.end());
+    const auto memory = read_file(dump);
+    std::set<std::uint32_t> found;
+    const std::size_t word_count = memory.size() / 4;
+    for (std::size_t i = 0; i < word_count; ++i)
+    {
+        const std::uint32_t pointer = read_u32(memory, i * 4);
+        if (pointer & 3u) continue;
+        for (const auto& window : windows)
+        {
+            if (pointer < window.m_base || static_cast<std::uint64_t>(pointer) >=
+                static_cast<std::uint64_t>(window.m_base) + window.m_size) continue;
+            const std::uint64_t target_end = static_cast<std::uint64_t>(pointer) + 4;
+            if (target_end <= memory.size() && read_u32(memory, pointer) != 0) found.insert(pointer);
+            break;
+        }
+    }
+    if (found.empty()) return 0;
+    std::ofstream output(misses, std::ios::app);
+    if (!output) throw std::runtime_error("cannot append pointer seeds to " + misses.string());
+    for (const std::uint32_t address : found) output << std::hex << address << '\n';
+    if (!output) throw std::runtime_error("cannot append pointer seeds to " + misses.string());
+    return found.size();
 }
 
 }

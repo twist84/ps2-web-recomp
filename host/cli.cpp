@@ -15,6 +15,7 @@
 #include <iostream>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -712,7 +713,8 @@ bool extract_modules(ps2ctl::c_disc_image& image, const std::vector<ps2ctl::s_di
 }
 
 int translate_game(const fs::path& elf, const fs::path& entries, const fs::path& generated,
-                   const fs::path& modules, const std::vector<fs::path>& programs)
+                   const fs::path& modules, const std::vector<fs::path>& programs,
+                   const fs::path& overlays = {}, const fs::path& templates = {})
 {
 #ifdef _WIN32
     const fs::path recompiler = tool_build_directory() / ("eerecomp" + executable_suffix());
@@ -724,6 +726,16 @@ int translate_game(const fs::path& elf, const fs::path& entries, const fs::path&
     {
         arguments.emplace_back("--modules");
         arguments.push_back(modules.string());
+    }
+    if (fs::is_directory(overlays))
+    {
+        arguments.emplace_back("--overlays");
+        arguments.push_back(overlays.string());
+    }
+    if (fs::is_directory(templates))
+    {
+        arguments.emplace_back("--templates");
+        arguments.push_back(templates.string());
     }
     for (const fs::path& program : programs)
     {
@@ -961,6 +973,11 @@ int port_game(int argc, char** argv)
         const fs::path iso = game / "disc.iso";
         const fs::path entries = game / "entries.txt";
         const fs::path vu1 = game / "vu1";
+        const fs::path overlays = game / "overlays";
+        const fs::path templates = game / "templates";
+        const fs::path windows_file = game / "windows.txt";
+        const fs::path windows_extra = fs::is_regular_file(windows_file) ? windows_file : fs::path{};
+        const fs::path pointer_file = game / "seed_pointers";
         fs::create_directories(disc_root);
         fs::create_directories(generated);
         const fs::path system_cnf_path = disc_root / "SYSTEM.CNF";
@@ -1087,8 +1104,15 @@ int port_game(int argc, char** argv)
         std::cout << "Preparing " << name << " from " << source.filename().string() << '\n';
         std::cout << "Building recompiler tools...\n" << std::flush;
         if (build_tools() != 0) return 1;
+        const bool has_windows = ps2ctl::code_windows_exist(elf, windows_extra);
+        if (has_windows)
+        {
+            fs::create_directories(overlays);
+            ps2ctl::capture_disc_overlays(elf, iso, overlays, windows_extra);
+            ps2ctl::seed_overlay_functions(overlays, entries);
+        }
         std::cout << "Translating game code...\n" << std::flush;
-        if (translate_game(elf, entries, generated, modules, programs) != 0) return 1;
+        if (translate_game(elf, entries, generated, modules, programs, overlays, templates) != 0) return 1;
         if (build_native_target)
         {
 #ifdef _WIN32
@@ -1151,15 +1175,58 @@ int port_game(int argc, char** argv)
                 }
                 if (run_with_environment(run, environment) != 0)
                     std::cerr << "Exploration run stopped early; keeping discoveries collected so far.\n";
-                std::ifstream miss_input(misses);
-                std::vector<std::string> known;
+                if (has_windows && fs::is_regular_file(game / "explore_ram.bin"))
+                {
+                    if (fs::is_regular_file(pointer_file))
+                    {
+                        const std::size_t seeded = ps2ctl::seed_pointer_entries(elf, game / "explore_ram.bin",
+                            misses, windows_extra, pointer_file);
+                        if (seeded) std::cout << "Seeded " << seeded << " code pointers from RAM\n";
+                    }
+                }
+                std::size_t captured = 0;
+                std::size_t seeded_overlays = 0;
+                if (has_windows && fs::is_regular_file(game / "explore_ram.bin"))
+                {
+                    captured = ps2ctl::capture_code_windows(elf, game / "explore_ram.bin", overlays,
+                                                            misses, windows_extra);
+                    if (captured) seeded_overlays = ps2ctl::seed_overlay_functions(overlays, entries);
+                }
+                std::set<std::string> known;
                 std::ifstream known_input(entries);
-                for (std::string token; known_input >> token;) known.push_back(token);
+                for (std::string token; known_input >> token;)
+                {
+                    const std::size_t colon = token.find(':');
+                    const std::string name_part = colon == std::string::npos ? std::string() : token.substr(0, colon + 1);
+                    const std::string_view address_part = colon == std::string::npos ? token : token.substr(colon + 1);
+                    try
+                    {
+                        const unsigned long address = std::stoul(std::string(address_part), nullptr, 16);
+                        std::ostringstream normalized;
+                        normalized << name_part << std::hex << address;
+                        known.insert(normalized.str());
+                    }
+                    catch (...) { known.insert(token); }
+                }
                 std::vector<std::string> added;
+                std::ifstream miss_input(misses);
                 for (std::string token; miss_input >> token;)
-                    if (std::find(known.begin(), known.end(), token) == known.end() &&
-                        std::find(added.begin(), added.end(), token) == added.end()) added.push_back(token);
-                if (added.empty())
+                {
+                    const std::size_t colon = token.find(':');
+                    const std::string name_part = colon == std::string::npos ? std::string() : token.substr(0, colon + 1);
+                    const std::string_view address_part = colon == std::string::npos ? token : token.substr(colon + 1);
+                    try
+                    {
+                        const unsigned long address = std::stoul(std::string(address_part), nullptr, 16);
+                        std::ostringstream normalized;
+                        normalized << name_part << std::hex << address;
+                        const std::string value = normalized.str();
+                        if (known.insert(value).second) added.push_back(value);
+                    }
+                    catch (...) { }
+                }
+                std::sort(added.begin(), added.end());
+                if (added.empty() && captured == 0)
                 {
                     std::cout << "No new entry points; discovery is complete.\n";
                     break;
@@ -1167,8 +1234,10 @@ int port_game(int argc, char** argv)
                 std::ofstream append(entries, std::ios::app);
                 for (const std::string& token : added) append << token << '\n';
                 append.close();
-                std::cout << "Discovery round " << (round + 1) << ": " << added.size() << " new entry points\n";
-                if (translate_game(elf, entries, generated, modules, programs) != 0) return 1;
+                std::cout << "Discovery round " << (round + 1) << ": " << added.size()
+                          << " new entry points, " << captured << " new code images, "
+                          << seeded_overlays << " overlay function seeds\n";
+                if (translate_game(elf, entries, generated, modules, programs, overlays, templates) != 0) return 1;
                 if (build_native_target && build_native(name, generated, quick) != 0) return 1;
             }
             std::error_code ec;
