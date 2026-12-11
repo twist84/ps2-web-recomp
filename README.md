@@ -70,8 +70,10 @@ PCSX2 PNACH file and enabled section while adding a game. For automation or
 more control, `ps2ctl help` lists the direct commands; `ps2ctl port` accepts
 `--frames`, `--rounds`, repeatable `--press`, `--state`, `--no-explore`,
 `--native-only`, `--quick`, repeatable `--pnach`, and `--pnach-section`.
-On Windows, porting runs the static translation and browser build; native
-exploration and the SDL runner remain Linux/macOS workflows.
+On Windows, provide the LLVM SDK root through `setup --llvm ROOT` (or the
+interactive setup prompt). The workbench uses that SDK's `clang-cl.exe` for
+both recompiler tools. Porting runs the static translation and browser build;
+native exploration and the SDL runner remain Linux/macOS workflows.
 
 `ps2ctl port` reads the boot program from the disc's `SYSTEM.CNF`, extracts relocatable modules and referenced secondary executables, translates the code to C++, and explores the game in the native runner to discover code reached through pointers. Exploration also compiles recorded vector-unit programs, saves screenshots, and can start from a raw or gzip-compressed snapshot. Raw CD sectors are converted into ISO sectors automatically. The builds go into `build/web-mygame` and `build/native-mygame`.
 

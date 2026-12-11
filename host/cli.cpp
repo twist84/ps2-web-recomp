@@ -66,7 +66,7 @@ void print_usage()
         "  serve <name> [port]                        Serve the browser version\n"
         "  run <name> [runtime-options]               Launch the native version\n"
         "  doctor                                     Check local build tools\n"
-        "  setup [--native-only]                      Prepare the toolchain\n"
+        "  setup [--native-only] [--llvm ROOT]         Prepare the toolchain\n"
         "  help                                       Show this help\n\n"
         "Port options: --frames N, --rounds N, --press F:BUTTON, --state FILE,\n"
         "             --no-explore, --native-only, --quick, --pnach FILE,\n"
@@ -98,6 +98,25 @@ std::string unquote_path(std::string value)
         value = value.substr(1, value.size() - 2);
     return value;
 }
+
+#ifdef _WIN32
+fs::path llvm_root_setting()
+{
+    return g_root / "build" / "workbench" / "llvm-root.txt";
+}
+
+std::optional<fs::path> configured_llvm_root()
+{
+    if (const auto environment = environment_value("PS2_LLVM_ROOT"))
+        return fs::path(unquote_path(*environment));
+    std::ifstream input(llvm_root_setting());
+    std::string value;
+    if (!std::getline(input, value)) return std::nullopt;
+    value = unquote_path(std::move(value));
+    if (value.empty()) return std::nullopt;
+    return fs::path(value);
+}
+#endif
 
 std::optional<fs::path> find_program(std::string_view name)
 {
@@ -421,11 +440,30 @@ void open_browser(const std::string& url)
     static_cast<void>(run_process(command));
 }
 
-int build_tools()
+int build_tools(const std::optional<fs::path>& llvm_override = std::nullopt)
 {
+#ifdef _WIN32
+    const auto llvm_root = llvm_override ? llvm_override : configured_llvm_root();
+    if (!llvm_root)
+    {
+        std::cerr << "Set the LLVM SDK root with setup --llvm ROOT before building the tools.\n";
+        return 1;
+    }
+    const fs::path compiler = *llvm_root / "bin" / "clang-cl.exe";
+    if (!fs::is_regular_file(compiler))
+    {
+        std::cerr << "clang-cl.exe was not found under " << llvm_root->string() << "\\bin.\n";
+        return 1;
+    }
+    const fs::path build = g_root / "build" / "tools-llvm";
+    if (cmake_configure(build, {"-DCMAKE_CXX_COMPILER=" + compiler.string()}) != 0) return 1;
+    return cmake_build(build, {"eerecomp", "vurecomp"});
+#else
+    static_cast<void>(llvm_override);
     const fs::path build = g_root / "build" / "tools";
     if (cmake_configure(build, {}) != 0) return 1;
     return cmake_build(build, {"eerecomp", "vurecomp"});
+#endif
 }
 
 int build_native(const std::string& name, const fs::path& generated, bool quick)
@@ -626,13 +664,34 @@ int build_browser(const std::string& name, const fs::path& elf, const fs::path& 
     return cmake_build(build, {"ps2web"});
 }
 
-int setup_workbench(bool native_only)
+int setup_workbench(bool native_only, const std::optional<fs::path>& requested_llvm_root)
 {
     if (!find_program("cmake") || !find_program("ninja") || !has_cxx_compiler())
     {
         std::cerr << "Install a C++ compiler, CMake and Ninja before setting up the workbench.\n";
         return 1;
     }
+#ifdef _WIN32
+    if (requested_llvm_root)
+    {
+        const fs::path root = fs::absolute(*requested_llvm_root);
+        if (!fs::is_regular_file(root / "bin" / "clang-cl.exe"))
+        {
+            std::cerr << "LLVM root must contain bin\\clang-cl.exe: " << root.string() << '\n';
+            return 1;
+        }
+        fs::create_directories(llvm_root_setting().parent_path());
+        std::ofstream output(llvm_root_setting(), std::ios::trunc);
+        output << root.string() << '\n';
+        if (!output)
+        {
+            std::cerr << "Cannot save the LLVM root setting.\n";
+            return 1;
+        }
+    }
+#else
+    static_cast<void>(requested_llvm_root);
+#endif
     const auto configured = environment_value("EMSDK");
     const fs::path emsdk = configured ? fs::path(*configured) : g_root / "tools" / "emsdk";
     const fs::path toolchain = emsdk / "upstream" / "emscripten" / "cmake" / "Modules" / "Platform" / "Emscripten.cmake";
@@ -691,7 +750,7 @@ int setup_workbench(bool native_only)
         fs::remove(archive, ec);
     }
 #endif
-    return build_tools();
+    return build_tools(requested_llvm_root);
 }
 
 int port_game(int argc, char** argv)
@@ -993,7 +1052,12 @@ int interactive_workbench()
         if (choice.empty() || choice == "q" || choice == "Q") return 0;
         if (choice == "0")
         {
-            if (setup_workbench(false) != 0) std::cerr << "Setup did not complete.\n";
+            std::optional<fs::path> llvm_root;
+#ifdef _WIN32
+            const std::string input = prompt("LLVM SDK root for clang-cl (blank keeps the saved setting): ");
+            if (!input.empty()) llvm_root = fs::path(unquote_path(input));
+#endif
+            if (setup_workbench(false, llvm_root) != 0) std::cerr << "Setup did not complete.\n";
             continue;
         }
         if (choice == "1")
@@ -1268,13 +1332,20 @@ int main_impl(int argc, char** argv)
     if (command == "run" || command == "play") return run_command(argc, argv);
     if (command == "setup")
     {
-        const bool native_only = argc == 3 && std::string_view(argv[2]) == "--native-only";
-        if (argc > 3 || (argc == 3 && !native_only))
+        bool native_only = false;
+        std::optional<fs::path> llvm_root;
+        for (int i = 2; i < argc; ++i)
         {
-            std::cerr << "Usage: ps2ctl setup [--native-only]\n";
-            return 2;
+            const std::string_view option(argv[i]);
+            if (option == "--native-only") native_only = true;
+            else if (option == "--llvm" && i + 1 < argc) llvm_root = fs::path(unquote_path(argv[++i]));
+            else
+            {
+                std::cerr << "Usage: ps2ctl setup [--native-only] [--llvm ROOT]\n";
+                return 2;
+            }
         }
-        return setup_workbench(native_only);
+        return setup_workbench(native_only, llvm_root);
     }
     std::cerr << "Unknown command: " << command << "\n\n";
     print_usage();
