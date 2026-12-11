@@ -139,7 +139,6 @@ void decode_block(Voice &v, std::int16_t *out) {
 
 void key_on(Voice &v) {
     v.key_on = false;
-    v.lsax_written = false;
     v.end = false;
     v.next = v.ssa;
     v.s1 = v.s2 = 0;
@@ -422,7 +421,12 @@ void key(Core &k, std::uint32_t mask, bool on) {
     for (int i = 0; i < 24; ++i) {
         if (!(mask & (1u << i))) continue;
         Voice &v = k.voices[i];
-        if (on) v.key_on = true;
+        if (on)
+        {
+            // Preserve explicit loop writes between KON and the next audio batch.
+            v.lsax_written = false;
+            v.key_on = true;
+        }
         else if (v.key_on) v.key_on = false;
         else if (v.phase != kOff) v.phase = kRelease;
     }

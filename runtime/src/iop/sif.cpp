@@ -678,7 +678,18 @@ void install_servers() {
     });
     register_hle_server(0x80000003u, [](std::uint32_t method, std::uint32_t args, std::uint32_t, std::uint32_t ret, std::uint32_t) {
         switch (method) {
-        case 1: store<std::uint32_t>(g_ram + ret, iop::kernel::alloc(ee_read<std::uint32_t>(args))); break;
+        case 1:
+        {
+            const auto size = ee_read<std::uint32_t>(args);
+            const auto address = iop::kernel::alloc(size);
+            store<std::uint32_t>(g_ram + ret, address);
+            if (g_options.trace_iop_modules || !address)
+            {
+                std::fprintf(stderr, "[iopheap] sceSifAllocIopHeap(0x%X) -> 0x%08X (EE reply 0x%08X)\n",
+                             size, address, ret);
+            }
+            break;
+        }
         case 2: iop::kernel::free(ee_read<std::uint32_t>(args)); store<std::uint32_t>(g_ram + ret, 0); break;
         // sceSifLoadIopHeap: the IOP address, then the path of a file to read whole into it.
         // Sound drivers get their bank and sequence data this way.
