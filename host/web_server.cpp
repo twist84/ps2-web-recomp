@@ -29,6 +29,7 @@ using t_socket = SOCKET;
 constexpr t_socket k_invalid_socket = INVALID_SOCKET;
 #else
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -513,25 +514,41 @@ int run_web_server(const std::filesystem::path& build, const std::filesystem::pa
         return 1;
     }
 #endif
-    t_socket server = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (server == k_invalid_socket)
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    hints.ai_flags = host.empty() ? AI_PASSIVE : 0;
+    addrinfo* addresses = nullptr;
+    const std::string service = std::to_string(port);
+    if (getaddrinfo(host.empty() ? nullptr : host.c_str(), service.c_str(), &hints, &addresses) != 0)
     {
-        std::cerr << "Could not create web server socket.\n";
+        std::cerr << "Could not resolve web server address " << host << ".\n";
 #ifdef _WIN32
         WSACleanup();
 #endif
         return 1;
     }
     int reuse = 1;
-    setsockopt(server, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_port = htons(port);
-    if (inet_pton(AF_INET, host.c_str(), &address.sin_addr) != 1 ||
-        bind(server, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 || listen(server, 16) != 0)
+    t_socket server = k_invalid_socket;
+    for (addrinfo* address = addresses; address; address = address->ai_next)
+    {
+        const t_socket candidate = ::socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+        if (candidate == k_invalid_socket) continue;
+        setsockopt(candidate, SOL_SOCKET, SO_REUSEADDR,
+                   reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+        if (bind(candidate, address->ai_addr, static_cast<int>(address->ai_addrlen)) == 0 &&
+            listen(candidate, 16) == 0)
+        {
+            server = candidate;
+            break;
+        }
+        close_socket(candidate);
+    }
+    freeaddrinfo(addresses);
+    if (server == k_invalid_socket)
     {
         std::cerr << "Could not bind web server to " << host << ':' << port << ".\n";
-        close_socket(server);
 #ifdef _WIN32
         WSACleanup();
 #endif
@@ -542,7 +559,11 @@ int run_web_server(const std::filesystem::path& build, const std::filesystem::pa
     state.m_disc = disc;
     state.m_game = game;
     state.m_record = record.empty() ? game / "vu1" : record;
-    std::cout << "Serving http://" << host << ':' << port << "/ (Ctrl+C to stop)\n";
+    const bool wildcard = host.empty() || host == "0.0.0.0" || host == "::" || host == "[::]";
+    const std::string display_host = wildcard ? "0.0.0.0" : host;
+    const std::string printable_host = display_host.find(':') != std::string::npos &&
+        !display_host.starts_with('[') ? '[' + display_host + ']' : display_host;
+    std::cout << "Serving http://" << printable_host << ':' << port << "/ (Ctrl+C to stop)\n";
     if (on_ready) on_ready();
     for (;;)
     {

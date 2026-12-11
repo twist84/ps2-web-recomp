@@ -73,7 +73,7 @@ void print_usage()
         "  games                                      List configured games\n"
         "  port <name> <disc-image> [port-options]    Prepare and build a game\n"
         "  build <name>                               Rebuild the browser version\n"
-        "  serve <name> [port] [--host IPv4] [--record DIR]\n"
+        "  serve <name> [port] [--host ADDRESS] [--record DIR]\n"
         "  run <name> [runtime-options]               Launch the native version\n"
         "  doctor                                     Check local build tools\n"
         "  setup [--native-only] [--llvm ROOT]         Prepare the toolchain\n"
@@ -2695,7 +2695,7 @@ int main_impl(int argc, char** argv)
     {
         if (argc < 3)
         {
-            std::cerr << "Usage: ps2ctl serve <name> [port] [--host IPv4] [--record DIR]\n";
+            std::cerr << "Usage: ps2ctl serve <name> [port] [--host ADDRESS] [--record DIR]\n";
             return 2;
         }
         const std::string name = argv[2];
@@ -2738,7 +2738,10 @@ int main_impl(int argc, char** argv)
                       << name << " <disc-image>\n";
             return 2;
         }
-        const std::string url_host = host == "0.0.0.0" ? "127.0.0.1" : host;
+        std::string url_host = host;
+        if (host.empty() || host == "0.0.0.0" || host == "::" || host == "[::]") url_host = "127.0.0.1";
+        if (url_host.find(':') != std::string::npos && !url_host.starts_with('['))
+            url_host = '[' + url_host + ']';
         const std::string url = "http://" + url_host + ':' + std::to_string(port) + "/";
         return ps2ctl::run_web_server(build, disc, g_root / "games" / name,
                                       host, static_cast<std::uint16_t>(port), record,
