@@ -100,8 +100,10 @@ hashes; `ps2ctl regress [game...]` replays and compares recordings, including
 recordings previously made by `scripts/regress.sh`.
 `ps2ctl bench <game> <state...> [--frames N] [--scale N] [--gpu]` runs the
 native save-state benchmark and prints CPU profiling and optional GPU reports.
-`ps2ctl serve` accepts `--host` with an IPv4/IPv6 address or hostname and
-`--record DIR` to redirect VU1 discovery output.
+`ps2ctl serve` accepts `--host` with an IPv4/IPv6 address or hostname,
+`--record DIR` to redirect VU1 discovery output, and `--game DIR` to choose
+where browser discoveries are saved. To serve a standalone build and disc,
+use `ps2ctl serve --build DIR --disc IMAGE [port]`.
 
 Playing finds what those runs missed. Code the translation lacks runs in an interpreter instead of stopping the game, and vector-unit programs the build lacks are compiled on the fly in the page and interpreted natively. `ps2ctl serve mygame` keeps discoveries from the browser for the next `ps2ctl port mygame "My Game.iso" --no-explore` run. Use `--host 0.0.0.0` to serve on all IPv4 interfaces or `--record DIR` to store discovered VU1 programs elsewhere.
 

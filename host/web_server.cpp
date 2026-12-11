@@ -361,6 +361,11 @@ void handle_request(s_server_state& state, t_socket socket, s_http_request reque
                 send_error(socket, 400, "Bad Request", "invalid entry point");
                 return;
             }
+            if (state.m_game.empty())
+            {
+                send_error(socket, 501, "Not Implemented", "entry recording is disabled");
+                return;
+            }
             const std::filesystem::path entries = state.m_game / "entries.txt";
             static std::mutex entries_mutex;
             std::lock_guard lock(entries_mutex);
@@ -386,6 +391,11 @@ void handle_request(s_server_state& state, t_socket socket, s_http_request reque
                 !std::all_of(filename.begin() + 17, filename.begin() + 21, [](unsigned char c) { return std::isxdigit(c) != 0; }))
             {
                 send_error(socket, 400, "Bad Request", "invalid VU1 program");
+                return;
+            }
+            if (state.m_record.empty())
+            {
+                send_error(socket, 501, "Not Implemented", "VU1 recording is disabled");
                 return;
             }
             const std::filesystem::path directory = state.m_record;
@@ -558,7 +568,7 @@ int run_web_server(const std::filesystem::path& build, const std::filesystem::pa
     state.m_build = build;
     state.m_disc = disc;
     state.m_game = game;
-    state.m_record = record.empty() ? game / "vu1" : record;
+    state.m_record = record.empty() ? (game.empty() ? std::filesystem::path{} : game / "vu1") : record;
     const bool wildcard = host.empty() || host == "0.0.0.0" || host == "::" || host == "[::]";
     const std::string display_host = wildcard ? "0.0.0.0" : host;
     const std::string printable_host = display_host.find(':') != std::string::npos &&
