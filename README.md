@@ -95,6 +95,8 @@ the runner's symbols (`nm` must be available).
 its PPM screenshots to browser-viewable BMP images.
 `ps2ctl regress record <game>` stores a deterministic native run and its frame
 hashes; `ps2ctl regress [game...]` replays and compares recordings.
+`ps2ctl bench <game> <state...> [--frames N] [--scale N] [--gpu]` runs the
+native save-state benchmark and prints CPU profiling and optional GPU reports.
 
 Playing finds what those runs missed. Code the translation lacks runs in an interpreter instead of stopping the game, and vector-unit programs the build lacks are compiled on the fly in the page and interpreted natively. `ps2ctl serve mygame` keeps discoveries from the browser for the next `ps2ctl port mygame "My Game.iso" --no-explore` run.
 
@@ -106,7 +108,7 @@ Some games boot a small program that plays the intros and then starts the real g
 
 About a dozen games have been tried since, and how far each gets varies. A game nobody has tried may still stop at a system call or an IOP library function that is not implemented, which the runner logs as `[sys] unhandled syscall` or `[iop] missing <library> #<n>`, or use a GS feature the renderer does not handle.
 
-To check that a change broke nothing, `scripts/regress.sh record mygame` keeps the cycle count and the frame digests of a headless run, and `scripts/regress.sh` replays every game recorded that way and names the ones that differ.
+To check that a change broke nothing, `ps2ctl regress record mygame` keeps the cycle count and frame digests of a headless run; `ps2ctl regress` replays every saved recording and names games that differ.
 
 ## Browsers
 

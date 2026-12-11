@@ -46,6 +46,7 @@ namespace
 namespace fs = std::filesystem;
 
 const fs::path g_root = PS2_SOURCE_DIR;
+fs::path g_cli_executable;
 
 std::optional<std::string> environment_value(const char* name)
 {
@@ -83,6 +84,7 @@ void print_usage()
         "  report <cpu|gpu> ...                       Summarize CPU or GPU profiling output\n"
         "  capture-view <capture-dir>                  Generate a GS capture viewer\n"
         "  regress [record <game> [options] | game...] Record or replay native runs\n"
+        "  bench <game> <state...> [options]            Measure native CPU/GPU performance\n"
         "  pnach <crc|apply> ...                     Inspect or apply PCSX2 patches\n"
         "  templates build <game>                    Build MGS2/MGS3 code templates\n"
         "  help                                       Show this help\n\n"
@@ -440,6 +442,14 @@ int run_with_environment(const std::vector<std::string>& arguments,
 {
     c_environment_scope scope(environment);
     return run_process(arguments);
+}
+
+int run_with_environment_to_file(const std::vector<std::string>& arguments,
+                                 const std::map<std::string, std::string>& environment,
+                                 const fs::path& output)
+{
+    c_environment_scope scope(environment);
+    return run_process_to_file(arguments, output);
 }
 
 std::string executable_suffix()
@@ -2393,6 +2403,127 @@ int cpu_report_command(int argc, char** argv)
     return 0;
 }
 
+int benchmark_command(int argc, char** argv)
+{
+    if (argc < 4)
+    {
+        std::cerr << "Usage: ps2ctl bench <game> <state>... [--frames N] [--scale N] [--gpu]\n";
+        return 2;
+    }
+    const std::string name = argv[2];
+    if (name.empty() || name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != std::string::npos)
+    {
+        std::cerr << "Invalid game name.\n";
+        return 2;
+    }
+    std::uint64_t frames = 600;
+    unsigned int scale = 1;
+    bool gpu = false;
+    std::vector<fs::path> states;
+    for (int i = 3; i < argc; ++i)
+    {
+        const std::string_view option(argv[i]);
+        if (option == "--frames" && i + 1 < argc) frames = std::strtoull(argv[++i], nullptr, 10);
+        else if (option == "--scale" && i + 1 < argc) scale = static_cast<unsigned int>(std::strtoul(argv[++i], nullptr, 10));
+        else if (option == "--gpu") gpu = true;
+        else states.push_back(fs::absolute(unquote_path(argv[i])));
+    }
+    if (frames == 0 || scale == 0 || scale > 3 || states.empty())
+    {
+        std::cerr << "Provide at least one state, positive frames, and a scale from 1 to 3.\n";
+        return 2;
+    }
+    const fs::path game = g_root / "games" / name;
+    const auto elf = boot_elf(game);
+    const fs::path generated = g_root / "generated" / name;
+    const fs::path disc = game / "disc.iso";
+    if (!elf || !fs::is_directory(generated) || !fs::is_regular_file(disc))
+    {
+        std::cerr << name << ": translated game or disc image is missing\n";
+        return 2;
+    }
+    for (const auto& state : states)
+        if (!fs::is_regular_file(state))
+        {
+            std::cerr << "Save state does not exist: " << state.string() << '\n';
+            return 2;
+        }
+    if (build_native(name, generated, false) != 0) return 1;
+#ifdef _WIN32
+    const fs::path runner = native_build_directory(name) / ("ps2run" + executable_suffix());
+#else
+    const fs::path runner = g_root / "build" / ("native-" + name) / "ps2run";
+#endif
+    const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
+    c_temporary_directory temporary(g_root / "build" / "workbench" /
+        ("bench-" + name + "-" + std::to_string(nonce)));
+    int failures = 0;
+    for (std::size_t i = 0; i < states.size(); ++i)
+    {
+        const fs::path& state = states[i];
+        const std::string stem = state.filename().string();
+        const fs::path output = temporary.path() / std::to_string(i);
+        fs::create_directories(output);
+        std::cout << "== " << stem << ", " << frames << " frames at " << scale << "x\n";
+        std::vector<std::string> arguments{runner.string(), elf->string(), "--disc", disc.string(),
+            "--load-state", state.string(), "--run", std::to_string(frames + 61)};
+        if (fs::is_regular_file(game / "patches.txt"))
+        {
+            arguments.emplace_back("--patches");
+            arguments.push_back((game / "patches.txt").string());
+        }
+        const fs::path time_log = output / "time.log";
+        const std::map<std::string, std::string> time_environment{
+            {"PS2_SCALE", std::to_string(scale)}, {"PS2_TIME", "+60," + std::to_string(frames)}};
+        static_cast<void>(run_with_environment_to_file(arguments, time_environment, time_log));
+        std::uint64_t start_frame = 0;
+        bool found_time = false;
+        std::ifstream time_input(time_log);
+        for (std::string line; std::getline(time_input, line);)
+        {
+            constexpr std::string_view state_prefix = "[state] loaded frame ";
+            constexpr std::string_view time_prefix = "[time] ";
+            if (line.starts_with(state_prefix))
+            {
+                try { start_frame = std::stoull(line.substr(state_prefix.size())); }
+                catch (...) { }
+            }
+            if (line.starts_with(time_prefix))
+            {
+                std::cout << line << '\n';
+                found_time = true;
+            }
+        }
+        if (!found_time)
+        {
+            std::cerr << "No timing result for " << stem << ".\n";
+            ++failures;
+            continue;
+        }
+        const std::uint64_t profile_from = start_frame + 60;
+        const fs::path cpu_profile = output / "cpu.prof";
+        const auto cpu_environment = std::map<std::string, std::string>{
+            {"PS2_SCALE", std::to_string(scale)}, {"PS2_PROFILE", cpu_profile.string()},
+            {"PS2_PROFILE_FROM", std::to_string(profile_from)}};
+        static_cast<void>(run_with_environment_to_file(arguments, cpu_environment, output / "cpu.log"));
+        if (run_process({g_cli_executable.string(), "report", "cpu", runner.string(), cpu_profile.string(), "15"}) != 0)
+            ++failures;
+        if (gpu)
+        {
+            const fs::path gpu_profile = output / "gpu.prof";
+            const std::string gpu_spec = std::to_string(profile_from) + "," +
+                std::to_string(profile_from + frames) + "," + gpu_profile.string();
+            const auto gpu_environment = std::map<std::string, std::string>{
+                {"PS2_SCALE", std::to_string(scale)}, {"PS2_GPU_PROFILE", gpu_spec}};
+            static_cast<void>(run_with_environment_to_file(arguments, gpu_environment, output / "gpu.log"));
+            if (run_process({g_cli_executable.string(), "report", "gpu", gpu_profile.string(), "10"}) != 0)
+                ++failures;
+        }
+        std::cout << '\n';
+    }
+    return failures ? 1 : 0;
+}
+
 int pnach_command(int argc, char** argv)
 {
     if (argc == 4 && std::string_view(argv[2]) == "crc")
@@ -2505,6 +2636,7 @@ int templates_command(int argc, char** argv)
 
 int main_impl(int argc, char** argv)
 {
+    if (argc > 0) g_cli_executable = fs::absolute(argv[0]);
     if (argc < 2) return interactive_workbench();
     if (std::string_view(argv[1]) == "help" || std::string_view(argv[1]) == "--help" ||
         std::string_view(argv[1]) == "-h")
@@ -2606,6 +2738,7 @@ int main_impl(int argc, char** argv)
         if (argc >= 3 && std::string_view(argv[2]) == "cpu") return cpu_report_command(argc, argv);
         return gpu_report_command(argc, argv);
     }
+    if (command == "bench") return benchmark_command(argc, argv);
     if (command == "capture-view")
     {
         if (argc != 3)
