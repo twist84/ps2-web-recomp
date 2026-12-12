@@ -99,10 +99,6 @@ bool attach_gpu() {
     if (std::getenv("PS2_SDL_RENDERER")) return false;
 #ifdef PS2_SDL_GPU
     return ps2::gs::gpu::attach_sdl_window(g_window);
-#elif defined(_WIN32)
-    // The standalone migration supports Windows through SDL_GPU.
-    // Without SDL_GPU use SDL's fallback renderer.
-    return false;
 #else
     ps2::WindowTarget target;
     int w = 0, h = 0;
@@ -123,6 +119,12 @@ bool attach_gpu() {
     return false;
 #else
     const auto props = SDL_GetWindowProperties(g_window);
+#ifdef _WIN32
+    target.kind = ps2::WindowTarget::Win32;
+    target.display = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WIN32_INSTANCE_POINTER, nullptr);
+    target.window = reinterpret_cast<std::uintptr_t>(SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+    return target.display && target.window && ps2::attach_window(target);
+#else
     target.display = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, nullptr);
     if (target.display)
     {
@@ -134,6 +136,7 @@ bool attach_gpu() {
     target.display = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_X11_DISPLAY_POINTER, nullptr);
     target.window = static_cast<std::uint64_t>(SDL_GetNumberProperty(props, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0));
     return target.display && target.window && ps2::attach_window(target);
+#endif
 #endif
 #endif
 }
