@@ -462,11 +462,13 @@ Range pages(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, int x0, int y
 }
 
 void mark_rendered(const Range &r) {
-    for (std::uint64_t at = r.lo; at < r.hi; at += 8192) g_rendered[(at >> 13) & 511u] = true;
+    const auto start = g_texture_upscale ? r.lo & ~8191ull : r.lo;
+    for (std::uint64_t at = start; at < r.hi; at += 8192) g_rendered[(at >> 13) & 511u] = true;
 }
 
 bool rendered(const Range &r) {
-    for (std::uint64_t at = r.lo; at < r.hi; at += 8192)
+    const auto start = g_texture_upscale ? r.lo & ~8191ull : r.lo;
+    for (std::uint64_t at = start; at < r.hi; at += 8192)
         if (g_rendered[(at >> 13) & 511u]) return true;
     return false;
 }
@@ -475,6 +477,85 @@ struct Decode {
     std::uint32_t setup, offset, words;
 };
 std::vector<Decode> g_decodes;
+
+bool plan_texture_upscale(Batch& b, std::uint32_t* w, std::uint32_t setup)
+{
+    if (!g_texture_upscale || w[13] == 0u)
+    {
+        return false;
+    }
+    switch (w[14])
+    {
+    case PSMCT32: case PSMCT24: case PSMCT16: case PSMCT16S:
+    case PSMT8: case PSMT4:
+        break;
+    default:
+        return false;
+    }
+    const auto tw = w[15] & 0xffu, th = w[15] >> 8u;
+    const auto width = 1u << tw, height = 1u << th;
+    const auto words = width * height;
+    if (words > kUpscaleSourceWords)
+    {
+        return false;
+    }
+    const auto valid_axis = [](std::uint32_t mode, std::uint32_t region, std::uint32_t size)
+    {
+        const auto lo = region & 0x3ffu, hi = region >> 16u;
+        return mode < 2u || (mode == 2u && lo <= hi && hi < size);
+    };
+    if (!valid_axis((w[7] >> 24u) & 3u, w[18], width) ||
+        !valid_axis((w[7] >> 26u) & 3u, w[19], height))
+    {
+        return false;
+    }
+    // Do not reconstruct render targets, depth textures, or any
+    // texture that might alias this batch's destination. Refuse
+    // wrapped VRAM ranges rather than assuming disjointness.
+    const auto tex = pages(w[12], w[13], w[14], 0, 0,
+        static_cast<int>(width) - 1, static_cast<int>(height) - 1);
+    const auto fb = pages(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy);
+    const auto z = pages(b.zbp, b.fbw, b.zpsm, b.minx, b.miny, b.maxx, b.maxy);
+    if (tex.hi > kMemorySize || fb.hi > kMemorySize ||
+        tex.overlaps(fb.lo, fb.hi) ||
+        (b.zwrite && (z.hi > kMemorySize || tex.overlaps(z.lo, z.hi))) ||
+        rendered(tex))
+    {
+        return false;
+    }
+    // Reuse identical decoded images only when palette, alpha and
+    // wrapping are identical. Clamp boundaries affect Scale2x edges.
+    constexpr int keys[] = {12, 13, 14, 15, 16, 17, 18, 19, 20, 22};
+    for (const auto& d : g_decodes)
+    {
+        const auto* other = b.setups.data() + d.setup * kSetupWords;
+        if ((other[24] & kUpscaledDecode) == 0u)
+        {
+            continue;
+        }
+        bool same = (other[0] & 32768u) == (w[0] & 32768u) &&
+            (other[7] & 0x0f000000u) == (w[7] & 0x0f000000u);
+        for (const auto key : keys)
+        {
+            same = same && other[key] == w[key];
+        }
+        if (same)
+        {
+            w[24] = other[24];
+            return true;
+        }
+    }
+    // Reconstruct four output texels per source texel on the GPU.
+    // Share the existing fixed per-submit decode arena; never grow it.
+    if (g_decoded_used + words * 4u > kDecodedWords)
+    {
+        return false;
+    }
+    w[24] = g_decoded_used | kUpscaledDecode;
+    g_decodes.push_back({setup, g_decoded_used, words});
+    g_decoded_used += words * 4u;
+    return true;
+}
 
 void plan_decodes(std::uint32_t prims) {
     Batch &b = g_batch;
@@ -485,50 +566,36 @@ void plan_decodes(std::uint32_t prims) {
     for (std::uint32_t i = 0; i < setups; ++i) {
         std::uint32_t *w = b.setups.data() + i * kSetupWords;
         if (!(w[0] & 2u)) continue;
-        bool upscale = g_texture_upscale && w[24] == 0xFFFFFFFFu && w[13] != 0u;
-        switch (w[14]) {
-        case 0x00u: case 0x01u: case 0x02u: case 0x0Au: case 0x13u: case 0x14u:
-            break;
-        default:
-            upscale = false;
-            break;
+        if (plan_texture_upscale(b, w, i) || prims <= kDecodePrims)
+        {
+            continue;
         }
-        const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
-        const std::uint32_t width = 1u << tw, height = 1u << th;
-        const std::uint32_t words = width * height;
-        const auto valid_axis = [](std::uint32_t mode, std::uint32_t region, std::uint32_t size) {
-            const auto lo = region & 0x3FFu, hi = region >> 16;
-            return mode < 2u || (mode == 2u && lo <= hi && hi < size);
-        };
-        upscale = upscale && words <= kUpscaleSourceWords &&
-            valid_axis((w[7] >> 24) & 3u, w[18], width) &&
-            valid_axis((w[7] >> 26) & 3u, w[19], height) &&
-            !rendered(pages(w[12], w[13], w[14], 0, 0,
-                static_cast<int>(width) - 1, static_cast<int>(height) - 1));
         bool shared = false;
         for (const Decode &d : g_decodes) {
             const std::uint32_t *o = b.setups.data() + d.setup * kSetupWords;
-            if (((o[24] & kUpscaledDecode) != 0u) != upscale) continue;
+            if ((o[24] & kUpscaledDecode) != 0u)
+            {
+                continue;
+            }
             bool same = (o[0] & 32768u) == (w[0] & 32768u);
             for (int k : kKey) same = same && o[k] == w[k];
-            if (upscale) same = same && o[7] == w[7] && o[18] == w[18] && o[19] == w[19];
             if (same) {
-                w[24] = d.offset | (upscale ? kUpscaledDecode : 0u);
+                w[24] = d.offset;
                 shared = true;
                 break;
             }
         }
         if (shared) continue;
+        const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
         const std::uint32_t mu = (w[7] >> 24) & 3u, mv = (w[7] >> 26) & 3u;
         const auto inside = [](std::uint32_t mode, std::uint32_t region, std::uint32_t size) { return mode < 2 || ((region & 0x3FFu) < (1u << size) && (region >> 16) < (1u << size)); };
         if (!inside(mu, w[18], tw) || !inside(mv, w[19], th)) continue;
         const std::uint32_t words = 1u << (tw + th);
-        const std::uint32_t output_words = words * (upscale ? 4u : 1u);
-        if (g_decoded_used + output_words > kDecodedWords) continue;
+        if (g_decoded_used + words > kDecodedWords) continue;
         if (g_scale > 1 && rendered(pages(w[12], w[13], w[14], 0, 0, (1 << tw) - 1, (1 << th) - 1))) continue;
-        w[24] = g_decoded_used | (upscale ? kUpscaledDecode : 0u);
+        w[24] = g_decoded_used;
         g_decodes.push_back({i, g_decoded_used, words});
-        g_decoded_used += output_words;
+        g_decoded_used += words;
     }
 }
 
@@ -792,6 +859,10 @@ void finish_image_if_done() {
     im.active = false;
     im.pending.clear();
     const std::uint32_t psm = im.dpsm;
+    if (g_texture_upscale && (im.dbp & 31u) != 0u)
+    {
+        return;
+    }
     if (psm != PSMCT32 && psm != PSMCT16 && psm != PSMCT16S && psm != PSMT8 && psm != PSMT4 && psm != PSMZ32 && psm != PSMZ16 && psm != PSMZ16S) return;
     std::uint32_t pw, ph;
     page_size(psm, pw, ph);
@@ -1714,7 +1785,7 @@ void write_state(const std::vector<std::uint32_t> &vram, std::uint32_t scale, co
     wait_idle();
     const std::size_t words = kMemorySize / 4;
     const std::uint32_t from = scale * scale, to = g_scale * g_scale;
-    std::fill(std::begin(g_rendered), std::end(g_rendered), from == to && to > 1);
+    std::fill(std::begin(g_rendered), std::end(g_rendered), g_texture_upscale || (from == to && to > 1));
     if (from == to && vram.size() == words * to) {
         wgpuQueueWriteBuffer(g_queue, g_vram, 0, vram.data(), vram.size() * 4);
     } else {
@@ -1771,10 +1842,12 @@ bool attach_surface(const SurfaceTarget &target) {
         wayland.display = target.display;
         wayland.surface = target.surface;
         sd.nextInChain = &wayland.chain;
+#ifdef _WIN32
     } else if (target.kind == SurfaceTarget::Win32) {
         win32.hinstance = target.display;
         win32.hwnd = reinterpret_cast<HWND>(target.window);
         sd.nextInChain = &win32.chain;
+#endif
     } else {
         return false;
     }

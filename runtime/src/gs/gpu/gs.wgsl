@@ -1110,11 +1110,11 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
     plot(s, x, y, k, at);
 }
 
-@compute @workgroup_size(64)
 fn decode_source(s: Setup, xi: i32, yi: i32) -> u32 {
     return convert(s, load_at(addr(s.tf, texel_x(s, xi), texel_y(s, yi)), 0u));
 }
 
+@compute @workgroup_size(64)
 fn decode(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x + gid.y * 64u * 1024u;
     if (i >= prm(2u)) {
@@ -1123,7 +1123,7 @@ fn decode(@builtin(global_invocation_id) gid: vec3<u32>) {
     let s = load_setup(prm(0u));
     let x = i & ((1u << s.tw) - 1u);
     let y = i >> s.tw;
-    let center = decode_source(s, i32(x), i32(y));
+    let center = convert(s, load_at(addr(s.tf, x, y), 0u));
     if ((s.dec & UPSCALED_DECODE) == 0u) {
         decoded[prm(1u) + i] = center;
         return;
