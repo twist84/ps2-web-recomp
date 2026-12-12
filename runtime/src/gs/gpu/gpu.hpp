@@ -44,6 +44,7 @@ bool test_decode_coalescing();
 bool test_scale2x_decode();
 std::uint64_t test_presented_frames();
 bool test_fused_readbacks();
+bool test_uniform_batch_payloads();
 bool test_compact_uniforms_and_data_growth();
 bool test_blit(const DisplaySource &src, std::uint32_t height, std::vector<std::uint32_t> &pixels);
 #endif

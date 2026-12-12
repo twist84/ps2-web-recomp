@@ -2478,6 +2478,46 @@ bool test_fused_readbacks()
            g_readback_submits == submissions + 3 && g_fused_readbacks == fused + 3;
 }
 
+bool test_uniform_batch_payloads()
+{
+    // Distinct parameters cross the initial 4 KiB packing capacity, and a
+    // second command buffer starts from offset zero without stale payloads.
+    constexpr Uint32 records = 257;
+    const Uint32 samples = g_scale * g_scale;
+    std::vector<Uint32> vram(2048u * samples);
+    for (Uint32 x = 0; x < 64; ++x)
+    {
+        const auto word = address32(0, 1, x, 0) / 4;
+        for (Uint32 k = 0; k < samples; ++k)
+        {
+            vram[word * samples + k] = 0x80000000u | (x + 1);
+        }
+    }
+    write_buffer(g_vram, 0, vram.data(), vram.size() * 4);
+    std::vector<Uint32> actual(records * samples);
+    for (Uint32 round = 0; round < 2; ++round)
+    {
+        for (Uint32 i = 0; i < records; ++i)
+        {
+            const auto x = (i * 7 + round * 13) & 63u;
+            const auto param = push_params({0, 1, 0, x, 0, 1, 1, 0, i * samples});
+            g_commands.push_back({kDisplay, 1, 1, param});
+        }
+        // The readback is encoded after all queued display work, so it
+        // observes every record and the final submit's uniform lifetime.
+        read_back(g_scratch, static_cast<Uint32>(actual.size() * 4), actual.data());
+        for (Uint32 i = 0; i < records; ++i)
+        {
+            const auto expected = 0x80000000u | (((i * 7 + round * 13) & 63u) + 1);
+            for (Uint32 k = 0; k < samples; ++k)
+            {
+                if (actual[i * samples + k] != expected) return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool test_compact_uniforms_and_data_growth()
 {
     static_assert(sizeof(g_param_records[0]) == 48);

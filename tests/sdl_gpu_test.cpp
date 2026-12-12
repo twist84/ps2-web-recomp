@@ -233,6 +233,11 @@ static int run_tests(int argc)
         std::fprintf(stderr, "SDL_GPU fused readback parity failed\n");
         return 1;
     }
+    if (!gpu::test_uniform_batch_payloads())
+    {
+        std::fprintf(stderr, "SDL_GPU uniform batch payload regression failed\n");
+        return 1;
+    }
     if (!gpu::test_compact_uniforms_and_data_growth())
     {
         std::fprintf(stderr, "SDL_GPU compact uniform or command-data growth failed\n");
