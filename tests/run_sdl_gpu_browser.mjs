@@ -1,0 +1,76 @@
+// Run game-independent SDL_GPU tests in a real cross-origin-isolated browser.
+import assert from "node:assert/strict";
+import { createReadStream, statSync } from "node:fs";
+import { createServer } from "node:http";
+import { createRequire } from "node:module";
+import { resolve, sep, extname } from "node:path";
+
+const root = resolve(process.argv[2] || "build/qualification-web");
+const require = createRequire(resolve(process.env.PS2_PLAYWRIGHT_DIR || ".", "package.json"));
+const { chromium } = require("playwright");
+
+const mime = { ".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm", ".data": "application/octet-stream" };
+const server = createServer((req, res) =>
+{
+    res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
+    res.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
+    try
+    {
+        const path = resolve(root, "." + decodeURIComponent(new URL(req.url, "http://localhost").pathname));
+        if (!path.startsWith(root + sep) || !statSync(path).isFile())
+        {
+            throw new Error("Not a test file");
+        }
+        res.setHeader("Content-Type", mime[extname(path)] || "application/octet-stream");
+        createReadStream(path).pipe(res);
+    }
+    catch
+    {
+        res.writeHead(404).end();
+    }
+});
+await new Promise((done) => server.listen(0, "127.0.0.1", done));
+let browser;
+try
+{
+    browser = await chromium.launch({
+        headless: true,
+        args: ["--enable-unsafe-webgpu", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"]
+    });
+    const origin = "http://127.0.0.1:" + server.address().port;
+    for (const [file, marker] of [
+        ["sdl_gpu_web_test.html", "SDL_GPU browser offscreen regressions passed"],
+        ["sdl_gpu_web_present_test.html", "SDL_GPU browser presentation and resize passed"]
+    ])
+    {
+        const page = await browser.newPage();
+        try
+        {
+            page.on("console", (msg) => console.log(file + ": " + msg.text()));
+            const completed = page.waitForEvent("console", { predicate: (msg) => msg.text().includes(marker), timeout: 180000 });
+            const failed = page.waitForEvent("pageerror", { timeout: 0 }).then((error) => { throw error; });
+            const result = Promise.race([completed, failed]);
+            // Attach a handler before navigation so an early failure cannot become
+            // an unhandled rejection while the Wasm loads.
+            result.catch(() => {});
+            await page.goto(origin + "/" + file);
+            const capabilities = await page.evaluate(() => ({
+                isolated: crossOriginIsolated,
+                jspi: typeof WebAssembly.Suspending === "function" && typeof WebAssembly.promising === "function",
+                webgpu: !!navigator.gpu
+            }));
+            assert.deepEqual(capabilities, { isolated: true, jspi: true, webgpu: true });
+            await result;
+            console.log(file + ": required success marker observed");
+        }
+        finally
+        {
+            await page.close();
+        }
+    }
+}
+finally
+{
+    if (browser) await browser.close();
+    server.close();
+}

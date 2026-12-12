@@ -333,7 +333,6 @@ int main(int argc, char **)
     }
 #else
     (void)argc;
-    std::fprintf(stderr, "SDL_GPU browser offscreen regressions passed\n");
 #ifdef PS2_SDL_GPU_WEB_PRESENT_TEST
     auto *window = SDL_CreateWindow("SDL_GPU browser presentation", 320, 240, 0);
     if (!window || !SDL_SetWindowSize(window, 320, 240) || !gpu::attach_sdl_window(window))
@@ -376,6 +375,7 @@ int main(int argc, char **)
     std::fprintf(stderr, "SDL_GPU browser presentation and resize passed\n");
 #else
     gpu::shutdown_sdl_gpu();
+    std::fprintf(stderr, "SDL_GPU browser offscreen regressions passed\n");
 #endif
 #endif
     return 0;

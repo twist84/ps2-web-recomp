@@ -15,6 +15,25 @@ Each script accepts `--recompiler /path/to/eerecomp` to check another build.
 The fallthrough test also uses `clang++` or `g++` from `PATH` to check that the
 generated C++ compiles.
 
+## SDL3 WebGPU qualification workflow
+
+The `SDL3 WebGPU qualification` workflow runs the Linux native tests against
+pinned SDL and Dawn releases and the Emscripten tests in Chromium using a
+software GPU. Both jobs require GPU execution rather than accepting skipped
+tests. The browser job also links the actual player with synthetic registration
+stubs (no game is run). It checks offscreen rendering and real swapchain
+submission before and after resize. This is not hardware or retail-game parity;
+macOS, physical GPUs and full player UI behavior still require qualification.
+
+Locally, with the browser fixture built, install Playwright into a build
+directory and run the same browser harness:
+
+```sh
+npm install --prefix build/browser-test --no-save playwright@1.57.0
+build/browser-test/node_modules/.bin/playwright install chromium
+PS2_PLAYWRIGHT_DIR=build/browser-test node tests/run_sdl_gpu_browser.mjs build/sdl-gpu-web-test
+```
+
 ## Native backend selection
 
 Configure native SDL_GPU with `-DPS2_SDL_GPU=ON -DPS2_NATIVE_WGPU=OFF` and
