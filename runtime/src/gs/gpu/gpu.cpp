@@ -1677,9 +1677,7 @@ bool download_async(std::uint8_t *memory, std::uint32_t offset, std::uint32_t by
     {
         dispatch_linear(kResolve, bytes / 4, push_params({offset / 4}));
     }
-    auto *cmd = SDL_AcquireGPUCommandBuffer(g_device);
-    check_gpu(cmd != nullptr);
-    encode_compute(cmd);
+    auto *cmd = acquire_readback_commands();
     start_readback(g_vram_readback, cmd, g_scale == 1 ? g_vram : g_scratch,
                    offset, bytes, memory + offset, serial);
     return true;
@@ -1775,6 +1773,18 @@ bool finish_download(std::uint32_t serial) {
 #endif
 void download(std::uint8_t *memory, std::uint32_t offset, std::uint32_t bytes) {
     flush_all();
+#ifdef PS2_SDL_GPU
+    if (!bytes)
+    {
+        submit();
+        return;
+    }
+    if (g_scale != 1)
+    {
+        dispatch_linear(kResolve, bytes / 4, push_params({offset / 4}));
+    }
+    read_back(g_scale == 1 ? g_vram : g_scratch, bytes, memory + offset, offset);
+#else
     if (g_scale == 1) {
         submit();
         read_back(g_vram, bytes, memory + offset, offset);
@@ -1783,16 +1793,24 @@ void download(std::uint8_t *memory, std::uint32_t offset, std::uint32_t bytes) {
     dispatch_linear(kResolve, bytes / 4, push_params({offset / 4}));
     submit();
     read_back(g_scratch, bytes, memory + offset, offset);
+#endif
 }
 
 void read_state(std::vector<std::uint32_t> &vram, std::uint32_t &scale, std::vector<std::uint32_t> &clut) {
     flush_all();
+#ifdef PS2_SDL_GPU
+    scale = g_scale;
+    vram.resize(static_cast<std::size_t>(kMemorySize / 4) * g_scale * g_scale);
+    clut.resize(kClutEntries);
+    read_state_buffers(vram, clut);
+#else
     submit();
     scale = g_scale;
     vram.resize(static_cast<std::size_t>(kMemorySize / 4) * g_scale * g_scale);
     read_back(g_vram, vram.size() * 4, vram.data());
     clut.resize(kClutEntries);
     read_back(g_clut, kClutEntries * 4, clut.data(), static_cast<std::uint64_t>(g_clut_slot) * kClutEntries * 4);
+#endif
 }
 
 void write_state(const std::vector<std::uint32_t> &vram, std::uint32_t scale, const std::vector<std::uint32_t> &clut) {
@@ -1970,6 +1988,64 @@ bool test_decode_coalescing()
     return ok;
 }
 
+bool test_fused_readbacks()
+{
+    constexpr Uint32 base_color = 0x80102030u, uploaded_color = 0x80405060u;
+    std::vector<Uint32> base(kMemorySize / 4, base_color);
+    std::vector<Uint32> clut(kClutEntries);
+    for (Uint32 i = 0; i < clut.size(); ++i)
+    {
+        clut[i] = 0x80000000u | i;
+    }
+    write_state(base, 1, clut);
+
+    State state{};
+    state.bitbltbuf = 1ull << 48;
+    state.trxreg = (32ull << 32) | 64;
+    std::vector<Uint32> page(64 * 32, uploaded_color);
+    image_begin(state);
+    image_data(reinterpret_cast<const Uint8 *>(page.data()), page.size() * 4);
+
+    const auto submissions = g_readback_submits;
+    const auto fused = g_fused_readbacks;
+    std::vector<Uint32> snapshot, snapshot_clut;
+    Uint32 scale = 0;
+    read_state(snapshot, scale, snapshot_clut);
+    const auto page_words = page.size() * g_scale * g_scale;
+    if (scale != g_scale || snapshot.size() != base.size() * scale * scale ||
+        snapshot_clut != clut || g_readback_submits != submissions + 1 ||
+        g_fused_readbacks != fused + 1 ||
+        !std::all_of(snapshot.begin(), snapshot.begin() + page_words,
+                     [=](Uint32 word) { return word == uploaded_color; }) ||
+        !std::all_of(snapshot.begin() + page_words, snapshot.end(),
+                     [=](Uint32 word) { return word == base_color; }))
+    {
+        return false;
+    }
+
+    std::fill(page.begin(), page.end(), base_color);
+    image_begin(state);
+    image_data(reinterpret_cast<const Uint8 *>(page.data()), page.size() * 4);
+    std::array<Uint32, 66> partial{};
+    partial.fill(0xfeedfaceu);
+    download(reinterpret_cast<Uint8 *>(partial.data()), 4, 256);
+    if (partial.front() != 0xfeedfaceu || partial.back() != 0xfeedfaceu ||
+        !std::all_of(partial.begin() + 1, partial.end() - 1,
+                     [=](Uint32 word) { return word == base_color; }) ||
+        g_readback_submits != submissions + 2 || g_fused_readbacks != fused + 2)
+    {
+        return false;
+    }
+
+    std::vector<Uint32> pixels;
+    Uint32 width = 0, height = 0;
+    return display({0, 1, 0, 0, 0, 16, 12, false}, pixels, width, height) &&
+           width == 16 * scale && height == 12 * scale &&
+           std::all_of(pixels.begin(), pixels.end(),
+                       [=](Uint32 word) { return word == (base_color | 0xff000000u); }) &&
+           g_readback_submits == submissions + 3 && g_fused_readbacks == fused + 3;
+}
+
 // A 64-pixel RGBA row meets WebGPU's 256-byte texture-copy alignment.
 bool test_blit(const DisplaySource &src, Uint32 height, std::vector<Uint32> &pixels)
 {
@@ -2092,9 +2168,7 @@ bool display_async(const DisplaySource &src, std::vector<std::uint32_t> &rgba, s
                                                 src.width, src.height, src.halved ? 1u : 0u});
                 g_commands.push_back({kDisplay, (src.width * g_scale + 7) / 8,
                                        (src.height * g_scale + 7) / 8, param});
-                auto *cmd = SDL_AcquireGPUCommandBuffer(g_device);
-                check_gpu(cmd != nullptr);
-                encode_compute(cmd);
+                auto *cmd = acquire_readback_commands();
                 slot.width = src.width * g_scale;
                 slot.height = src.height * g_scale;
                 slot.order = ++g_display_order;
@@ -2332,7 +2406,9 @@ bool display(const DisplaySource &src, std::vector<std::uint32_t> &rgba, std::ui
     flush_all();
     const std::uint32_t param = push_params({src.fbp, src.fbw, src.psm, src.dbx, src.dby, src.width, src.height, src.halved ? 1u : 0u});
     g_commands.push_back({kDisplay, (src.width * g_scale + 7) / 8, (src.height * g_scale + 7) / 8, param});
+#ifndef PS2_SDL_GPU
     submit();
+#endif
     width = src.width * g_scale;
     height = src.height * g_scale;
     rgba.resize(static_cast<std::size_t>(width) * height);

@@ -45,6 +45,12 @@ It also checks geometric growth and a one-off upload larger than 4 MiB without
 increasing the retained capacity. Counts measure application transfer-buffer
 handles, not internal SDL backing allocations.
 
+The fused readback regression checks a save-state capture after a queued upload,
+including the full scaled VRAM contents and active CLUT, followed by a guarded
+partial VRAM download and synchronous display. Each must complete in one
+readback submission fused with pending compute (excluding any necessary
+uniform-capacity command-buffer splits).
+
 The decode coalescing regression checks a three-dispatch sequence in both
 modes. The first two destinations are disjoint; the third overlaps both.
 It requires identical decoded pixels and a reduction from three compute

@@ -55,6 +55,7 @@ s_host_metric g_upload_time, g_readback_time, g_acquire_time, g_present_time;
 Uint64 g_presented_frames = 0, g_skipped_frames = 0, g_acquire_failures = 0;
 bool g_coalesce_decodes = false;
 Uint64 g_compute_passes = 0, g_coalesced_dispatches = 0;
+Uint64 g_readback_submits = 0, g_fused_readbacks = 0;
 
 Uint64 host_start()
 {
@@ -154,6 +155,9 @@ void release_sdl_gpu()
         std::fprintf(stderr, "[sdl-gpu] compute: %llu passes, %llu coalesced dispatches\n",
                      static_cast<unsigned long long>(g_compute_passes),
                      static_cast<unsigned long long>(g_coalesced_dispatches));
+        std::fprintf(stderr, "[sdl-gpu] readbacks: %llu submissions, %llu fused with pending compute\n",
+                     static_cast<unsigned long long>(g_readback_submits),
+                     static_cast<unsigned long long>(g_fused_readbacks));
         std::fprintf(stderr, "[sdl-gpu] presentation: %llu submitted, %llu skipped, %llu acquisition failures\n",
                      static_cast<unsigned long long>(g_presented_frames),
                      static_cast<unsigned long long>(g_skipped_frames),
@@ -309,9 +313,17 @@ void write_buffer(SDL_GPUBuffer *buffer, Uint32 offset, const void *src, Uint32 
     check_gpu(SDL_SubmitGPUCommandBuffer(cmd));
 }
 
-void start_readback(s_readback &request, SDL_GPUCommandBuffer *cmd, SDL_GPUBuffer *buffer,
-                    Uint32 offset, Uint32 bytes, void *destination, Uint32 serial)
+void start_readbacks(s_readback &request, SDL_GPUCommandBuffer *cmd,
+                     const SDL_GPUBufferRegion *regions, std::size_t count,
+                     void *destination, Uint32 serial)
 {
+    Uint64 total = 0;
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        total += regions[i].size;
+    }
+    check_gpu(total && total <= UINT32_MAX);
+    const auto bytes = static_cast<Uint32>(total);
     if (request.fence || request.capacity < bytes)
     {
         release_readback(request);
@@ -323,28 +335,48 @@ void start_readback(s_readback &request, SDL_GPUCommandBuffer *cmd, SDL_GPUBuffe
         request.capacity = bytes;
     }
     SDL_GPUTransferBufferLocation location{request.buffer, 0};
-    SDL_GPUBufferRegion region{buffer, offset, bytes};
     auto *copy = SDL_BeginGPUCopyPass(cmd);
     check_gpu(copy != nullptr);
-    SDL_DownloadFromGPUBuffer(copy, &region, &location);
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        SDL_DownloadFromGPUBuffer(copy, &regions[i], &location);
+        location.offset += regions[i].size;
+    }
     SDL_EndGPUCopyPass(copy);
     request.fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
     check_gpu(request.fence != nullptr);
+    ++g_readback_submits;
     request.bytes = bytes;
     request.destination = destination;
     request.serial = serial;
 }
 
-void consume_readback(s_readback &request, Uint64 start)
+void start_readback(s_readback &request, SDL_GPUCommandBuffer *cmd, SDL_GPUBuffer *buffer,
+                    Uint32 offset, Uint32 bytes, void *destination, Uint32 serial)
+{
+    const SDL_GPUBufferRegion region{buffer, offset, bytes};
+    start_readbacks(request, cmd, &region, 1, destination, serial);
+}
+
+template<typename Consume>
+void consume_readback_data(s_readback &request, Uint64 start, Consume consume)
 {
     SDL_ReleaseGPUFence(g_device, request.fence);
     request.fence = nullptr;
     const void *mapped = SDL_MapGPUTransferBuffer(g_device, request.buffer, false);
     check_gpu(mapped != nullptr);
-    std::memcpy(request.destination, mapped, request.bytes);
+    consume(static_cast<const Uint8 *>(mapped));
     request.destination = nullptr;
     SDL_UnmapGPUTransferBuffer(g_device, request.buffer);
     g_readback_time.record(start, request.bytes);
+}
+
+void consume_readback(s_readback &request, Uint64 start)
+{
+    consume_readback_data(request, start, [&request](const Uint8 *mapped)
+    {
+        std::memcpy(request.destination, mapped, request.bytes);
+    });
 }
 
 void complete_readback(s_readback &request)
@@ -354,15 +386,47 @@ void complete_readback(s_readback &request)
     consume_readback(request, start);
 }
 
+void encode_compute(SDL_GPUCommandBuffer *cmd);
+
+SDL_GPUCommandBuffer *acquire_readback_commands()
+{
+    auto *cmd = SDL_AcquireGPUCommandBuffer(g_device);
+    check_gpu(cmd != nullptr);
+    if (!g_commands.empty())
+    {
+        encode_compute(cmd);
+        ++g_fused_readbacks;
+    }
+    return cmd;
+}
+
 void read_back(SDL_GPUBuffer *buffer, Uint32 bytes, void *dst, Uint32 offset = 0)
 {
     if (bytes)
     {
-        auto *cmd = SDL_AcquireGPUCommandBuffer(g_device);
-        check_gpu(cmd != nullptr);
+        auto *cmd = acquire_readback_commands();
         start_readback(g_sync_readback, cmd, buffer, offset, bytes, dst, 0);
         complete_readback(g_sync_readback);
     }
+}
+
+void read_state_buffers(std::vector<Uint32> &vram, std::vector<Uint32> &clut)
+{
+    const Uint32 vram_bytes = static_cast<Uint32>(vram.size() * sizeof(Uint32));
+    const Uint32 clut_bytes = static_cast<Uint32>(clut.size() * sizeof(Uint32));
+    const SDL_GPUBufferRegion regions[] = {
+        {g_vram, 0, vram_bytes},
+        {g_clut, g_clut_slot * kClutEntries * 4, clut_bytes}
+    };
+    auto *cmd = acquire_readback_commands();
+    start_readbacks(g_sync_readback, cmd, regions, 2, nullptr, 0);
+    const Uint64 start = host_start();
+    check_gpu(SDL_WaitForGPUFences(g_device, true, &g_sync_readback.fence, 1));
+    consume_readback_data(g_sync_readback, start, [&](const Uint8 *mapped)
+    {
+        std::memcpy(vram.data(), mapped, vram_bytes);
+        std::memcpy(clut.data(), mapped + vram_bytes, clut_bytes);
+    });
 }
 
 bool create_pipelines()

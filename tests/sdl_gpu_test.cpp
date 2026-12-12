@@ -198,6 +198,11 @@ int main(int argc, char **)
     {
         return 1;
     }
+    if (!gpu::test_fused_readbacks())
+    {
+        std::fprintf(stderr, "SDL_GPU fused readback parity failed\n");
+        return 1;
+    }
     const char *setting = std::getenv("PS2_SCALE");
     const unsigned scale = setting ? std::clamp(std::atoi(setting), 1, 3) : 1;
     constexpr std::uint32_t color = 0x00345678;
