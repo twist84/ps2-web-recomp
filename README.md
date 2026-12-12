@@ -91,7 +91,7 @@ The native runner, `build/native-mygame/ps2run`, plays the game in a window when
 build/native-mygame/ps2run games/mygame/disc/SLUS_123.45 --disc games/mygame/disc.iso --window --memcard mygame.ps2
 ```
 
-`--fullscreen` starts in fullscreen and F11 switches back and forth. `--widescreen` is the 16:9 setting, and `--patches games/mygame/patches.txt` writes the patches `port.sh` collected, which it prints in the line to run. `PS2_SCALE=2` or `3` raises the internal resolution. As in the browser, the emulation, vector unit 1 and the GS each run on their own thread, which takes God of War II from 43 to 60 frames per second at the native resolution on the test laptop; `PS2_ONE_THREAD=1` puts everything back on one thread. The memory card file uses the same layout as the page's exported cards. On a Steam Deck the runner can be added to Steam as a non-Steam game, though nobody has tried it on one yet.
+`--fullscreen` starts in fullscreen and F11 switches back and forth. `--widescreen` is the 16:9 setting, `--aspect 4:3|16:9|21:9|32:9` selects native presentation shape (ultrawide still needs game-specific projection patches), and `--patches games/mygame/patches.txt` writes the patches `port.sh` collected, which it prints in the line to run. `PS2_SCALE=2` or `3` raises the internal resolution. As in the browser, the emulation, vector unit 1 and the GS each run on their own thread, which takes God of War II from 43 to 60 frames per second at the native resolution on the test laptop; `PS2_ONE_THREAD=1` puts everything back on one thread. The memory card file uses the same layout as the page's exported cards. On a Steam Deck the runner can be added to Steam as a non-Steam game, though nobody has tried it on one yet.
 
 ### Experimental native SDL_GPU WebGPU
 
@@ -126,6 +126,17 @@ Set `PS2_SDL_GPU_COALESCE_DECODES=1` to experiment with sharing a compute pass b
 The swapchain prefers mailbox, then immediate, then VSync, matching the direct WebGPU backend. Override this with `PS2_SDL_GPU_PRESENT_MODE=vsync`, `immediate` or `mailbox`; unsupported explicit modes fall back to VSync. Acquisition remains bounded by SDL's default two frames in flight. The selected mode is printed at startup.
 
 SDL_GPU lacks timestamp queries, so the window shows `GPU n/a`. The pinned SDL WebGPU driver leaves both compute and render pass timestamp writes unset. True GPU utilization requires an SDL query API or a maintained backend extension with asynchronous result collection; fence elapsed time is not GPU execution time. Set `PS2_SDL_GPU_PROFILE=1` (browser: `?PS2_SDL_GPU_PROFILE=1`) to display cumulative host API time as an interval average in ms per frame and to log host time for staging upload batches, readback completion (fence wait, mapping and copy), swapchain acquisition and presentation submission at shutdown. The report includes call counts, total, mean and peak milliseconds, and transfer volumes, plus counts of retained staging allocations, reuse, transient allocations, compute passes, coalesced dispatches, command-data growths and capacity, uniform payload bytes, readback submissions, readbacks fused with compute, submitted and skipped presentations and acquisition failures. The live counter sums those four existing timing categories, not all render-thread work. It adds no GPU commands, fences or waits and is disabled unless profiling is requested. These timings include CPU work and waiting. They cannot measure GPU utilization. The default browser build continues to use direct Emscripten WebGPU.
+
+### Native aspect ratios and progressive scanout
+
+The shared GPU viewport and SDL fallback renderer respect the native aspect
+option. The browser retains its existing 4:3/16:9 selector. DTV 480p scanout
+uses full progressive rows, not analog field cropping; the queued display
+registers retain the CRT mode and PAL flag for render-thread consumption.
+The SDL_GPU fixtures test viewport borders at all four aspect ratios and
+progressive, NTSC and PAL height calculations. `PS2_REQUIRE_SDL_GPU=1`
+rejects failed requested SDL_GPU initialization instead of silently falling
+back to software GS.
 
 ### Shared texture enhancements
 

@@ -275,7 +275,7 @@ void show_pixels(const std::uint32_t *rgba, std::uint32_t w, std::uint32_t h) {
         g_texture = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, static_cast<int>(w), static_cast<int>(h));
         if (!g_texture) { g_tex_w = g_tex_h = 0; return; }
         SDL_SetTextureScaleMode(g_texture, SDL_SCALEMODE_LINEAR);
-        SDL_SetRenderLogicalPresentation(g_renderer, static_cast<int>(w), static_cast<int>(w) * (ps2::g_options.widescreen ? 9 : 3) / (ps2::g_options.widescreen ? 16 : 4), SDL_LOGICAL_PRESENTATION_LETTERBOX);
+        SDL_SetRenderLogicalPresentation(g_renderer, static_cast<int>(w), static_cast<int>(static_cast<float>(w) / ps2::g_options.display_aspect() + 0.5f), SDL_LOGICAL_PRESENTATION_LETTERBOX);
         g_tex_w = w;
         g_tex_h = h;
     }
@@ -525,7 +525,7 @@ bool open_window(bool fullscreen)
 #if defined(__APPLE__) && !defined(PS2_SDL_GPU)
     if (!std::getenv("PS2_SDL_RENDERER")) { flags |= SDL_WINDOW_METAL; }
 #endif
-    g_window = SDL_CreateWindow("ps2-web-recomp", ps2::g_options.widescreen ? 1280 : 960, 720, flags);
+    g_window = SDL_CreateWindow("ps2-web-recomp", ps2::g_options.widescreen ? 1280 : 960, ps2::g_options.widescreen ? 1280 * 9 / ps2::g_options.wide_units : 720, flags);
     if (!g_window)
     {
         std::fprintf(stderr, "SDL: %s\n", SDL_GetError());

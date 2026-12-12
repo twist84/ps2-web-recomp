@@ -809,7 +809,7 @@ void encode_blit(SDL_GPUCommandBuffer *cmd, SDL_GPUGraphicsPipeline *pipeline,
     auto *pass = SDL_BeginGPURenderPass(cmd, &target, 1, nullptr);
     check_gpu(pass != nullptr);
     const float w = static_cast<float>(width), h = static_cast<float>(height);
-    const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
+    const float aspect = g_options.display_aspect();
     const float vw = std::min(w, h * aspect), vh = vw / aspect;
     const SDL_GPUViewport viewport{(w - vw) * 0.5f, (h - vh) * 0.5f, vw, vh, 0.0f, 1.0f};
     SDL_SetGPUViewport(pass, &viewport);

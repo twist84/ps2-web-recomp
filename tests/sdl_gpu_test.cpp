@@ -1,4 +1,5 @@
 #include "gs/gpu/gpu.hpp"
+#include "ps2/system.hpp"
 #include "ps2/video.hpp"
 #include <SDL3/SDL.h>
 #ifdef __EMSCRIPTEN__
@@ -332,6 +333,70 @@ static int run_tests(int argc)
         std::none_of(aa_on.begin(), aa_on.end(), [=](auto pixel) { return pixel == (0xff000000u | color); }))
     {
         std::fprintf(stderr, "SDL_GPU antialiasing flat-image parity failed\n");
+        return 1;
+    }
+    // The queued display registers carry CRT mode and PAL state, rather
+    // than reading timing state again on the render thread.
+    ps2::gs::DisplayRegs regs{};
+    const auto disp = [](std::uint32_t rows, std::uint32_t dy, std::uint32_t magv = 1)
+    {
+        return (std::uint64_t(rows - 1) << 44) | (std::uint64_t(dy) << 12) |
+               (std::uint64_t(magv - 1) << 27);
+    };
+    regs.crt_mode = 0x50u;
+    if (ps2::gs::display_height(regs, disp(448, 100)) != 448 ||
+        ps2::gs::display_height(regs, disp(600, 100), true) != 480 ||
+        ps2::gs::display_height(regs, disp(448, 100, 2)) != 224)
+    {
+        std::fprintf(stderr, "480p scanout height mismatch\n");
+        return 1;
+    }
+    regs.smode2 = 1;
+    if (ps2::gs::display_height(regs, disp(448, 100)) != 0)
+    {
+        std::fprintf(stderr, "Interlaced 480p was not rejected\n");
+        return 1;
+    }
+    regs.crt_mode = 0;
+    regs.smode2 = 0;
+    if (ps2::gs::display_height(regs, disp(448, 25)) != 240 ||
+        ps2::gs::display_height(regs, disp(448, 25), true) != 448)
+    {
+        std::fprintf(stderr, "NTSC scanout height mismatch\n");
+        return 1;
+    }
+    regs.pal = true;
+    if (ps2::gs::display_height(regs, disp(448, 36)) != 288)
+    {
+        std::fprintf(stderr, "PAL scanout height mismatch\n");
+        return 1;
+    }
+    // Uniform image: validate the actual viewport at all four aspect ratios.
+    const bool saved_wide = ps2::g_options.widescreen;
+    const int saved_units = ps2::g_options.wide_units;
+    bool aspect_ok = true;
+    for (const int units : {12, 16, 21, 32})
+    {
+        ps2::g_options.widescreen = units != 12;
+        ps2::g_options.wide_units = units;
+        std::vector<std::uint32_t> aspect_pixels;
+        if (!gpu::test_blit(src, 18, aspect_pixels) || aspect_pixels.size() != 64 * 18)
+        {
+            aspect_ok = false;
+            break;
+        }
+        const int left = (64 - 2 * units) / 2;
+        for (int x = 0; x < 64; ++x)
+        {
+            const auto expected = x >= left && x < 64 - left ? (0xff000000u | color) : 0xff000000u;
+            aspect_ok = aspect_ok && aspect_pixels[9 * 64 + x] == expected;
+        }
+    }
+    ps2::g_options.widescreen = saved_wide;
+    ps2::g_options.wide_units = saved_units;
+    if (!aspect_ok)
+    {
+        std::fprintf(stderr, "SDL_GPU aspect viewport mismatch\n");
         return 1;
     }
 #ifndef __EMSCRIPTEN__
