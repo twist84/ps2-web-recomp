@@ -137,7 +137,10 @@ void draw_item(const DRAWITEMSTRUCT& item)
     SelectObject(dc, bold);
     DrawTextW(dc, text.c_str(), -1, &r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS |
               (list ? DT_LEFT : DT_CENTER));
-    if (item.itemState & ODS_FOCUS) DrawFocusRect(dc, &r);
+    if (item.itemState & ODS_FOCUS)
+    {
+        DrawFocusRect(dc, &item.rcItem);
+    }
 }
 
 void paint(HDC dc)
