@@ -446,6 +446,9 @@ void init() {
 }
 
 void render_reset() {
+#ifdef PS2_SDL_GPU
+    gpu::discard_download();
+#endif
 #ifdef PS2_GPU
     g_seen_ranges.clear();
     g_transfer_stale = false;
@@ -1259,6 +1262,11 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
             DownloadKey key;
             std::memcpy(&key, payload, sizeof key);
             std::vector<std::uint8_t> fresh(static_cast<std::size_t>(h.arg0) * 16);
+#ifdef PS2_SDL_GPU
+            // The CPU already consumed its cached copy. Refresh it from this
+            // transfer's snapshot before advancing the GS transfer cursor.
+            exact_download();
+#endif
             render_read_image(fresh.data(), h.arg0);
             if (key.buf == g_state.bitbltbuf && key.pos == g_state.trxpos && key.reg == g_state.trxreg) remember(key, fresh.data(), fresh.size());
             else forget(key);
@@ -1366,6 +1374,9 @@ void render_state(ps2::state::Stream &s) {
             scale = 1;
         }
         gpu::write_state(vram, scale, clut);
+#ifdef PS2_SDL_GPU
+        g_transfer_stale = false;
+#endif
     }
 #endif
 }

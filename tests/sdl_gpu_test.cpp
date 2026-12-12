@@ -53,6 +53,49 @@ bool check_texture_uploads()
     return true;
 }
 
+bool check_deferred_downloads()
+{
+    namespace gpu = ps2::gs::gpu;
+    constexpr std::uint32_t guard = 0xfeedfaceu;
+    std::vector<std::uint32_t> result(130, guard);
+    auto *memory = reinterpret_cast<std::uint8_t *>(result.data());
+    // Page zero holds texture 2 from the last upload pass. Capture it and
+    // overwrite the source before asking the CPU to consume the snapshot.
+    if (!gpu::download_async(memory, 4, 256, 10))
+    {
+        return false;
+    }
+    ps2::gs::State state{};
+    state.bitbltbuf = 1ull << 48;
+    state.trxreg = (32ull << 32) | 64;
+    std::vector<std::uint32_t> image(64 * 32, 0x80123456u);
+    gpu::image_begin(state);
+    gpu::image_data(reinterpret_cast<const std::uint8_t *>(image.data()), image.size() * 4);
+    gpu::flush();
+    if (gpu::finish_download(11) ||
+        !std::all_of(result.begin(), result.end(), [=](auto word) { return word == guard; }) ||
+        !gpu::finish_download(10) || gpu::finish_download(10) ||
+        result.front() != guard || result[65] != guard ||
+        !std::all_of(result.begin() + 1, result.begin() + 65, [](auto word) { return word == 0x80001002u; }))
+    {
+        std::fprintf(stderr, "Deferred download did not preserve its source snapshot\\n");
+        return false;
+    }
+    // A superseded request must never publish into the abandoned destination.
+    std::fill(result.begin(), result.end(), guard);
+    if (!gpu::download_async(memory, 4, 256, 12) ||
+        !gpu::download_async(memory, 260, 256, 13) ||
+        gpu::finish_download(12) || !gpu::finish_download(13) ||
+        !std::all_of(result.begin(), result.begin() + 65, [=](auto word) { return word == guard; }) ||
+        !std::all_of(result.begin() + 65, result.end() - 1, [](auto word) { return word == 0x80123456u; }) ||
+        result.back() != guard)
+    {
+        std::fprintf(stderr, "Superseded download corrupted the destination\\n");
+        return false;
+    }
+    return true;
+}
+
 int main(int argc, char **)
 {
     namespace gpu = ps2::gs::gpu;
@@ -73,7 +116,7 @@ int main(int argc, char **)
         return 1;
     }
 
-    if (!check_texture_uploads())
+    if (!check_texture_uploads() || !check_deferred_downloads())
     {
         return 1;
     }
@@ -88,7 +131,17 @@ int main(int argc, char **)
     {
         vram[4096 + i] = 0x10203040u + i;
     }
+    std::uint32_t abandoned = 0;
+    if (!gpu::download_async(reinterpret_cast<std::uint8_t *>(&abandoned), 0, 4, 14))
+    {
+        return 1;
+    }
     gpu::write_state(vram, 1, {});
+    if (gpu::finish_download(14) || abandoned != 0)
+    {
+        std::fprintf(stderr, "Loading VRAM retained a pending download\n");
+        return 1;
+    }
     std::vector<std::uint32_t> copy(4096 + 65, 0xfeedfaceu);
     gpu::download(reinterpret_cast<std::uint8_t *>(copy.data()), 4096 * 4, 64 * 4);
     if (copy[4095] != 0xfeedfaceu || copy.back() != 0xfeedfaceu ||

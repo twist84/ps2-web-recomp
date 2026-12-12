@@ -31,6 +31,11 @@ PS2_NO_DEINTERLACE=1 ctest --test-dir build/sdl-gpu-mygame -R '^sdl_gpu_[123]x$'
 These tests use the same graphics pipeline and render commands as the window
 path, with a 64-pixel-wide RGBA target for aligned readback. They check both
 fields, the viewport borders and a partial VRAM download with guard words.
+The deferred readback test overwrites the source after submission, checks that
+only the matching request can publish the original pixels once, and verifies
+that superseding a request or restoring state leaves abandoned destinations
+untouched.
+
 The upload regression rotates 16 textures across three passes. It starts
 the empty cache 64 KiB from its end to exercise wrapping, checks every
 destination word, and requires all 16 textures to remain cached after

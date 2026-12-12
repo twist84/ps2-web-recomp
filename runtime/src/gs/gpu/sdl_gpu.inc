@@ -51,8 +51,36 @@ Uint64 host_start()
     return g_host_profile ? SDL_GetTicksNS() : 0;
 }
 
+struct s_readback
+{
+    SDL_GPUTransferBuffer *buffer = nullptr;
+    SDL_GPUFence *fence = nullptr;
+    Uint32 capacity = 0;
+    Uint32 bytes = 0;
+    Uint32 serial = 0;
+    void *destination = nullptr;
+};
+
+s_readback g_sync_readback, g_vram_readback;
+
+void release_readback(s_readback &request)
+{
+    // SDL defers resource destruction until submitted work has completed.
+    if (request.fence)
+    {
+        SDL_ReleaseGPUFence(g_device, request.fence);
+    }
+    if (request.buffer)
+    {
+        SDL_ReleaseGPUTransferBuffer(g_device, request.buffer);
+    }
+    request = {};
+}
+
 void release_sdl_gpu()
 {
+    release_readback(g_sync_readback);
+    release_readback(g_vram_readback);
     if (g_window)
     {
         SDL_ReleaseGPUGraphicsPipeline(g_device, g_blit);
@@ -76,7 +104,7 @@ void release_sdl_gpu()
     }
     SDL_DestroyGPUDevice(g_device);
     g_upload_time.print("upload staging");
-    g_readback_time.print("readback");
+    g_readback_time.print("readback completion");
     g_acquire_time.print("swapchain acquire");
     g_present_time.print("present submit");
     g_device = nullptr;
@@ -186,35 +214,55 @@ void write_buffer(SDL_GPUBuffer *buffer, Uint32 offset, const void *src, Uint32 
     check_gpu(SDL_SubmitGPUCommandBuffer(cmd));
 }
 
-void read_back(SDL_GPUBuffer *buffer, Uint32 bytes, void *dst, Uint32 offset = 0)
+void start_readback(s_readback &request, SDL_GPUCommandBuffer *cmd, SDL_GPUBuffer *buffer,
+                    Uint32 offset, Uint32 bytes, void *destination, Uint32 serial)
 {
-    if (!bytes)
+    if (request.fence || request.capacity < bytes)
     {
-        return;
+        release_readback(request);
+        SDL_GPUTransferBufferCreateInfo info{};
+        info.size = bytes;
+        info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+        request.buffer = SDL_CreateGPUTransferBuffer(g_device, &info);
+        check_gpu(request.buffer != nullptr);
+        request.capacity = bytes;
     }
-    const Uint64 start = host_start();
-    SDL_GPUTransferBufferCreateInfo info{};
-    info.size = bytes;
-    info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
-    auto *staging = SDL_CreateGPUTransferBuffer(g_device, &info);
-    check_gpu(staging != nullptr);
-    auto *cmd = SDL_AcquireGPUCommandBuffer(g_device);
-    check_gpu(cmd != nullptr);
-    SDL_GPUTransferBufferLocation location{staging, 0};
+    SDL_GPUTransferBufferLocation location{request.buffer, 0};
     SDL_GPUBufferRegion region{buffer, offset, bytes};
     auto *copy = SDL_BeginGPUCopyPass(cmd);
     check_gpu(copy != nullptr);
     SDL_DownloadFromGPUBuffer(copy, &region, &location);
     SDL_EndGPUCopyPass(copy);
-    auto *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
-    check_gpu(fence && SDL_WaitForGPUFences(g_device, true, &fence, 1));
-    SDL_ReleaseGPUFence(g_device, fence);
-    const void *mapped = SDL_MapGPUTransferBuffer(g_device, staging, false);
+    request.fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+    check_gpu(request.fence != nullptr);
+    request.bytes = bytes;
+    request.destination = destination;
+    request.serial = serial;
+}
+
+void complete_readback(s_readback &request)
+{
+    const Uint64 start = host_start();
+    check_gpu(SDL_WaitForGPUFences(g_device, true, &request.fence, 1));
+    SDL_ReleaseGPUFence(g_device, request.fence);
+    request.fence = nullptr;
+    const void *mapped = SDL_MapGPUTransferBuffer(g_device, request.buffer, false);
     check_gpu(mapped != nullptr);
-    std::memcpy(dst, mapped, bytes);
-    SDL_UnmapGPUTransferBuffer(g_device, staging);
-    SDL_ReleaseGPUTransferBuffer(g_device, staging);
-    g_readback_time.record(start, bytes);
+    std::memcpy(request.destination, mapped, request.bytes);
+    request.destination = nullptr;
+    SDL_UnmapGPUTransferBuffer(g_device, request.buffer);
+    g_readback_time.record(start, request.bytes);
+}
+
+void read_back(SDL_GPUBuffer *buffer, Uint32 bytes, void *dst, Uint32 offset = 0)
+{
+    if (bytes)
+    {
+        auto *cmd = SDL_AcquireGPUCommandBuffer(g_device);
+        check_gpu(cmd != nullptr);
+        start_readback(g_sync_readback, cmd, buffer, offset, bytes, dst, 0);
+        complete_readback(g_sync_readback);
+    }
 }
 
 bool create_pipelines()

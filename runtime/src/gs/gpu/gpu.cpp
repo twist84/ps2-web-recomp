@@ -1666,13 +1666,42 @@ void wait_idle()
     }
 }
 
-bool download_async(std::uint8_t *memory, std::uint32_t offset, std::uint32_t bytes, std::uint32_t)
+bool download_async(std::uint8_t *memory, std::uint32_t offset, std::uint32_t bytes, std::uint32_t serial)
 {
-    download(memory, offset, bytes);
+    if (!bytes || offset >= kMemorySize || bytes > kMemorySize - offset)
+    {
+        return false;
+    }
+    flush_all();
+    if (g_scale != 1)
+    {
+        dispatch_linear(kResolve, bytes / 4, push_params({offset / 4}));
+    }
+    auto *cmd = SDL_AcquireGPUCommandBuffer(g_device);
+    check_gpu(cmd != nullptr);
+    encode_compute(cmd);
+    start_readback(g_vram_readback, cmd, g_scale == 1 ? g_vram : g_scratch,
+                   offset, bytes, memory + offset, serial);
     return true;
 }
 
-bool finish_download(std::uint32_t) { return true; }
+bool finish_download(std::uint32_t serial)
+{
+    if (!g_vram_readback.fence || g_vram_readback.serial != serial)
+    {
+        return false;
+    }
+    complete_readback(g_vram_readback);
+    return true;
+}
+
+void discard_download()
+{
+    if (g_vram_readback.fence)
+    {
+        release_readback(g_vram_readback);
+    }
+}
 #else
 void wait_idle() {
     flush_all();
@@ -1766,6 +1795,10 @@ void read_state(std::vector<std::uint32_t> &vram, std::uint32_t &scale, std::vec
 }
 
 void write_state(const std::vector<std::uint32_t> &vram, std::uint32_t scale, const std::vector<std::uint32_t> &clut) {
+#ifdef PS2_SDL_GPU
+    discard_download();
+    g_have_previous = false;
+#endif
     wait_idle();
     const std::size_t words = kMemorySize / 4;
     const std::uint32_t from = scale * scale, to = g_scale * g_scale;
