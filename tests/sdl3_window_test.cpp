@@ -37,13 +37,27 @@ int main()
             return 1;
         }
         ps2::g_options.on_vblank();
-        if (!SDL_GetGamepadFromID(id) || !SDL_DetachVirtualJoystick(id))
+        // Occupy both ports and leave one controller waiting for a free slot.
+        const auto second = pads == 0 ? SDL_AttachVirtualJoystick(&desc) : 0;
+        const auto spare = SDL_AttachVirtualJoystick(&desc);
+        ps2::g_options.on_vblank();
+        if (!spare || (pads == 0 && (!second || !SDL_GetGamepadFromID(second))) ||
+            SDL_GetGamepadFromID(spare) || !SDL_GetGamepadFromID(id) || !SDL_DetachVirtualJoystick(id))
         {
             std::fprintf(stderr, "Gamepad hotplug failed: %s\n", SDL_GetError());
             return 1;
         }
         ps2::g_options.on_vblank();
-        return SDL_GetGamepadFromID(id) ? 1 : 0;
+        if (SDL_GetGamepadFromID(id) || !SDL_GetGamepadFromID(spare) ||
+            (second && !SDL_GetGamepadFromID(second)))
+        {
+            std::fprintf(stderr, "Waiting gamepad did not take the free port\n");
+            return 1;
+        }
+        SDL_DetachVirtualJoystick(spare);
+        if (second) { SDL_DetachVirtualJoystick(second); }
+        ps2::g_options.on_vblank();
+        return 0;
     });
     return result || SDL_WasInit(0) != 0;
 }
