@@ -70,55 +70,7 @@ jobs:
         run: |
           ctest --test-dir build/qualification-native -R '^sdl_gpu_[123]x$' --output-on-failure
           PS2_NO_DEINTERLACE=1 ctest --test-dir build/qualification-native -R '^sdl_gpu_[123]x$' --output-on-failure
-          ctest --test-dir build/qualification-native -R '^(sdl3_window|iop_runtime)
-      - name: Require desktop presentation
-        run: xvfb-run -a ctest --test-dir build/qualification-native -R '^sdl_gpu_present($|_)' --output-on-failure
-
-  browser:
-    name: Browser SDL WebGPU (Chromium)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@v6
-      - name: Install Emscripten and pinned SDL
-        run: |
-          git clone --depth=1 https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
-          "$RUNNER_TEMP/emsdk/emsdk" install "$EMSDK_VERSION"
-          "$RUNNER_TEMP/emsdk/emsdk" activate "$EMSDK_VERSION"
-          git init "$RUNNER_TEMP/SDL"
-          git -C "$RUNNER_TEMP/SDL" fetch --depth=1 https://github.com/libsdl-org/SDL.git "$SDL_REVISION"
-          git -C "$RUNNER_TEMP/SDL" checkout --detach FETCH_HEAD
-      - name: Build SDL for wasm and the browser qualification fixtures
-        run: |
-          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
-          emcmake cmake -S "$RUNNER_TEMP/SDL" -B "$RUNNER_TEMP/sdl-build" -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=OFF -DSDL_STATIC=ON \
-            -DSDL_WEBGPU=ON -DSDL_WEBGPU_EMSCRIPTEN=ON -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF \
-            -DCMAKE_C_FLAGS=-pthread -DCMAKE_CXX_FLAGS=-pthread \
-            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/sdl"
-          cmake --build "$RUNNER_TEMP/sdl-build" --target install -- -k 0 -j 4
-          sdl_config=$(find "$RUNNER_TEMP/sdl" -iname SDL3Config.cmake -print -quit)
-          test -n "$sdl_config"
-          # Link the actual player too, but do not run a fictitious game.
-          mkdir -p "$RUNNER_TEMP/generated"
-          printf 'void register_generated_code() {}\nvoid register_generated_vu() {}\n' > "$RUNNER_TEMP/generated/stub.cpp"
-          touch "$RUNNER_TEMP/stub.elf"
-          emcmake cmake -S . -B build/qualification-web -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release -DPS2_SDL_GPU=ON -DPS2_NATIVE_WGPU=OFF \
-            -DPS2_BUILD_TESTS=ON -DSDL3_DIR="$(dirname "$sdl_config")" \
-            -DPS2_GENERATED="$RUNNER_TEMP/generated" -DPS2_WEB_ELF="$RUNNER_TEMP/stub.elf"
-          cmake --build build/qualification-web --target sdl_gpu_web_test sdl_gpu_web_present_test ps2web -- -k 0 -j 4
-      - name: Install Chromium test harness
-        run: |
-          sudo apt-get install -y mesa-vulkan-drivers
-          npm install --prefix "$RUNNER_TEMP/browser-test" --no-save playwright@1.66.0
-          "$RUNNER_TEMP/browser-test/node_modules/.bin/playwright" install --with-deps chromium
-      - name: Require browser offscreen and swapchain tests
-        env:
-          PS2_PLAYWRIGHT_DIR: ${{ runner.temp }}/browser-test
-          PS2_WEB_TEST_HEADED: '1'
-        run: xvfb-run -a node tests/run_sdl_gpu_browser.mjs build/qualification-web
- --output-on-failure
+          ctest --test-dir build/qualification-native -R '^(sdl3_window|iop_runtime)$' --output-on-failure
       - name: Require desktop presentation
         run: xvfb-run -a ctest --test-dir build/qualification-native -R '^sdl_gpu_present($|_)' --output-on-failure
 
