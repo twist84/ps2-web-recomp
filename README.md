@@ -160,6 +160,19 @@ progressive, NTSC and PAL height calculations. `PS2_REQUIRE_SDL_GPU=1`
 rejects failed requested SDL_GPU initialization instead of silently falling
 back to software GS.
 
+### SDL command retirement (P4)
+
+The pinned WebGPU driver retains its submitted-command and deferred-destruction
+arrays, compacting survivors in place rather than allocating replacement
+arrays on every retirement poll. The original reverse submitted-command
+polling order, survivor order, forward destruction order and fence checks are
+preserved. The retained allocations are released at device shutdown.
+Managed SDL packages install a separate retirement receipt after rebuilding.
+Native presentation tests submit 64 consecutive frames without explicit
+idle waits; browser presentation tests require eight successful frames at
+each size. Actual allocation and timing savings on retail workloads remain
+to be measured.
+
 ### Pinned SDL compute uniform batching (P3)
 
 Managed native and browser SDL packages apply `cmake/patch_sdl_uniforms.cmake`

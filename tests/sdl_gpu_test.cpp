@@ -444,6 +444,18 @@ static int run_tests(int argc)
             int actual_w = 0, actual_h = 0;
             ok = ok && SDL_GetWindowSize(window, &actual_w, &actual_h) &&
                  actual_w == 480 && actual_h == 270 && present_frame();
+            // Repeated submissions without explicit idle waits exercise driver retirement.
+            if (ok && (!requested || std::strcmp(requested, "auto") == 0))
+            {
+                const auto before = gpu::test_presented_frames();
+                for (unsigned frame = 0; frame < 64 && ok; ++frame)
+                {
+                    SDL_PumpEvents();
+                    ok = gpu::present(progressive);
+                }
+                gpu::wait_idle();
+                ok = ok && gpu::test_presented_frames() == before + 64;
+            }
             // Exercise transitions only once, in the default presentation policy.
             if (ok && (!requested || std::strcmp(requested, "auto") == 0))
             {
@@ -498,7 +510,7 @@ static int run_tests(int argc)
         }
         std::fprintf(stderr, "SDL_GPU browser presenting at %dx%d\n", actual_w, actual_h);
         const auto before = gpu::test_presented_frames();
-        for (int attempt = 0; attempt < 30 && gpu::test_presented_frames() == before; ++attempt)
+        for (int attempt = 0; attempt < 60 && gpu::test_presented_frames() < before + 8; ++attempt)
         {
             if (!gpu::present({0, 1, 0, 0, 0, 13, 9, false}))
             {
@@ -510,9 +522,9 @@ static int run_tests(int argc)
             std::fprintf(stderr, "SDL_GPU browser present fence completed\n");
             SDL_Delay(16);
         }
-        if (gpu::test_presented_frames() == before)
+        if (gpu::test_presented_frames() < before + 8)
         {
-            std::fprintf(stderr, "SDL_GPU browser did not submit a frame\n");
+            std::fprintf(stderr, "SDL_GPU browser retirement stress did not submit eight frames\n");
             return 1;
         }
     }

@@ -52,6 +52,8 @@ jobs:
           git -C "$RUNNER_TEMP/SDL" checkout --detach FETCH_HEAD
           cmake -DPS2_SDL_SOURCE="$RUNNER_TEMP/SDL" -P cmake/patch_sdl_uniforms.cmake
           cmake -DPS2_SDL_SOURCE="$RUNNER_TEMP/SDL" -P cmake/patch_sdl_uniforms.cmake
+          cmake -DPS2_SDL_SOURCE="$RUNNER_TEMP/SDL" -P cmake/patch_sdl_retirement.cmake
+          cmake -DPS2_SDL_SOURCE="$RUNNER_TEMP/SDL" -P cmake/patch_sdl_retirement.cmake
       - name: Build SDL with Dawn
         run: |
           cmake -S "$RUNNER_TEMP/SDL" -B "$RUNNER_TEMP/sdl-build" -G Ninja \
@@ -93,6 +95,8 @@ jobs:
           git -C "$RUNNER_TEMP/SDL" checkout --detach FETCH_HEAD
           cmake -DPS2_SDL_SOURCE="$RUNNER_TEMP/SDL" -P cmake/patch_sdl_uniforms.cmake
           cmake -DPS2_SDL_SOURCE="$RUNNER_TEMP/SDL" -P cmake/patch_sdl_uniforms.cmake
+          cmake -DPS2_SDL_SOURCE="$RUNNER_TEMP/SDL" -P cmake/patch_sdl_retirement.cmake
+          cmake -DPS2_SDL_SOURCE="$RUNNER_TEMP/SDL" -P cmake/patch_sdl_retirement.cmake
       - name: Build SDL for wasm and the browser qualification fixtures
         run: |
           source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
