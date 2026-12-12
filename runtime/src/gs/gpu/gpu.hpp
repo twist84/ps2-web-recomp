@@ -30,6 +30,8 @@ bool attach_sdl_window(SDL_Window *window);
 void shutdown_sdl_gpu();
 void discard_download();
 #ifdef PS2_SDL_GPU_TEST
+bool test_present_mode_policy();
+const char *test_present_mode_name();
 void test_start_cache_near_wrap();
 std::uint32_t test_cache_entries();
 std::uint64_t test_upload_batches();

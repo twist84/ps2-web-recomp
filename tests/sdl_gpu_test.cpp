@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstdio>
+#include <cstring>
 
 int unavailable()
 {
@@ -159,6 +160,11 @@ bool check_async_display(unsigned scale)
 int main(int argc, char **)
 {
     namespace gpu = ps2::gs::gpu;
+    if (!gpu::test_present_mode_policy())
+    {
+        std::fprintf(stderr, "SDL_GPU presentation mode selection failed\n");
+        return 1;
+    }
     if (!SDL_Init(SDL_INIT_VIDEO))
     {
         std::fprintf(stderr, "%s\n", SDL_GetError());
@@ -268,7 +274,16 @@ int main(int argc, char **)
         bool ok = gpu::attach_sdl_window(window) && gpu::has_surface();
         if (ok)
         {
-            ok = gpu::present({0, 1, 0, 0, 0, 13, 9, false}) && SDL_SetWindowSize(window, 480, 270);
+            const char *requested = std::getenv("PS2_SDL_GPU_PRESENT_MODE");
+            const char *selected = gpu::test_present_mode_name();
+            std::fprintf(stderr, "SDL_GPU present mode: %s\n", selected);
+            if (requested && std::strcmp(requested, "auto") != 0 &&
+                std::strcmp(requested, selected) != 0 && std::strcmp(selected, "vsync") != 0)
+            {
+                std::fprintf(stderr, "Unexpected SDL_GPU presentation mode\n");
+                ok = false;
+            }
+            ok = ok && gpu::present({0, 1, 0, 0, 0, 13, 9, false}) && SDL_SetWindowSize(window, 480, 270);
             SDL_PumpEvents();
             for (int i = 0; ok && i < 2; ++i)
             {

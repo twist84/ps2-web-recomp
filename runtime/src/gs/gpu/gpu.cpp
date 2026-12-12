@@ -1824,6 +1824,25 @@ void stats() {
 
 #ifdef PS2_SDL_GPU
 #ifdef PS2_SDL_GPU_TEST
+bool test_present_mode_policy()
+{
+    const auto all = [](SDL_GPUPresentMode) { return true; };
+    const auto immediate = [](SDL_GPUPresentMode mode) { return mode == SDL_GPU_PRESENTMODE_IMMEDIATE; };
+    const auto none = [](SDL_GPUPresentMode) { return false; };
+    return select_present_mode(nullptr, all) == SDL_GPU_PRESENTMODE_MAILBOX &&
+           select_present_mode("auto", immediate) == SDL_GPU_PRESENTMODE_IMMEDIATE &&
+           select_present_mode("auto", none) == SDL_GPU_PRESENTMODE_VSYNC &&
+           select_present_mode("vsync", all) == SDL_GPU_PRESENTMODE_VSYNC &&
+           select_present_mode("immediate", all) == SDL_GPU_PRESENTMODE_IMMEDIATE &&
+           select_present_mode("mailbox", immediate) == SDL_GPU_PRESENTMODE_VSYNC &&
+           select_present_mode("immediate", none) == SDL_GPU_PRESENTMODE_VSYNC;
+}
+
+const char *test_present_mode_name()
+{
+    return present_mode_name(g_present_mode);
+}
+
 void test_start_cache_near_wrap()
 {
     // Start the empty ring 64 KiB from the end so a small fixture spans both sides.

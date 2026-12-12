@@ -43,8 +43,10 @@ The upload regression rotates 16 textures across three passes. It starts
 the empty cache 64 KiB from its end to exercise wrapping, checks every
 destination word, and requires all 16 textures to remain cached after
 insertion with one staging batch per pass.
-On a desktop, run `ctest --test-dir build/sdl-gpu-mygame -R '^sdl_gpu_present$' -V`
-to exercise the actual window swapchain.
+On a desktop, run `ctest --test-dir build/sdl-gpu-mygame -R '^sdl_gpu_present($|_)' -V`
+to exercise the actual window swapchain in automatic, VSync, immediate and
+mailbox modes. Unsupported explicit modes may fall back to VSync. The
+mode-selection regression also checks preference and fallback without a window.
 
 ## Optional offscreen SDL_GPU shader test
 

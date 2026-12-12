@@ -1,6 +1,7 @@
 // Included in gpu.cpp's private namespace to share its GS command stream.
 SDL_GPUDevice *g_device = nullptr;
 SDL_Window *g_window = nullptr;
+SDL_GPUPresentMode g_present_mode = SDL_GPU_PRESENTMODE_VSYNC;
 SDL_GPUGraphicsPipeline *g_blit = nullptr;
 SDL_GPUBuffer *g_tables = nullptr, *g_data = nullptr, *g_vram = nullptr;
 SDL_GPUBuffer *g_clut = nullptr, *g_scratch = nullptr, *g_decoded = nullptr;
@@ -45,6 +46,7 @@ struct s_host_metric
 
 bool g_host_profile = false;
 s_host_metric g_upload_time, g_readback_time, g_acquire_time, g_present_time;
+Uint64 g_presented_frames = 0, g_skipped_frames = 0, g_acquire_failures = 0;
 
 Uint64 host_start()
 {
@@ -129,6 +131,13 @@ void release_sdl_gpu()
     g_readback_time.print("readback completion");
     g_acquire_time.print("swapchain acquire");
     g_present_time.print("present submit");
+    if (g_host_profile)
+    {
+        std::fprintf(stderr, "[sdl-gpu] presentation: %llu submitted, %llu skipped, %llu acquisition failures\n",
+                     static_cast<unsigned long long>(g_presented_frames),
+                     static_cast<unsigned long long>(g_skipped_frames),
+                     static_cast<unsigned long long>(g_acquire_failures));
+    }
     g_device = nullptr;
 }
 
@@ -478,11 +487,83 @@ SDL_GPUGraphicsPipeline *create_blit_pipeline(SDL_GPUTextureFormat format)
     return pipeline;
 }
 
+const char *present_mode_name(SDL_GPUPresentMode mode)
+{
+    switch (mode)
+    {
+        case SDL_GPU_PRESENTMODE_MAILBOX: return "mailbox";
+        case SDL_GPU_PRESENTMODE_IMMEDIATE: return "immediate";
+        default: return "vsync";
+    }
+}
+
+// Negotiate before creating the blit pipeline: changing swapchain parameters
+// can also change the target format. Retain SDR's non-linear pixel encoding.
+template<typename TryMode>
+SDL_GPUPresentMode select_present_mode(const char *setting, TryMode try_mode)
+{
+    if (setting && std::strcmp(setting, "vsync") == 0)
+    {
+        return SDL_GPU_PRESENTMODE_VSYNC;
+    }
+    if (setting && std::strcmp(setting, "mailbox") == 0)
+    {
+        return try_mode(SDL_GPU_PRESENTMODE_MAILBOX) ? SDL_GPU_PRESENTMODE_MAILBOX : SDL_GPU_PRESENTMODE_VSYNC;
+    }
+    if (setting && std::strcmp(setting, "immediate") == 0)
+    {
+        return try_mode(SDL_GPU_PRESENTMODE_IMMEDIATE) ? SDL_GPU_PRESENTMODE_IMMEDIATE : SDL_GPU_PRESENTMODE_VSYNC;
+    }
+
+    // Match the direct WebGPU backend's preference, but retain the default
+    // VSync swapchain if either capability probing or configuration fails.
+    for (const auto mode : {SDL_GPU_PRESENTMODE_MAILBOX, SDL_GPU_PRESENTMODE_IMMEDIATE})
+    {
+        if (try_mode(mode))
+        {
+            return mode;
+        }
+    }
+    return SDL_GPU_PRESENTMODE_VSYNC;
+}
+
 bool claim_window(SDL_Window *window)
 {
     if (!SDL_ClaimWindowForGPUDevice(g_device, window))
     {
         return false;
+    }
+    const char *setting = std::getenv("PS2_SDL_GPU_PRESENT_MODE");
+    if (setting && std::strcmp(setting, "auto") != 0 && std::strcmp(setting, "vsync") != 0 &&
+        std::strcmp(setting, "mailbox") != 0 && std::strcmp(setting, "immediate") != 0)
+    {
+        std::fprintf(stderr, "[gpu] Unknown SDL_GPU presentation mode '%s', using auto\n", setting);
+        setting = nullptr;
+    }
+
+    bool usable = true;
+    g_present_mode = select_present_mode(setting, [window, &usable](SDL_GPUPresentMode mode)
+    {
+        if (!usable || !SDL_WindowSupportsGPUPresentMode(g_device, window, mode))
+        {
+            return false;
+        }
+        if (!SDL_SetGPUSwapchainParameters(g_device, window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, mode))
+        {
+            std::fprintf(stderr, "[gpu] SDL_GPU %s presentation unavailable: %s\n",
+                         present_mode_name(mode), SDL_GetError());
+            // A failed reconfiguration is not assumed to preserve the surface.
+            // Re-establish the known default before trying another mode.
+            usable = SDL_SetGPUSwapchainParameters(g_device, window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
+                                                    SDL_GPU_PRESENTMODE_VSYNC);
+            return false;
+        }
+        return true;
+    });
+    if (!usable)
+    {
+        SDL_ReleaseWindowFromGPUDevice(g_device, window);
+        return SDL_SetError("Unable to restore SDL_GPU VSync swapchain");
     }
     g_blit = create_blit_pipeline(SDL_GetGPUSwapchainTextureFormat(g_device, window));
     if (!g_blit)
@@ -491,7 +572,7 @@ bool claim_window(SDL_Window *window)
         return false;
     }
     g_window = window;
-    std::fprintf(stderr, "[gpu] SDL_GPU direct swapchain presentation\n");
+    std::fprintf(stderr, "[gpu] SDL_GPU direct swapchain presentation (%s)\n", present_mode_name(g_present_mode));
     return true;
 }
 
@@ -524,6 +605,7 @@ bool present_sdl(const DisplaySource &src)
     if ((SDL_GetWindowFlags(g_window) & SDL_WINDOW_MINIMIZED) ||
         static_cast<Uint64>(src.width) * src.height * g_scale * g_scale > g_copy_words + 2 * g_field_words)
     {
+        ++g_skipped_frames;
         flush();
         g_have_previous = false;
         return true;
@@ -534,10 +616,13 @@ bool present_sdl(const DisplaySource &src)
     SDL_GPUTexture *texture = nullptr;
     Uint32 width = 0, height = 0;
     const Uint64 acquire_start = host_start();
+    // Keep the driver's bounded in-flight queue even in immediate mode.
+    // The emulation thread already paces audio/system time independently.
     const bool acquired = SDL_WaitAndAcquireGPUSwapchainTexture(cmd, g_window, &texture, &width, &height);
     g_acquire_time.record(acquire_start);
     if (!acquired)
     {
+        ++g_acquire_failures;
         std::fprintf(stderr, "[gpu] SDL swapchain acquisition failed: %s\n", SDL_GetError());
         SDL_CancelGPUCommandBuffer(cmd);
         flush();
@@ -546,7 +631,19 @@ bool present_sdl(const DisplaySource &src)
     }
     if (!texture || !width || !height)
     {
-        check_gpu(SDL_SubmitGPUCommandBuffer(cmd));
+        ++g_skipped_frames;
+        // No render target, but preserve guest compute and avoid an empty submit.
+        // A non-null texture must always be submitted, never cancelled.
+        if (texture)
+        {
+            flush_all();
+            encode_compute(cmd);
+            check_gpu(SDL_SubmitGPUCommandBuffer(cmd));
+        }
+        else
+        {
+            check_gpu(SDL_CancelGPUCommandBuffer(cmd));
+        }
         flush();
         g_have_previous = false;
         return true;
@@ -556,5 +653,6 @@ bool present_sdl(const DisplaySource &src)
     const Uint64 submit_start = host_start();
     check_gpu(SDL_SubmitGPUCommandBuffer(cmd));
     g_present_time.record(submit_start);
+    ++g_presented_frames;
     return true;
 }
