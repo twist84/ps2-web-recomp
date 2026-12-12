@@ -361,7 +361,10 @@ static int run_tests(int argc)
             {
                 return 1;
             }
+            std::fprintf(stderr, "SDL_GPU browser present returned; submissions=%llu\n",
+                         static_cast<unsigned long long>(gpu::test_presented_frames() - before));
             gpu::wait_idle();
+            std::fprintf(stderr, "SDL_GPU browser present fence completed\n");
             SDL_Delay(16);
         }
         if (gpu::test_presented_frames() == before)

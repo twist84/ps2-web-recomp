@@ -110,7 +110,8 @@ jobs:
           cmake --build build/qualification-web --target sdl_gpu_web_test sdl_gpu_web_present_test ps2web -- -k 0 -j 4
       - name: Install Chromium test harness
         run: |
-          npm install --prefix "$RUNNER_TEMP/browser-test" --no-save playwright@1.57.0
+          sudo apt-get install -y mesa-vulkan-drivers
+          npm install --prefix "$RUNNER_TEMP/browser-test" --no-save playwright@1.66.0
           "$RUNNER_TEMP/browser-test/node_modules/.bin/playwright" install --with-deps chromium
       - name: Require browser offscreen and swapchain tests
         env:

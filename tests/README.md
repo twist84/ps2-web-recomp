@@ -21,7 +21,10 @@ The `SDL3 WebGPU qualification` workflow runs the Linux native tests against
 pinned SDL and Dawn releases and the Emscripten tests in Chromium using a
 software GPU. The native job uses Clang because the VU implementation requires
 Clang vector intrinsics. CI launches headed Chromium under Xvfb with explicit
-SwiftShader selection; each fixture gets a fresh browser process. Both jobs require GPU execution rather than accepting skipped
+GPU selection; each fixture gets a fresh browser process. A separate
+JavaScript canvas clear, pixel comparison and resize preflight selects a
+working compositor configuration before SDL qualification. No configuration
+passing the preflight means failure, not a skipped presentation test. Both jobs require GPU execution rather than accepting skipped
 tests. The browser job also links the actual player with synthetic registration
 stubs (no game is run). It checks offscreen rendering and real swapchain
 submission before and after resize. This is not hardware or retail-game parity;
@@ -31,7 +34,7 @@ Locally, with the browser fixture built, install Playwright into a build
 directory and run the same browser harness:
 
 ```sh
-npm install --prefix build/browser-test --no-save playwright@1.57.0
+npm install --prefix build/browser-test --no-save playwright@1.66.0
 build/browser-test/node_modules/.bin/playwright install chromium
 PS2_PLAYWRIGHT_DIR=build/browser-test node tests/run_sdl_gpu_browser.mjs build/sdl-gpu-web-test
 ```

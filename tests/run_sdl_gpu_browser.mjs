@@ -14,6 +14,17 @@ const server = createServer((req, res) =>
 {
     res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
     res.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
+    if (req.url === "/canvas-probe")
+    {
+        res.setHeader("Content-Type", "text/html");
+        res.end("<!doctype html><canvas width=320 height=240></canvas>");
+        return;
+    }
+    if (req.url === "/favicon.ico")
+    {
+        res.writeHead(204).end();
+        return;
+    }
     try
     {
         const path = resolve(root, "." + decodeURIComponent(new URL(req.url, "http://localhost").pathname));
@@ -30,10 +41,99 @@ const server = createServer((req, res) =>
     }
 });
 await new Promise((done) => server.listen(0, "127.0.0.1", done));
+const origin = "http://127.0.0.1:" + server.address().port;
+const launch = {
+    headless: process.env.PS2_WEB_TEST_HEADED !== "1"
+};
+const common = ["--enable-unsafe-webgpu", "--disable-gpu-watchdog"];
+const candidates = [
+    { name: "SwiftShader", args: [...common, "--use-webgpu-adapter=swiftshader",
+        "--use-angle=swiftshader", "--enable-unsafe-swiftshader"] },
+    { name: "Mesa Vulkan", args: [...common, "--use-angle=vulkan",
+        "--enable-features=Vulkan", "--disable-vulkan-surface"] },
+    { name: "default compositor", args: common }
+];
+
+// Independently exercise the same canvas usage as SDL before the Wasm tests.
+// A failing environment is never counted as successful SDL qualification.
+async function probe(candidate)
+{
+    const instance = await chromium.launch({ ...launch, args: candidate.args });
+    try
+    {
+        const page = await instance.newPage();
+        await page.goto(origin + "/canvas-probe");
+        return await page.evaluate(async () => {
+            const run = async () => {
+                if (!navigator.gpu) throw new Error("WebGPU unavailable");
+                const adapter = await navigator.gpu.requestAdapter();
+                if (!adapter) throw new Error("no GPU adapter");
+                const device = await adapter.requestDevice();
+                const canvas = document.querySelector("canvas");
+                const context = canvas.getContext("webgpu");
+                if (!context) throw new Error("no canvas context");
+                const format = navigator.gpu.getPreferredCanvasFormat();
+                const copy = document.createElement("canvas");
+                copy.width = 320;
+                copy.height = 240;
+                const ctx = copy.getContext("2d", { willReadFrequently: true });
+                for (const size of [[320, 240], [480, 270]])
+                {
+                    canvas.width = size[0];
+                    canvas.height = size[1];
+                    device.pushErrorScope("validation");
+                    context.configure({ device, format, alphaMode: "opaque",
+                        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST });
+                    const encoder = device.createCommandEncoder();
+                    encoder.beginRenderPass({ colorAttachments: [{
+                        view: context.getCurrentTexture().createView(), loadOp: "clear",
+                        storeOp: "store", clearValue: [1, 0, 0, 1]
+                    }] }).end();
+                    device.queue.submit([encoder.finish()]);
+                    await device.queue.onSubmittedWorkDone();
+                    const error = await device.popErrorScope();
+                    if (error) throw new Error(error.message);
+                    ctx.drawImage(canvas, 0, 0, 320, 240);
+                    const pixel = ctx.getImageData(160, 120, 1, 1).data;
+                    if (pixel[0] < 240 || pixel[1] > 15 || pixel[2] > 15 || pixel[3] !== 255)
+                        throw new Error("canvas pixel mismatch: " + Array.from(pixel));
+                    await new Promise(requestAnimationFrame);
+                }
+                context.unconfigure();
+                device.destroy();
+                return { format, adapter: adapter.info.description || adapter.info.architecture };
+            };
+            return Promise.race([
+                run(),
+                new Promise((_, reject) => setTimeout(() => reject(new Error("canvas probe timeout")), 15000))
+            ]);
+        });
+    }
+    finally
+    {
+        await instance.close();
+    }
+}
+
 let browser;
 try
 {
-    const origin = "http://127.0.0.1:" + server.address().port;
+    let selected;
+    for (const candidate of candidates)
+    {
+        try
+        {
+            const info = await probe(candidate);
+            console.log("Canvas preflight passed:", candidate.name, info);
+            selected = candidate;
+            break;
+        }
+        catch (error)
+        {
+            console.error("Canvas preflight failed:", candidate.name, error.message);
+        }
+    }
+    assert.ok(selected, "No Chromium configuration passed independent WebGPU canvas presentation");
     for (const [file, marker] of [
         ["sdl_gpu_web_test.html", "SDL_GPU browser offscreen regressions passed"],
         ["sdl_gpu_web_present_test.html", "SDL_GPU browser presentation and resize passed"]
@@ -41,12 +141,7 @@ try
     {
         // Give each fixture an independent GPU process. CI uses a real X11
         // window to avoid headless Chromium's canvas/shared-image failure.
-        browser = await chromium.launch({
-            headless: process.env.PS2_WEB_TEST_HEADED !== "1",
-            args: ["--enable-unsafe-webgpu", "--use-webgpu-adapter=swiftshader",
-                   "--use-angle=swiftshader", "--enable-unsafe-swiftshader",
-                   "--disable-gpu-watchdog"]
-        });
+        browser = await chromium.launch({ ...launch, args: selected.args });
         const page = await browser.newPage();
         try
         {
