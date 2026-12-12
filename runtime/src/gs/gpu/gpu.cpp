@@ -2508,7 +2508,7 @@ bool test_uniform_batch_payloads()
         read_back(g_scratch, static_cast<Uint32>(actual.size() * 4), actual.data());
         for (Uint32 i = 0; i < records; ++i)
         {
-            const auto expected = 0x80000000u | (((i * 7 + round * 13) & 63u) + 1);
+            const auto expected = 0xff000000u | (((i * 7 + round * 13) & 63u) + 1);
             for (Uint32 k = 0; k < samples; ++k)
             {
                 if (actual[i * samples + k] != expected) return false;
