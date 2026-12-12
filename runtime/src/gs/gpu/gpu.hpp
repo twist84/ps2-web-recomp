@@ -23,6 +23,9 @@ struct SurfaceTarget {
     std::uint32_t width, height;
 };
 
+#ifdef PS2_SDL_GPU
+void shutdown_sdl_gpu();
+#endif
 Mode mode();
 bool init(Mode m);
 void draw(const State &s, const Vertex *v, int count);
