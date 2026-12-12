@@ -73,32 +73,42 @@ async function probe(candidate)
                 const context = canvas.getContext("webgpu");
                 if (!context) throw new Error("no canvas context");
                 const format = navigator.gpu.getPreferredCanvasFormat();
-                const copy = document.createElement("canvas");
-                copy.width = 320;
-                copy.height = 240;
-                const ctx = copy.getContext("2d", { willReadFrequently: true });
+                // Read the canvas texture in the same GPU submission as the
+                // clear. An await may allow the compositor to expire the
+                // current texture before a subsequent canvas snapshot.
+                const readback = device.createBuffer({
+                    size: 256, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+                });
                 for (const size of [[320, 240], [480, 270]])
                 {
                     canvas.width = size[0];
                     canvas.height = size[1];
                     device.pushErrorScope("validation");
                     context.configure({ device, format, alphaMode: "opaque",
-                        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST });
+                        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC });
+                    const texture = context.getCurrentTexture();
                     const encoder = device.createCommandEncoder();
                     encoder.beginRenderPass({ colorAttachments: [{
-                        view: context.getCurrentTexture().createView(), loadOp: "clear",
+                        view: texture.createView(), loadOp: "clear",
                         storeOp: "store", clearValue: [1, 0, 0, 1]
                     }] }).end();
+                    encoder.copyTextureToBuffer(
+                        { texture, origin: [Math.floor(size[0] / 2), Math.floor(size[1] / 2), 0] },
+                        { buffer: readback, bytesPerRow: 256, rowsPerImage: 1 },
+                        [1, 1, 1]);
                     device.queue.submit([encoder.finish()]);
-                    await device.queue.onSubmittedWorkDone();
+                    await readback.mapAsync(GPUMapMode.READ);
+                    const pixel = Array.from(new Uint8Array(readback.getMappedRange(), 0, 4));
+                    readback.unmap();
                     const error = await device.popErrorScope();
                     if (error) throw new Error(error.message);
-                    ctx.drawImage(canvas, 0, 0, 320, 240);
-                    const pixel = ctx.getImageData(160, 120, 1, 1).data;
-                    if (pixel[0] < 240 || pixel[1] > 15 || pixel[2] > 15 || pixel[3] !== 255)
-                        throw new Error("canvas pixel mismatch: " + Array.from(pixel));
+                    const red = format.startsWith("bgra") ? 2 : 0;
+                    const blue = 2 - red;
+                    if (pixel[red] < 240 || pixel[1] > 15 || pixel[blue] > 15 || pixel[3] !== 255)
+                        throw new Error("canvas texture pixel mismatch at " + size.join("x") + ": " + pixel);
                     await new Promise(requestAnimationFrame);
                 }
+                readback.destroy();
                 context.unconfigure();
                 device.destroy();
                 return { format, adapter: adapter.info.description || adapter.info.architecture };

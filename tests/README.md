@@ -22,8 +22,10 @@ pinned SDL and Dawn releases and the Emscripten tests in Chromium using a
 software GPU. The native job uses Clang because the VU implementation requires
 Clang vector intrinsics. CI launches headed Chromium under Xvfb with explicit
 GPU selection; each fixture gets a fresh browser process. A separate
-JavaScript canvas clear, pixel comparison and resize preflight selects a
-working compositor configuration before SDL qualification. No configuration
+JavaScript canvas clear, same-submission GPU texture readback and resize
+preflight selects a working WebGPU canvas configuration before SDL
+qualification. The pixel comparison reads the rendered texture before it
+expires; it is not a compositor screenshot. No configuration
 passing the preflight means failure, not a skipped presentation test. Both jobs require GPU execution rather than accepting skipped
 tests. The browser job also links the actual player with synthetic registration
 stubs (no game is run). It checks offscreen rendering and real swapchain
