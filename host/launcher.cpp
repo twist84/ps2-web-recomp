@@ -672,7 +672,6 @@ void poll()
     }
     else if (active_command == L"delete")
     {
-        status = L"Deleted " + selected;
         std::error_code ec;
         std::string last_game;
         if (std::getline(std::ifstream(recent), last_game) && fs::path(last_game).wstring() == selected)
