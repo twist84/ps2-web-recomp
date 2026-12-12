@@ -41,7 +41,7 @@ enum e_id
     llvm_path, llvm_pick, install, install_web,
     render_scale, texture_scale, sprite_clamp, defaults, save_options, save_play,
     new_name, confirm_name, cancel_name,
-    log_view, log_open, stop, last, rename_game, move_game, backup_game, delete_game
+    log_view, follow_output, log_open, stop, last, rename_game, move_game, backup_game, delete_game
 };
 
 HWND window_handle;
@@ -55,6 +55,7 @@ std::wstring active_patch, active_command;
 strings queue_next;
 HANDLE process_handle = nullptr;
 bool moving = false, serving = false, failed = false;
+bool following = true;
 int dpi = 96;
 int px(int value) { return MulDiv(value, dpi, 96); }
 
@@ -112,6 +113,7 @@ void draw_item(const DRAWITEMSTRUCT& item)
     const int id = static_cast<int>(item.CtlID);
     const bool list = id == games;
     const bool active = list ? (item.itemState & ODS_SELECTED) != 0 :
+        (id == follow_output && following) ||
         ((page <= graphics && id == home + static_cast<int>(page)) || id == save_play || id == profile_play || id == play || id == import_game || id == install);
     const bool disabled = (item.itemState & ODS_DISABLED) != 0;
     HDC dc = item.hDC;
@@ -212,7 +214,7 @@ void paint(HDC dc)
         label(dc, L"Choose clang-cl.exe or enter the SDK root. The workbench saves this location.", 27, 192, 880, 30, normal, muted);
         label(dc, L"Native setup installs SDL2 and wgpu. Browser support also installs Emscripten.", 27, 230, 880, 30, normal, muted);
     }
-    label(dc, status, 27, 403, 625, 38, bold, failed ? RGB(255, 141, 130) : mint);
+    label(dc, status, 27, 403, serving ? 418 : 564, 38, bold, failed ? RGB(255, 141, 130) : mint);
 }
 
 void refresh()
@@ -224,7 +226,7 @@ void refresh()
             (page == patch_page && id >= profile_path && id <= profile_clear) ||
             (page == rename_page && id >= new_name && id <= cancel_name) ||
             (page == settings && id >= llvm_path && id <= install_web) ||
-            id == log_view || id == log_open || (id == stop && serving);
+            id == log_view || id == follow_output || id == log_open || (id == stop && serving);
         ShowWindow(controls[id], visible ? SW_SHOW : SW_HIDE);
         const bool needs_game = id == options || (id >= play && id <= fullscreen);
         const bool enabled = id == log_open ? !log_path.empty() :
@@ -378,6 +380,14 @@ bool stream_output(HANDLE pipe_handle, HANDLE file_handle, HANDLE child_handle)
     return ok;
 }
 
+void scroll_to_latest()
+{
+    const HWND view_handle = controls[log_view];
+    const auto end = GetWindowTextLengthW(view_handle);
+    SendMessageW(view_handle, EM_SETSEL, end, end);
+    SendMessageW(view_handle, EM_SCROLLCARET, 0, 0);
+}
+
 void append_log(bool finished)
 {
     const auto text = from_utf8(activity.take(finished));
@@ -388,11 +398,12 @@ void append_log(bool finished)
     const HWND view_handle = controls[log_view];
     const int length = GetWindowTextLengthW(view_handle);
     DWORD start{}, end{};
-    SendMessageW(view_handle, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
-    SCROLLINFO scroll{sizeof(SCROLLINFO), SIF_ALL};
-    const bool follow = start == end && (!GetScrollInfo(view_handle, SB_VERT, &scroll) ||
-        scroll.nPos + static_cast<int>(scroll.nPage) >= scroll.nMax);
-    const auto first = SendMessageW(view_handle, EM_GETFIRSTVISIBLELINE, 0, 0);
+    LRESULT first = 0;
+    if (!following)
+    {
+        SendMessageW(view_handle, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
+        first = SendMessageW(view_handle, EM_GETFIRSTVISIBLELINE, 0, 0);
+    }
     SendMessageW(view_handle, WM_SETREDRAW, FALSE, 0);
     int removed = 0;
     LRESULT removed_lines = 0;
@@ -410,9 +421,9 @@ void append_log(bool finished)
     }
     SendMessageW(view_handle, EM_SETSEL, length - removed, length - removed);
     SendMessageW(view_handle, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(text.c_str()));
-    if (follow)
+    if (following)
     {
-        SendMessageW(view_handle, EM_SCROLLCARET, 0, 0);
+        scroll_to_latest();
     }
     else
     {
@@ -866,6 +877,17 @@ void action(int id)
     {
         return;
     }
+    if (id == follow_output)
+    {
+        following = !following;
+        set(follow_output, following ? L"Follow output (on)" : L"Follow output (off)");
+        InvalidateRect(controls[follow_output], nullptr, TRUE);
+        if (following)
+        {
+            scroll_to_latest();
+        }
+        return;
+    }
     if (id == log_open)
     {
         if (!log_path.empty()) ShellExecuteW(window_handle, L"open", L"notepad.exe", quote(log_path.wstring()).c_str(), nullptr, SW_SHOW);
@@ -1166,8 +1188,9 @@ void initialize()
     control(log_view, L"EDIT", L"", ES_MULTILINE | ES_READONLY | WS_VSCROLL |
             ES_AUTOVSCROLL, 26, 449, 888, 150, mono);
     SendMessageW(controls[log_view], EM_SETLIMITTEXT, 160000, 0);
+    button(follow_output, L"Follow output (on)", 602, 403, 184, 36);
     button(log_open, L"Open log", 796, 403, 118, 36);
-    button(stop, L"Stop server", 650, 403, 136, 36);
+    button(stop, L"Stop server", 456, 403, 136, 36);
     std::string line;
     if (std::getline(std::ifstream(preferences / "llvm-root.txt"), line)) set(llvm_path, fs::path(line).wstring());
     if (std::getline(std::ifstream(recent), line)) selected = fs::path(line).wstring();
