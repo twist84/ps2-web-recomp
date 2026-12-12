@@ -127,6 +127,17 @@ The swapchain prefers mailbox, then immediate, then VSync, matching the direct W
 
 SDL_GPU lacks timestamp queries, so the window shows `GPU n/a`. The pinned SDL WebGPU driver leaves both compute and render pass timestamp writes unset. True GPU utilization requires an SDL query API or a maintained backend extension with asynchronous result collection; fence elapsed time is not GPU execution time. Set `PS2_SDL_GPU_PROFILE=1` (browser: `?PS2_SDL_GPU_PROFILE=1`) to display cumulative host API time as an interval average in ms per frame and to log host time for staging upload batches, readback completion (fence wait, mapping and copy), swapchain acquisition and presentation submission at shutdown. The report includes call counts, total, mean and peak milliseconds, and transfer volumes, plus counts of retained staging allocations, reuse, transient allocations, compute passes, coalesced dispatches, command-data growths and capacity, uniform payload bytes, readback submissions, readbacks fused with compute, submitted and skipped presentations and acquisition failures. The live counter sums those four existing timing categories, not all render-thread work. It adds no GPU commands, fences or waits and is disabled unless profiling is requested. These timings include CPU work and waiting. They cannot measure GPU utilization. The default browser build continues to use direct Emscripten WebGPU.
 
+### Shared texture enhancements
+
+`PS2_TEXTURE_UPSCALE=2` enables GPU Scale2x on eligible textures (default 0).
+`PS2_SPRITE_CLAMP=1` limits sprite UV filter footprints to reduce atlas bleed
+(default 0). Both options work with the shared shader on SDL_GPU and legacy
+WebGPU. Browser controls persist their values and reload to apply them.
+Scale2x rejects rendered or aliasing textures and uses the bounded decode
+arena. SDL_GPU disables decode coalescing when Scale2x is enabled.
+The native and browser fixtures check expanded decode pixels against a CPU
+reference at the configured internal resolution.
+
 ### Windows SDL_GPU dependency setup
 
 From an x64 Visual Studio developer command prompt with Git, CMake, Ninja
@@ -171,8 +182,8 @@ A dedicated SDL canvas sits behind the original input canvas. The shell still
 handles input, audio, saves, fullscreen and multiplayer, and queues physical
 pixel-size changes for the render loop. Direct presentation enables the shared
 video effects. Native direct presentation supports edge antialiasing via
-`PS2_EDGE_AA=1`. The browser menu exposes interlaced field blending and live
-Smooth edges. SDL_GPU attempts direct presentation in Firefox by default;
+`PS2_EDGE_AA=1`. The browser menu exposes texture upscaling, sprite UV clamp, interlaced
+field blending and live Smooth edges. SDL_GPU attempts direct presentation in Firefox by default;
 legacy WebGPU retains its previous Firefox copy policy unless `?direct` is
 specified. The selected SDL adapter and driver information are printed when
 available. `?copy` forces the existing 2D fallback and `?nosurface` retains

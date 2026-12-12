@@ -602,7 +602,7 @@ void encode_compute(SDL_GPUCommandBuffer *cmd)
         // SDL does not guarantee ordered overlapping writes within a pass.
         // Only monotonically increasing, disjoint decode ranges can share one.
         const Uint64 end = static_cast<Uint64>(params[1]) + params[2];
-        const bool decode = g_coalesce_decodes && c.pipeline == kDecode &&
+        const bool decode = g_coalesce_decodes && !g_texture_upscale && c.pipeline == kDecode &&
                             params[2] && end <= kDecodedWords;
         if (pass && (!decode || params[1] < decode_end))
         {

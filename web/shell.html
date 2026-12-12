@@ -136,6 +136,14 @@
     <option value="2">1280×1024</option>
     <option value="3">1920×1536</option>
   </select>
+  <select id="texture-upscale" class="host-only" aria-label="Texture upscaling" title="Texture upscaling, reloads to apply">
+    <option value="0">Texture upscale: off</option>
+    <option value="2">Texture upscale: Scale2x</option>
+  </select>
+  <select id="sprite-clamp" class="host-only" aria-label="Sprite UV clamp" title="Limit sprite texture bleed, reloads to apply">
+    <option value="0">Sprite clamp: off</option>
+    <option value="1">Sprite clamp: on</option>
+  </select>
   <select id="deinterlace" class="host-only" aria-label="Deinterlacing" title="Blend successive interlaced fields, reloads to apply">
     <option value="blend">Deinterlace: blend</option>
     <option value="off">Deinterlace: off</option>
@@ -382,6 +390,10 @@ function rendererSelect(id, parameter, values, fallback, fromUrl, toUrl) {
   });
   return value;
 }
+const textureUpscale = rendererSelect('texture-upscale', 'PS2_TEXTURE_UPSCALE', ['0', '2'], '0',
+  () => params.get('PS2_TEXTURE_UPSCALE'));
+const spriteClamp = rendererSelect('sprite-clamp', 'PS2_SPRITE_CLAMP', ['0', '1'], '0',
+  () => params.get('PS2_SPRITE_CLAMP'));
 const deinterlace = rendererSelect('deinterlace', 'deinterlace', ['blend', 'off'], 'blend',
   () => params.has('PS2_NO_DEINTERLACE') ? 'off' : params.get('deinterlace'),
   (query, value) => {
@@ -1207,6 +1219,8 @@ var Module = {
     }
     for (const [key, value] of params) if (key.startsWith('PS2_')) Module.ENV[key] = value;
     Module.ENV.PS2_SCALE = scale;
+    Module.ENV.PS2_TEXTURE_UPSCALE = textureUpscale;
+    Module.ENV.PS2_SPRITE_CLAMP = spriteClamp;
     if (deinterlace === 'off') Module.ENV.PS2_NO_DEINTERLACE = '1';
     else delete Module.ENV.PS2_NO_DEINTERLACE;
     Module.addRunDependency('disc');

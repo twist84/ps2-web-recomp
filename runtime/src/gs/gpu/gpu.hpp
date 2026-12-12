@@ -40,6 +40,7 @@ std::uint32_t test_cache_entries();
 std::uint64_t test_upload_batches();
 bool test_upload_staging_reuse();
 bool test_decode_coalescing();
+bool test_scale2x_decode();
 std::uint64_t test_presented_frames();
 bool test_fused_readbacks();
 bool test_compact_uniforms_and_data_growth();

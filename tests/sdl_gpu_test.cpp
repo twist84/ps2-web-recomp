@@ -213,6 +213,11 @@ static int run_tests(int argc)
         return 1;
     }
 
+    if (!gpu::test_scale2x_decode())
+    {
+        std::fprintf(stderr, "SDL_GPU Scale2x decode parity failed\n");
+        return 1;
+    }
     if (!check_texture_uploads() || !check_deferred_downloads())
     {
         return 1;
