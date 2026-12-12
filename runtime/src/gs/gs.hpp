@@ -70,8 +70,11 @@ void write_pixel(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, std::uin
 
 struct DisplayRegs {
     std::uint64_t pmode, smode2, dispfb[2], display[2];
+    std::uint32_t crt_mode;
+    bool pal;
 };
 DisplayRegs display_regs();
+std::uint32_t display_height(const DisplayRegs &regs, std::uint64_t disp, bool raw_copy = false);
 
 bool display(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height);
 bool display(const DisplayRegs &regs, std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height);

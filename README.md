@@ -52,7 +52,7 @@ Along the way it also needed a boot path like the BIOS gives, a module loaded fr
 
 ## Port a game of your own
 
-You need git, CMake, Ninja, a C++20 compiler (clang is preferred and picked up automatically), Python 3, and 7-Zip if your disc image is in a `.7z`. Everything has been run on Linux on x86-64, and the scripts also build on macOS on Apple silicon, where the scripts need a newer bash than the system 3.2 (`brew install bash cmake ninja sevenzip`) and the native runner links wgpu-native against Metal. The first run installs the Emscripten SDK into `tools/emsdk`, or uses the one `EMSDK` points to, and downloads wgpu-native for the native runner. With `--native-only` the script skips the browser build and never installs the SDK; the native window then needs the SDL2 development files. Expect about 300 MB of disk space per game for the generated code and the builds; an ISO is linked, not copied, while an archive or a BIN is unpacked into `games/<name>/disc.iso`.
+You need git, CMake, Ninja, a C++20 compiler (clang is preferred and picked up automatically), Python 3, and 7-Zip if your disc image is in a `.7z`. Everything has been run on Linux on x86-64, and the scripts also build on macOS on Apple silicon, where the scripts need a newer bash than the system 3.2 (`brew install bash cmake ninja sevenzip`) and the native runner links wgpu-native against Metal. The first run installs the Emscripten SDK into `tools/emsdk`, or uses the one `EMSDK` points to, and downloads wgpu-native only when the legacy native backend is selected. With `--native-only` the script skips the browser build and never installs the SDK; the native window then needs the SDL3 development files (3.2 or newer). Expect about 300 MB of disk space per game for the generated code and the builds; an ISO is linked, not copied, while an archive or a BIN is unpacked into `games/<name>/disc.iso`.
 
 ```bash
 git clone https://github.com/snuri00/ps2-web-recomp.git
@@ -85,13 +85,212 @@ The keyboard maps the face buttons to Z (cross), X (circle), A (square) and S (t
 
 ## Playing natively
 
-The native runner, `build/native-mygame/ps2run`, plays the game in a window when SDL2 is installed; `scripts/port.sh mygame "My Game.iso" --native-only` builds only this one. It draws through wgpu-native on Vulkan and plays sound through SDL. The keyboard uses the page's keys, the arrow keys for the D-pad, I, J, K and L for the left stick and 8, 4, 5 and 6 for the right stick, and any game controller SDL recognizes works too, the Steam Deck's own controls included, with the same trigger pressure and vibration as in the browser.
+The native runner, `build/native-mygame/ps2run`, plays the game in a window when SDL3 is installed. CMake looks for the SDL3 config package (set `SDL3_DIR` if installed outside the standard search paths). Without it the runner is headless. Use `scripts/port.sh mygame "My Game.iso" --native-only` to build just the native runner. It draws through wgpu-native on Vulkan and plays sound through SDL. The keyboard uses the page's keys, the arrow keys for the D-pad, I, J, K and L for the left stick and 8, 4, 5 and 6 for the right stick, and any game controller SDL recognizes works too, the Steam Deck's own controls included, with the same trigger pressure and vibration as in the browser.
 
 ```bash
 build/native-mygame/ps2run games/mygame/disc/SLUS_123.45 --disc games/mygame/disc.iso --window --memcard mygame.ps2
 ```
 
-`--fullscreen` starts in fullscreen and F11 switches back and forth. `--widescreen` is the 16:9 setting, and `--patches games/mygame/patches.txt` writes the patches `port.sh` collected, which it prints in the line to run. `PS2_SCALE=2` or `3` raises the internal resolution. As in the browser, the emulation, vector unit 1 and the GS each run on their own thread, which takes God of War II from 43 to 60 frames per second at the native resolution on the test laptop; `PS2_ONE_THREAD=1` puts everything back on one thread. The memory card file uses the same layout as the page's exported cards. On a Steam Deck the runner can be added to Steam as a non-Steam game, though nobody has tried it on one yet.
+`--fullscreen` starts in fullscreen and F11 switches back and forth. `--widescreen` is the 16:9 setting, `--aspect 4:3|16:9|21:9|32:9` selects native presentation shape (ultrawide still needs game-specific projection patches), and `--patches games/mygame/patches.txt` writes the patches `port.sh` collected, which it prints in the line to run. `PS2_SCALE=2` or `3` raises the internal resolution. As in the browser, the emulation, vector unit 1 and the GS each run on their own thread, which takes God of War II from 43 to 60 frames per second at the native resolution on the test laptop; `PS2_ONE_THREAD=1` puts everything back on one thread. The memory card file uses the same layout as the page's exported cards. On a Steam Deck the runner can be added to Steam as a non-Steam game, though nobody has tried it on one yet.
+
+### Experimental native SDL_GPU WebGPU
+
+The default native GPU path uses wgpu-native. To try SDL_GPU compute, use SDL3 with WGSL support (development revision `b08d543` has the API). Build SDL with `-DSDL_WEBGPU=ON` and the Dawn CMake package available. Check that SDL configuration actually enables WebGPU. The standard SDL3 3.2 headers lack WGSL support.
+
+The normal porting workflow can now select SDL_GPU without downloading or linking wgpu-native. Point CMake at a WGSL-enabled SDL installation, then select the native GS backend:
+```bash
+CMAKE_PREFIX_PATH=/path/to/sdl scripts/port.sh mygame "My Game.iso" --native-only --gs-backend sdl
+```
+Use `--gs-backend software` for a native build with no WebGPU dependency, or `--gs-backend wgpu` for the existing direct backend. `PS2_NATIVE_GS_BACKEND` supplies the default selection; absent an override the legacy backend remains the default until SDL_GPU qualification. The selection applies to exploring runs and the final native build, including when reusing an existing build directory. A combined native/browser port defaults to direct Emscripten WebGPU on the browser side unless `PS2_WEB_GS_BACKEND=sdl` is selected. SDL_GPU requires SDL's WebGPU driver, not merely the WGSL headers; the driver is checked at runtime.
+
+For a manual build after generating the game, configure a separate build directory with your SDL installation prefix.
+
+```bash
+cmake -S . -B build/sdl-gpu-mygame -G Ninja -DPS2_GENERATED="$PWD/generated/mygame" -DPS2_SDL_GPU=ON -DPS2_NATIVE_WGPU=OFF -DCMAKE_PREFIX_PATH=/path/to/sdl -DPS2_BUILD_TESTS=ON
+cmake --build build/sdl-gpu-mygame --target ps2run sdl_gpu_test
+ctest --test-dir build/sdl-gpu-mygame -R '^sdl_gpu' -V
+```
+
+The native offscreen tests check partial VRAM downloads, display pixels, pillarboxing and field blending at 1×, 2× and 3×. They use SDL’s dummy video driver and still require the WebGPU driver. The separate `sdl_gpu_present` test opens a window and requires actual submitted frames after resizing, fullscreen transitions and hide/show recovery. The native SDL window fixture uses dummy audio to check the production queue and overload guard, and virtual controllers to check guest button press/release and hotplug port reassignment. Tests skip when video or the driver is unavailable. Set `PS2_REQUIRE_SDL_GPU=1` to treat those skips as failures.
+
+Look for `[gpu] SDL_GPU WebGPU compute` at startup. A missing driver selects software rendering. On supported windows, `[gpu] SDL_GPU direct swapchain presentation` confirms that frames stay on the GPU. If SDL cannot claim the window, the runner uses asynchronous display readback with three reusable staging slots, presenting the newest completed frame without waiting for an unfinished one. Set `PS2_SDL_RENDERER=1` to force that fallback. For repeated VRAM range reads, SDL_GPU submits the copy immediately and waits when the renderer consumes the snapshot. A replacement request, reset or state restore discards any pending snapshot.
+
+Synchronous VRAM and display readbacks append their copies to pending GS compute instead of submitting an extra command buffer. Save-state capture copies VRAM and CLUT into one staging buffer and waits on one fence. The direct WebGPU and browser paths retain their existing submission logic.
+
+SDL_GPU compute uses 48-byte parameter records instead of 256-byte payloads. The driver's uniform slot alignment remains 256 bytes, so the 4,096-dispatch command-buffer limit is unchanged. The command-data buffer grows geometrically up to 64 MiB and exactly as required above that size; the growth policy avoids repeated allocations for small increases without rounding unusually large buffers past binding limits.
+
+Ordinary GS upload batches reuse a cycling SDL transfer buffer that grows geometrically up to 4 MiB. Larger uploads use temporary buffers, so restoring a save state does not permanently retain a large staging allocation. Destination buffers are never cycled, preserving untouched GS data.
+
+Set `PS2_SDL_GPU_COALESCE_DECODES=1` to experiment with sharing a compute pass between consecutive texture decodes into increasing, disjoint cache ranges. Overlapping decodes, other GS operations and command-buffer boundaries still terminate the pass. This optimisation is off by default until native parity and performance are verified.
+
+The swapchain prefers mailbox, then immediate, then VSync, matching the direct WebGPU backend. Override this with `PS2_SDL_GPU_PRESENT_MODE=vsync`, `immediate` or `mailbox`; unsupported explicit modes fall back to VSync. Acquisition remains bounded by SDL's default two frames in flight. The selected mode is printed at startup.
+
+SDL_GPU lacks timestamp queries, so the window shows `GPU n/a`. The pinned SDL WebGPU driver leaves both compute and render pass timestamp writes unset. True GPU utilization requires an SDL query API or a maintained backend extension with asynchronous result collection; fence elapsed time is not GPU execution time. Set `PS2_SDL_GPU_PROFILE=1` (browser: `?PS2_SDL_GPU_PROFILE=1`) to display cumulative host API time as an interval average in ms per frame and to log host time for staging upload batches, readback completion (fence wait, mapping and copy), swapchain acquisition and presentation submission at shutdown. The report includes call counts, total, mean and peak milliseconds, and transfer volumes, plus counts of retained staging allocations, reuse, transient allocations, compute passes, coalesced dispatches, command-data growths and capacity, uniform payload bytes, readback submissions, readbacks fused with compute, submitted and skipped presentations and acquisition failures. The live counter sums those four existing timing categories, not all render-thread work. It adds no GPU commands, fences or waits and is disabled unless profiling is requested. These timings include CPU work and waiting. They cannot measure GPU utilization. The default browser build continues to use direct Emscripten WebGPU.
+
+### Windows legacy WebGPU compatibility
+
+The standalone build also retains the optional wgpu-native renderer for
+comparison and fallback. With `PS2_SDL_GPU=OFF`, `PS2_NATIVE_WGPU=ON` and
+`PS2_WGPU_DIR` pointing at a Windows wgpu-native release, CMake recognizes
+the Windows import library and requires its matching `wgpu_native.dll`.
+The runner stages the DLL alongside the executable and attaches the Win32
+surface using SDL's native window properties. Shared SDL3 packages also
+stage their DLL beside the native runner. Compiler warnings use the
+appropriate MSVC-style or GNU-style flags. No launcher is required.
+This legacy Windows path has not been independently exercised in CI.
+
+### Shared runtime compatibility
+
+The standalone runtime includes CDVD standby completion callbacks and busy
+status, reclamation of the loader's one-shot IOP module-start stacks, SPU2
+ADPCM end/loop and mixer arithmetic corrections, and opt-in IOP/SIF tracing.
+VU1 generation retains existing table order and writes changed units only;
+malformed recordings are rejected. The synthetic native IOP fixture exercises
+standby completion and both module exit paths without game data. These
+changes do not require the launcher.
+
+### Native aspect ratios and progressive scanout
+
+The shared GPU viewport and SDL fallback renderer respect the native aspect
+option. The browser retains its existing 4:3/16:9 selector. DTV 480p scanout
+uses full progressive rows, not analog field cropping; the queued display
+registers retain the CRT mode and PAL flag for render-thread consumption.
+The SDL_GPU fixtures test viewport borders at all four aspect ratios and
+progressive, NTSC and PAL height calculations. `PS2_REQUIRE_SDL_GPU=1`
+rejects failed requested SDL_GPU initialization instead of silently falling
+back to software GS.
+
+### Upload/CLUT dispatch grouping (P5)
+
+SDL_GPU uses bounded lookahead within an existing pending pre-operation list
+to group uploads and CLUT loads across independent operations. Only disjoint
+conservative physical VRAM ranges may cross; wrapping coordinates or ranges,
+overlap and same-type ordering are preserved. No operation crosses a raster
+or other command boundary. Set `PS2_SDL_GPU_REORDER_PRE=0` for the original
+ordering. Profiling reports the number of independent operations moved.
+The regression compares full VRAM and CLUT results with the original path,
+including a palette update that must remain ordered, and requires six
+dispatches to become four in the synthetic workload. Actual retail savings
+depend on the pending operation sequences.
+
+### SDL command retirement (P4)
+
+The pinned WebGPU driver retains its submitted-command and deferred-destruction
+arrays, compacting survivors in place rather than allocating replacement
+arrays on every retirement poll. The original reverse submitted-command
+polling order, survivor order, forward destruction order and fence checks are
+preserved. The retained allocations are released at device shutdown.
+Managed SDL packages install a separate retirement receipt after rebuilding.
+Native presentation tests submit 64 consecutive frames without explicit
+idle waits; browser presentation tests require eight successful frames at
+each size. Actual allocation and timing savings on retail workloads remain
+to be measured.
+
+### Pinned SDL compute uniform batching (P3)
+
+Managed native and browser SDL packages apply `cmake/sdl/patch_sdl_uniforms.cmake`
+to the pinned WebGPU driver. For the GS's complete 48-byte compute uniform
+records in slot zero, the driver packs 256-byte-aligned records into a
+geometrically growing CPU buffer and writes the occupied prefix once per
+command buffer. Other slots and stages retain the original path. An
+incompatible record or failed allocation returns slot zero to the original
+path for the rest of that command buffer. No GPU waits or dispatch reordering
+are introduced. Padding is zeroed; it is not read by the GS shader.
+Set `PS2_SDL_GPU_BATCH_UNIFORMS=0` for the original driver upload path.
+External SDL packages are unchanged unless patched and rebuilt explicitly.
+Run managed Setup and rebuild the game to obtain the new library.
+Native CI additionally tests the original path.
+
+### Upload hazard grouping (P2)
+
+The shared upload planner skips pairwise comparisons when the next fragment
+is outside the aggregate destination range, or when earlier fragments belong
+to the same contiguous image. Potential overlaps still use the original
+exact predicate, and CLUT boundaries remain unchanged. Native/browser
+fixtures compare group endpoints against the old planner over 32,768 mixed
+records and two 4,096-fragment worst cases. Each worst case removes
+8,386,560 redundant pairwise comparisons; actual workload gains depend on
+fragmentation.
+
+### SDL_GPU decode batching (P1)
+
+Consecutive equal-sized texture decode jobs with disjoint decoded-arena
+destinations (including expanded Scale2x ranges) share one physical compute
+dispatch, using the Z workgroup dimension to index compact job records.
+The group is bounded to 64 jobs; differing sizes or overlapping ranges
+end the group. Legacy WebGPU retains its original dispatch path.
+Set `PS2_SDL_GPU_BATCH_DECODES=0` to compare against individual dispatches;
+`PS2_SDL_GPU_PROFILE=1` prints the number of dispatches avoided. Tests
+compare batched and individual output, including overlapping destinations
+and Scale2x. This reduces host calls, not texel arithmetic; retail
+performance gains must be measured.
+
+### Shared texture enhancements
+
+`PS2_TEXTURE_UPSCALE=2` enables GPU Scale2x on eligible textures (default 0).
+`PS2_SPRITE_CLAMP=1` limits sprite UV filter footprints to reduce atlas bleed
+(default 0). Both options work with the shared shader on SDL_GPU and legacy
+WebGPU. Browser controls persist their values and reload to apply them.
+Scale2x rejects rendered or aliasing textures and uses the bounded decode
+arena. SDL_GPU disables decode coalescing when Scale2x is enabled.
+The native and browser fixtures check expanded decode pixels against a CPU
+reference at the configured internal resolution.
+
+### Windows SDL_GPU dependency setup
+
+From an x64 Visual Studio developer command prompt with Git, CMake, Ninja
+and clang-cl available, run the standalone setup (no launcher required):
+
+```cmd
+cmake -DPS2_ROOT="%CD%" -P cmake/setup_sdl_webgpu.cmake
+```
+
+This builds pinned SDL and Dawn support into `build/sdl3-webgpu`, applies
+the Windows descriptor, surface and D3D12-first adapter fixes,
+and stages the shader compiler DLLs. The printed SDL3 and Dawn package
+directories are also recorded in `build/sdl3-native-dir.txt` and
+`build/dawn-dir.txt`. Use these paths as `-DSDL3_DIR=...` and
+`-DDawn_DIR=...` when configuring with clang-cl, `-DPS2_SDL_GPU=ON`
+and `-DPS2_NATIVE_WGPU=OFF`. CMake copies the compiler DLLs beside the
+runner and SDL fixtures. Override the DLL directory with
+`-DPS2_DAWN_RUNTIME_DIR=...` for externally supplied packages.
+The setup accepts `PS2_CLANG_CL` and `PS2_SDL_WORK_DIR` overrides.
+Only a successful package install writes the pinned surface-fix receipt.
+Windows standalone build/runtime qualification remains pending.
+
+### Experimental browser SDL_GPU
+
+SDL's WebGPU driver also supports Emscripten. Build the pinned SDL source with
+the **same Emscripten SDK** as the game, using a separate wasm installation:
+
+```bash
+source tools/emsdk/emsdk_env.sh
+emcmake cmake -S /path/to/SDL -B build/sdl-wasm -G Ninja \
+  -DSDL_WEBGPU=ON -DSDL_WEBGPU_EMSCRIPTEN=ON -DSDL_SHARED=OFF -DSDL_STATIC=ON \
+  -DSDL_TEST_LIBRARY=OFF -DCMAKE_C_FLAGS=-pthread -DCMAKE_CXX_FLAGS=-pthread \
+  -DCMAKE_INSTALL_PREFIX="$PWD/build/sdl-wasm-install"
+cmake --build build/sdl-wasm --target install
+PS2_WEB_GS_BACKEND=sdl PS2_WEB_SDL3_DIR="$PWD/build/sdl-wasm-install/lib/cmake/SDL3" \
+  scripts/build_web.sh mygame
+```
+
+This build links SDL3 for GS compute, transfers, synchronization and direct
+WebGPU presentation; SDL itself supplies the Emdawnwebgpu port dependency.
+A dedicated SDL canvas sits behind the original input canvas. The shell still
+handles input, audio, saves, fullscreen and multiplayer, and queues physical
+pixel-size changes for the render loop. Direct presentation enables the shared
+video effects. Native direct presentation supports edge antialiasing via
+`PS2_EDGE_AA=1`. The browser menu exposes texture upscaling, sprite UV clamp, interlaced
+field blending and live Smooth edges. SDL_GPU attempts direct presentation in Firefox by default;
+legacy WebGPU retains its previous Firefox copy policy unless `?direct` is
+specified. The selected SDL adapter and driver information are printed when
+available. `?copy` forces the existing 2D fallback and `?nosurface` retains
+headless rendering. If SDL cannot claim the canvas at startup, the original
+canvas remains available for copy mode. Browser acquisition is nonblocking
+and VSync-only; GPU timing is unavailable. Use `PS2_WEB_GS_BACKEND=wgpu` to
+switch back. Linux native and Chromium synthetic qualification are covered by
+CI; Windows retail startup and Firefox direct presentation were exercised in
+the separate launcher testing branch. Physical device coverage remains open.
 
 ## Saves
 

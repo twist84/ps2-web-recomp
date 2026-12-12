@@ -3,6 +3,11 @@
 #include "ps2/system.hpp"
 #include "ps2/video.hpp"
 
+#ifdef PS2_SDL_GPU
+#include <SDL3/SDL.h>
+#include "../runtime/src/gs/gpu/gpu.hpp"
+#endif
+
 #include <emscripten.h>
 #include <emscripten/threading.h>
 #include <pthread.h>
@@ -115,7 +120,7 @@ EM_JS(void, ps2web_stream_frame, (const std::uint32_t *rgba, int width, int heig
     if (Module.onStreamFrame) Module.onStreamFrame(HEAPU8.subarray(rgba, rgba + width * height * 4), width, height);
 });
 
-EM_JS(void, ps2web_blit, (const std::uint32_t *rgba, int width, int height, int wide), {
+EM_JS(void, ps2web_blit, (const std::uint32_t *rgba, int width, int height, int wideUnits), {
     const canvas = Module.canvas;
     if (!Module.blitContext) Module.blitContext = canvas.getContext('2d');
     if (!Module.blitImage || Module.blitImage.width !== width || Module.blitImage.height !== height) {
@@ -125,7 +130,7 @@ EM_JS(void, ps2web_blit, (const std::uint32_t *rgba, int width, int height, int 
     Module.blitImage.data.set(HEAPU8.subarray(rgba, rgba + width * height * 4));
     Module.blitSource.getContext('2d').putImageData(Module.blitImage, 0, 0);
     const ctx = Module.blitContext;
-    const across = wide ? 16 : 4, down = wide ? 9 : 3;
+    const across = wideUnits || 4, down = wideUnits ? 9 : 3;
     const scale = Math.min(canvas.width / across, canvas.height / down);
     const w = scale * across, h = scale * down;
     const sx = Math.max(1, Math.floor(w / width)), sy = Math.max(1, Math.floor(h / height));
@@ -145,6 +150,100 @@ EM_JS(void, ps2web_blit, (const std::uint32_t *rgba, int width, int height, int 
 });
 
 namespace {
+
+#ifdef PS2_SDL_GPU
+SDL_Window *g_sdl_window = nullptr;
+std::atomic<std::uint64_t> g_canvas_size{0};
+
+void request_canvas_size(int width, int height)
+{
+    if (width > 0 && height > 0)
+    {
+        g_canvas_size.store((static_cast<std::uint64_t>(width) << 32) |
+                            static_cast<std::uint32_t>(height), std::memory_order_release);
+    }
+}
+
+// JS callbacks can run while a GPU operation is suspended by JSPI.
+// Apply resize requests only at the render-loop boundary.
+void service_sdl_window()
+{
+    if (!g_sdl_window)
+    {
+        return;
+    }
+    SDL_Event event;
+    for (; SDL_PollEvent(&event);)
+    {
+        // The browser shell handles input, fullscreen and visibility.
+    }
+    const auto size = g_canvas_size.exchange(0, std::memory_order_acq_rel);
+    if (size)
+    {
+        const int width = static_cast<int>(size >> 32);
+        const int height = static_cast<int>(static_cast<std::uint32_t>(size));
+        int current_width = 0, current_height = 0;
+        if ((!SDL_GetWindowSizeInPixels(g_sdl_window, &current_width, &current_height) ||
+             width != current_width || height != current_height) &&
+            !SDL_SetWindowSize(g_sdl_window, width, height))
+        {
+            std::fprintf(stderr, "[web] SDL canvas resize failed: %s\n", SDL_GetError());
+        }
+    }
+}
+
+bool attach_sdl_canvas()
+{
+    if (ps2::gs::gpu::mode() != ps2::gs::gpu::Mode::primary)
+    {
+        return false;
+    }
+    // A separate canvas keeps a failed WebGPU context away from the 2D fallback.
+    EM_ASM({
+        const canvas = document.createElement('canvas');
+        canvas.id = 'sdl-gpu-canvas';
+        canvas.setAttribute('aria-hidden', 'true');
+        Module.canvas.parentNode.insertBefore(canvas, Module.canvas);
+        Module.sdlCanvas = canvas;
+    });
+    const int width = EM_ASM_INT({ return Module.canvas.width; });
+    const int height = EM_ASM_INT({ return Module.canvas.height; });
+    const auto props = SDL_CreateProperties();
+    SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_EMSCRIPTEN_CANVAS_ID_STRING, "#sdl-gpu-canvas");
+    SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_EMSCRIPTEN_KEYBOARD_ELEMENT_STRING, "#none");
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, width);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, height);
+    // No resizable/high-DPI/fullscreen flags: the page owns physical pixel size.
+    g_sdl_window = SDL_CreateWindowWithProperties(props);
+    SDL_DestroyProperties(props);
+    if (g_sdl_window && SDL_SetWindowSize(g_sdl_window, width, height) &&
+        ps2::gs::gpu::attach_sdl_window(g_sdl_window))
+    {
+        EM_ASM({
+            Module.canvas.classList.add('sdl-input-canvas');
+            Module.sdlCanvas.classList.add('sdl-presenting');
+            Module.sdlPresenting = true;
+        });
+        request_canvas_size(EM_ASM_INT({ return Module.canvas.width; }),
+                            EM_ASM_INT({ return Module.canvas.height; }));
+        return true;
+    }
+
+    std::fprintf(stderr, "[web] SDL canvas unavailable: %s\n", SDL_GetError());
+    if (g_sdl_window)
+    {
+        SDL_DestroyWindow(g_sdl_window);
+        g_sdl_window = nullptr;
+    }
+    // The SDL GPU device still needs the video subsystem in copy mode.
+    EM_ASM({
+        Module.sdlCanvas.remove();
+        Module.sdlCanvas = null;
+        Module.sdlPresenting = false;
+    });
+    return false;
+}
+#endif
 
 constexpr std::size_t kChunk = 256u << 10;
 constexpr std::uint32_t kSlots = 256;
@@ -355,7 +454,11 @@ extern "C" EMSCRIPTEN_KEEPALIVE void ps2web_pressure(int pad, int a, int b, int 
 extern "C" EMSCRIPTEN_KEEPALIVE int ps2web_rumble(int pad) { return ps2::pad_rumble(pad); }
 
 extern "C" EMSCRIPTEN_KEEPALIVE void ps2web_resize(int width, int height) {
+#ifdef PS2_SDL_GPU
+    request_canvas_size(width, height);
+#else
     ps2::resize_window(static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height));
+#endif
 }
 
 extern "C" EMSCRIPTEN_KEEPALIVE int ps2web_quick_state(int loading) {
@@ -373,6 +476,14 @@ extern "C" EMSCRIPTEN_KEEPALIVE void ps2web_stream(int on) { g_streaming.store(o
 extern "C" EMSCRIPTEN_KEEPALIVE void ps2web_video_options(int flags) { ps2::set_video_options(static_cast<std::uint32_t>(flags)); }
 
 extern "C" EMSCRIPTEN_KEEPALIVE double ps2web_gpu_ms() { return ps2::gpu_busy_ms(); }
+extern "C" EMSCRIPTEN_KEEPALIVE double ps2web_gpu_host_ms()
+{
+#ifdef PS2_SDL_GPU
+    return ps2::gs::gpu::host_api_ms();
+#else
+    return -1.0;
+#endif
+}
 extern "C" EMSCRIPTEN_KEEPALIVE double ps2web_frames() { return static_cast<double>(ps2::frames_run()); }
 extern "C" EMSCRIPTEN_KEEPALIVE double ps2web_primitives() { return static_cast<double>(ps2::primitives_drawn()); }
 extern "C" EMSCRIPTEN_KEEPALIVE void *ps2web_audio_ring() { return &g_audio; }
@@ -390,6 +501,13 @@ int main(int argc, char **argv) {
         if (a == "--arg" && i + 1 < argc) launch.args.push_back(argv[++i]);
         else if (a == "--frames" && i + 1 < argc) ps2::g_options.max_frames = std::strtoull(argv[++i], nullptr, 10);
         else if (a == "--widescreen") ps2::g_options.widescreen = true;
+        else if (a == "--aspect" && i + 1 < argc)
+        {
+            const std::string ratio = argv[++i];
+            if (ratio != "4:3" && ratio != "16:9" && ratio != "21:9" && ratio != "32:9") { return 1; }
+            ps2::g_options.widescreen = ratio != "4:3";
+            ps2::g_options.wide_units = ratio == "32:9" ? 32 : ratio == "21:9" ? 21 : 16;
+        }
         else if (a == "--press" && i + 1 < argc) {
             ps2::Press press;
             if (ps2::parse_press(argv[++i], press)) ps2::g_options.presses.push_back(press);
@@ -433,24 +551,47 @@ int main(int argc, char **argv) {
     register_generated_code();
     register_generated_vu();
 
+#ifdef PS2_SDL_GPU
+    // SDL GPU device creation requires video initialization even without a window.
+    // The page retains UI and input ownership.
+    if (!SDL_Init(SDL_INIT_VIDEO))
+    {
+        std::fprintf(stderr, "[web] SDL initialization failed: %s\n", SDL_GetError());
+        return 1;
+    }
+#endif
     ps2::init_graphics();
     const bool no_surface = EM_ASM_INT({ return Module.noSurface ? 1 : 0; });
     bool copy = EM_ASM_INT({ return Module.presentCopy ? 1 : 0; });
     bool surface = false;
     if (!copy && !no_surface) {
+#ifdef PS2_SDL_GPU
+        surface = attach_sdl_canvas();
+#else
         ps2::WindowTarget target;
         target.kind = ps2::WindowTarget::Canvas;
         target.selector = "#canvas";
         target.width = static_cast<std::uint32_t>(EM_ASM_INT({ return Module.canvas.width; }));
         target.height = static_cast<std::uint32_t>(EM_ASM_INT({ return Module.canvas.height; }));
         surface = ps2::attach_window(target);
+#endif
     }
     copy = copy || (!surface && !no_surface);
     EM_ASM({
         Module.videoEffectsAvailable = !!$0;
         if (Module.refreshVideoControls) Module.refreshVideoControls();
     }, surface);
+#ifdef PS2_SDL_GPU
+    const bool gpu_compute = ps2::gs::gpu::mode() != ps2::gs::gpu::Mode::off;
+    EM_ASM({
+        Module.gpuTimingAvailable = false;
+        if (Module.reportGraphics) Module.reportGraphics(!!$0, !!$1, !!$2);
+    }, gpu_compute, surface, copy);
+    std::fprintf(stderr, "[web] SDL_GPU build: %s\n", surface ? "presenting through SDL_GPU WebGPU" :
+                 copy ? "presenting through a 2D canvas copy" : "not presenting");
+#else
     std::fprintf(stderr, "[web] %s\n", surface ? "presenting through WebGPU" : copy ? "presenting through a 2D canvas copy" : "not presenting");
+#endif
 
     ps2::start_render_thread();
     pthread_attr_t attr;
@@ -473,7 +614,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     const std::function<void(const std::uint32_t *, std::uint32_t, std::uint32_t)> blit = [](const std::uint32_t *rgba, std::uint32_t width, std::uint32_t height) {
-        ps2web_blit(rgba, static_cast<int>(width), static_cast<int>(height), ps2::g_options.widescreen ? 1 : 0);
+        ps2web_blit(rgba, static_cast<int>(width), static_cast<int>(height), ps2::g_options.widescreen ? ps2::g_options.wide_units : 0);
     };
     const std::function<void(const std::uint32_t *, std::uint32_t, std::uint32_t)> streamed = [copy, &blit](const std::uint32_t *rgba, std::uint32_t width, std::uint32_t height) {
         if (copy) blit(rgba, width, height);
@@ -481,9 +622,10 @@ int main(int argc, char **argv) {
     };
     const std::function<void(const std::uint32_t *, std::uint32_t, std::uint32_t)> none;
     const std::function<void()> wait_shown = [] {
+        const double start = emscripten_get_now();
+#ifndef PS2_SDL_GPU
         static int since_skip = 0;
         static double window_start = 0.0, window_gpu = 0.0, gpu_load = 1.0;
-        const double start = emscripten_get_now();
         if (start - window_start > 500.0) {
             const double gpu = ps2::gpu_busy_ms();
             gpu_load = window_start > 0.0 ? (gpu - window_gpu) / (start - window_start) : 1.0;
@@ -494,10 +636,15 @@ int main(int argc, char **argv) {
             since_skip = 0;
             return;
         }
+#endif
+        // SDL_GPU has no GPU timestamps; do not mistake zero for idle GPU time.
         ps2web_wait_shown();
         g_render_idle.store(g_render_idle.load() + emscripten_get_now() - start);
     };
     for (;;) {
+#ifdef PS2_SDL_GPU
+        service_sdl_window();
+#endif
         service_disc();
         const ps2::Rendered rendered = ps2::render_pending(surface, g_streaming.load() ? streamed : copy ? blit : none, wait_shown, 6.0);
         if (rendered == ps2::Rendered::presented) ps2web_frame_done();

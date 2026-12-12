@@ -1,13 +1,27 @@
 #include "window.hpp"
 
 #include "ps2/system.hpp"
+#include "ps2/video.hpp"
+#ifdef PS2_SDL_GPU
+#include "../runtime/src/gs/gpu/gpu.hpp"
+#endif
 
-#include <SDL.h>
-#include <SDL_syswm.h>
+#include <SDL3/SDL.h>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <psapi.h>
+#else
 #include <sys/resource.h>
 #include <unistd.h>
+#endif
 #ifdef __APPLE__
-#include <SDL_metal.h>
+#include <SDL3/SDL_metal.h>
 #include <mach/mach.h>
 #endif
 
@@ -43,34 +57,37 @@ constexpr KeyBinding kKeys[] = {
 };
 
 struct PadBinding {
-    SDL_GameControllerButton button;
+    SDL_GamepadButton button;
     std::uint16_t mask;
 };
 
 constexpr PadBinding kPadButtons[] = {
-    {SDL_CONTROLLER_BUTTON_A, kCross},          {SDL_CONTROLLER_BUTTON_B, kCircle},
-    {SDL_CONTROLLER_BUTTON_X, kSquare},         {SDL_CONTROLLER_BUTTON_Y, kTriangle},
-    {SDL_CONTROLLER_BUTTON_LEFTSHOULDER, kL1},  {SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, kR1},
-    {SDL_CONTROLLER_BUTTON_LEFTSTICK, kL3},     {SDL_CONTROLLER_BUTTON_RIGHTSTICK, kR3},
-    {SDL_CONTROLLER_BUTTON_BACK, kSelect},      {SDL_CONTROLLER_BUTTON_START, kStart},
-    {SDL_CONTROLLER_BUTTON_DPAD_UP, kUp},       {SDL_CONTROLLER_BUTTON_DPAD_DOWN, kDown},
-    {SDL_CONTROLLER_BUTTON_DPAD_LEFT, kLeft},   {SDL_CONTROLLER_BUTTON_DPAD_RIGHT, kRight},
+    {SDL_GAMEPAD_BUTTON_SOUTH, kCross},          {SDL_GAMEPAD_BUTTON_EAST, kCircle},
+    {SDL_GAMEPAD_BUTTON_WEST, kSquare},         {SDL_GAMEPAD_BUTTON_NORTH, kTriangle},
+    {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, kL1},  {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, kR1},
+    {SDL_GAMEPAD_BUTTON_LEFT_STICK, kL3},     {SDL_GAMEPAD_BUTTON_RIGHT_STICK, kR3},
+    {SDL_GAMEPAD_BUTTON_BACK, kSelect},      {SDL_GAMEPAD_BUTTON_START, kStart},
+    {SDL_GAMEPAD_BUTTON_DPAD_UP, kUp},       {SDL_GAMEPAD_BUTTON_DPAD_DOWN, kDown},
+    {SDL_GAMEPAD_BUTTON_DPAD_LEFT, kLeft},   {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, kRight},
 };
 
 SDL_Window *g_window = nullptr;
 SDL_Renderer *g_renderer = nullptr;
 SDL_Texture *g_texture = nullptr;
-SDL_AudioDeviceID g_audio = 0;
+SDL_AudioStream *g_audio = nullptr;
+#ifdef __APPLE__
+SDL_MetalView g_metal_view = nullptr;
+#endif
 // the keyboard drives the first controller port along with the first game controller, a second one is player 2
-SDL_GameController *g_pads[2] = {};
+SDL_Gamepad *g_pads[2] = {};
 std::uint32_t g_tex_w = 0, g_tex_h = 0;
 std::uint64_t g_last = 0;
+std::atomic<bool> g_audio_stalled{false};
 std::vector<std::uint32_t> g_pixels;
 bool g_gpu_present = false;
 
 bool create_renderer() {
-    g_renderer = SDL_CreateRenderer(g_window, -1, SDL_RENDERER_ACCELERATED);
-    if (!g_renderer) g_renderer = SDL_CreateRenderer(g_window, -1, SDL_RENDERER_SOFTWARE);
+    g_renderer = SDL_CreateRenderer(g_window, nullptr);
     if (!g_renderer) {
         std::fprintf(stderr, "SDL: %s\n", SDL_GetError());
         return false;
@@ -80,83 +97,97 @@ bool create_renderer() {
 
 bool attach_gpu() {
     if (std::getenv("PS2_SDL_RENDERER")) return false;
-    SDL_SysWMinfo info;
-    SDL_VERSION(&info.version);
-    if (!SDL_GetWindowWMInfo(g_window, &info)) return false;
+#ifdef PS2_SDL_GPU
+    return ps2::gs::gpu::attach_sdl_window(g_window);
+#else
     ps2::WindowTarget target;
     int w = 0, h = 0;
-    SDL_GetWindowSizeInPixels(g_window, &w, &h);
+    if (!SDL_GetWindowSizeInPixels(g_window, &w, &h) || w <= 0 || h <= 0)
+    {
+        return false;
+    }
     target.width = static_cast<std::uint32_t>(w);
     target.height = static_cast<std::uint32_t>(h);
 #ifdef __APPLE__
-    if (info.subsystem == SDL_SYSWM_COCOA) {
-        SDL_MetalView view = SDL_Metal_CreateView(g_window);
-        if (!view) return false;
-        target.kind = ps2::WindowTarget::Metal;
-        target.surface = SDL_Metal_GetLayer(view);
-        SDL_Metal_GetDrawableSize(g_window, &w, &h);
-        target.width = static_cast<std::uint32_t>(w);
-        target.height = static_cast<std::uint32_t>(h);
+    g_metal_view = SDL_Metal_CreateView(g_window);
+    if (!g_metal_view) { return false; }
+    target.kind = ps2::WindowTarget::Metal;
+    target.surface = SDL_Metal_GetLayer(g_metal_view);
+    if (target.surface && ps2::attach_window(target)) { return true; }
+    SDL_Metal_DestroyView(g_metal_view);
+    g_metal_view = nullptr;
+    return false;
+#else
+    const auto props = SDL_GetWindowProperties(g_window);
+#ifdef _WIN32
+    target.kind = ps2::WindowTarget::Win32;
+    target.display = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WIN32_INSTANCE_POINTER, nullptr);
+    target.window = reinterpret_cast<std::uintptr_t>(SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+    return target.display && target.window && ps2::attach_window(target);
+#else
+    target.display = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, nullptr);
+    if (target.display)
+    {
+        target.kind = ps2::WindowTarget::Wayland;
+        target.surface = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, nullptr);
         return target.surface && ps2::attach_window(target);
     }
+    target.kind = ps2::WindowTarget::X11;
+    target.display = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_X11_DISPLAY_POINTER, nullptr);
+    target.window = static_cast<std::uint64_t>(SDL_GetNumberProperty(props, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0));
+    return target.display && target.window && ps2::attach_window(target);
 #endif
-    switch (info.subsystem) {
-#if defined(SDL_VIDEO_DRIVER_X11)
-    case SDL_SYSWM_X11:
-        target.kind = ps2::WindowTarget::X11;
-        target.display = info.info.x11.display;
-        target.window = static_cast<std::uint64_t>(info.info.x11.window);
-        break;
 #endif
-#if defined(SDL_VIDEO_DRIVER_WAYLAND)
-    case SDL_SYSWM_WAYLAND:
-        target.kind = ps2::WindowTarget::Wayland;
-        target.display = info.info.wl.display;
-        target.surface = info.info.wl.surface;
-        break;
 #endif
-    default: return false;
-    }
-    return ps2::attach_window(target);
 }
 
-std::uint8_t axis(SDL_GameController *pad, SDL_GameControllerAxis a) {
-    const int v = SDL_GameControllerGetAxis(pad, a);
+std::uint8_t axis(SDL_Gamepad *pad, SDL_GamepadAxis a) {
+    const int v = SDL_GetGamepadAxis(pad, a);
     return static_cast<std::uint8_t>(std::clamp((v + 32768) >> 8, 0, 255));
 }
 
 void rumble(int port) {
     static double last_strong[2] = {};
     static bool last_weak[2] = {};
-    static Uint32 sent[2] = {};
-    SDL_GameController *pad = g_pads[port];
+    static Uint64 sent[2] = {};
+    SDL_Gamepad *pad = g_pads[port];
     if (!pad) return;
     const std::uint16_t motors = ps2::pad_rumble(port);
     const double strong = (motors >> 8) < 16 ? 0.0 : std::sqrt((motors >> 8) / 255.0);
     const bool weak = motors & 1u;
-    const Uint32 now = SDL_GetTicks();
+    const Uint64 now = SDL_GetTicks();
     if (std::fabs(strong - last_strong[port]) <= 0.08 && weak == last_weak[port] && (!(strong > 0.0 || weak) || now - sent[port] < 100)) return;
     last_strong[port] = strong;
     last_weak[port] = weak;
     sent[port] = now;
-    SDL_GameControllerRumble(pad, static_cast<Uint16>(strong * 65535.0), weak ? 0xFFFF : 0, strong > 0.0 || weak ? 200 : 0);
+    SDL_RumbleGamepad(pad, static_cast<Uint16>(strong * 65535.0), weak ? 0xFFFF : 0, strong > 0.0 || weak ? 200 : 0);
 }
 
 // a new controller takes the first free port, the second one plugs in player 2
-void open_pad(int device) {
-    const SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(device);
-    for (SDL_GameController *pad : g_pads)
-        if (pad && SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad)) == id) return;
+void open_pad(SDL_JoystickID id) {
+    for (SDL_Gamepad *pad : g_pads)
+        if (pad && SDL_GetGamepadID(pad) == id) return;
     for (int port = 0; port < 2; ++port)
         if (!g_pads[port]) {
-            g_pads[port] = SDL_GameControllerOpen(device);
+            g_pads[port] = SDL_OpenGamepad(id);
             return;
         }
 }
 
+void fill_free_ports()
+{
+    int count = 0;
+    SDL_JoystickID *ids = SDL_GetGamepads(&count);
+    for (int i = 0; i < count && (!g_pads[0] || !g_pads[1]); ++i)
+    {
+        open_pad(ids[i]);
+    }
+    SDL_free(ids);
+}
+
 void poll_port(int port) {
     static bool plugged[2] = {};
-    SDL_GameController *pad = g_pads[port];
+    SDL_Gamepad *pad = g_pads[port];
     if (port > 0 && plugged[port] != (pad != nullptr)) {
         plugged[port] = pad != nullptr;
         ps2::set_pad_connected(port, plugged[port]);
@@ -165,7 +196,7 @@ void poll_port(int port) {
     std::uint8_t l2 = 0xFF, r2 = 0xFF;
     std::uint8_t lx = 0x80, ly = 0x80, rx = 0x80, ry = 0x80;
     if (port == 0) {
-        const Uint8 *keys = SDL_GetKeyboardState(nullptr);
+        const bool *keys = SDL_GetKeyboardState(nullptr);
         for (const KeyBinding &b : kKeys)
             if (keys[b.key]) pressed |= b.button;
         if (keys[SDL_SCANCODE_J]) lx = 0x00;
@@ -179,19 +210,19 @@ void poll_port(int port) {
     }
     if (pad) {
         for (const PadBinding &b : kPadButtons)
-            if (SDL_GameControllerGetButton(pad, b.button)) pressed |= b.mask;
-        const auto trigger = [&](SDL_GameControllerAxis a, std::uint16_t bit, std::uint8_t &pressure) {
-            const int v = SDL_GameControllerGetAxis(pad, a);
+            if (SDL_GetGamepadButton(pad, b.button)) pressed |= b.mask;
+        const auto trigger = [&](SDL_GamepadAxis a, std::uint16_t bit, std::uint8_t &pressure) {
+            const int v = SDL_GetGamepadAxis(pad, a);
             if (v <= 2000 || (pressed & bit)) return;
             pressed |= bit;
             pressure = static_cast<std::uint8_t>(std::max(1, v * 255 / 32767));
         };
-        trigger(SDL_CONTROLLER_AXIS_TRIGGERLEFT, kL2, l2);
-        trigger(SDL_CONTROLLER_AXIS_TRIGGERRIGHT, kR2, r2);
-        if (lx == 0x80) lx = axis(pad, SDL_CONTROLLER_AXIS_LEFTX);
-        if (ly == 0x80) ly = axis(pad, SDL_CONTROLLER_AXIS_LEFTY);
-        if (rx == 0x80) rx = axis(pad, SDL_CONTROLLER_AXIS_RIGHTX);
-        if (ry == 0x80) ry = axis(pad, SDL_CONTROLLER_AXIS_RIGHTY);
+        trigger(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, kL2, l2);
+        trigger(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, kR2, r2);
+        if (lx == 0x80) lx = axis(pad, SDL_GAMEPAD_AXIS_LEFTX);
+        if (ly == 0x80) ly = axis(pad, SDL_GAMEPAD_AXIS_LEFTY);
+        if (rx == 0x80) rx = axis(pad, SDL_GAMEPAD_AXIS_RIGHTX);
+        if (ry == 0x80) ry = axis(pad, SDL_GAMEPAD_AXIS_RIGHTY);
     }
     rumble(port);
     static std::uint64_t last[2] = {~0ull, ~0ull};
@@ -209,31 +240,34 @@ void poll_port(int port) {
 }
 
 void poll() {
+    bool refresh_pads = false;
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
-        if (e.type == SDL_QUIT) ps2::halt("window closed");
-        if (e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_F11 && !e.key.repeat) {
+        if (e.type == SDL_EVENT_QUIT) ps2::halt("window closed");
+        if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_F11 && !e.key.repeat) {
             const bool full = SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN;
-            SDL_SetWindowFullscreen(g_window, full ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
-            SDL_ShowCursor(full ? SDL_ENABLE : SDL_DISABLE);
+            if (!SDL_SetWindowFullscreen(g_window, !full))
+            {
+                std::fprintf(stderr, "SDL fullscreen: %s\n", SDL_GetError());
+            }
         }
-        if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED && g_gpu_present) {
-            int w = 0, h = 0;
-#ifdef __APPLE__
-            SDL_Metal_GetDrawableSize(g_window, &w, &h);
-#else
-            SDL_GetWindowSizeInPixels(g_window, &w, &h);
-#endif
-            ps2::resize_window(static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h));
+        if (e.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN) { SDL_HideCursor(); }
+        if (e.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN) { SDL_ShowCursor(); }
+        if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED && g_gpu_present &&
+            e.window.data1 > 0 && e.window.data2 > 0)
+        {
+            ps2::resize_window(static_cast<std::uint32_t>(e.window.data1), static_cast<std::uint32_t>(e.window.data2));
         }
-        if (e.type == SDL_CONTROLLERDEVICEADDED) open_pad(e.cdevice.which);
-        if (e.type == SDL_CONTROLLERDEVICEREMOVED)
-            for (SDL_GameController *&pad : g_pads)
-                if (pad && e.cdevice.which == SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad))) {
-                    SDL_GameControllerClose(pad);
+        if (e.type == SDL_EVENT_GAMEPAD_ADDED) { refresh_pads = true; }
+        if (e.type == SDL_EVENT_GAMEPAD_REMOVED)
+            for (SDL_Gamepad *&pad : g_pads)
+                if (pad && e.gdevice.which == SDL_GetGamepadID(pad)) {
+                    SDL_CloseGamepad(pad);
                     pad = nullptr;
+                    refresh_pads = true;
                 }
     }
+    if (refresh_pads) { fill_free_ports(); }
     poll_port(0);
     poll_port(1);
 }
@@ -242,13 +276,15 @@ void show_pixels(const std::uint32_t *rgba, std::uint32_t w, std::uint32_t h) {
     if (w != g_tex_w || h != g_tex_h) {
         if (g_texture) SDL_DestroyTexture(g_texture);
         g_texture = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, static_cast<int>(w), static_cast<int>(h));
-        SDL_RenderSetLogicalSize(g_renderer, static_cast<int>(w), static_cast<int>(w) * (ps2::g_options.widescreen ? 9 : 3) / (ps2::g_options.widescreen ? 16 : 4));
+        if (!g_texture) { g_tex_w = g_tex_h = 0; return; }
+        SDL_SetTextureScaleMode(g_texture, SDL_SCALEMODE_LINEAR);
+        SDL_SetRenderLogicalPresentation(g_renderer, static_cast<int>(w), static_cast<int>(static_cast<float>(w) / ps2::g_options.display_aspect() + 0.5f), SDL_LOGICAL_PRESENTATION_LETTERBOX);
         g_tex_w = w;
         g_tex_h = h;
     }
     SDL_UpdateTexture(g_texture, nullptr, rgba, static_cast<int>(w * 4));
     SDL_RenderClear(g_renderer);
-    SDL_RenderCopy(g_renderer, g_texture, nullptr, nullptr);
+    SDL_RenderTexture(g_renderer, g_texture, nullptr, nullptr);
     SDL_RenderPresent(g_renderer);
 }
 
@@ -261,7 +297,7 @@ void present() {
     if (ps2::display_frame(g_pixels, w, h)) show_pixels(g_pixels.data(), w, h);
 }
 
-constexpr Uint32 kAudioBytesPerMs = 48 * 4;
+constexpr int kAudioBytesPerMs = 48 * 4;
 
 std::atomic<double> g_paced_ms{0.0};
 
@@ -275,10 +311,28 @@ struct PaceTimer {
 
 void pace() {
     const PaceTimer timer;
-    if (g_audio) {
-        // The audio device clock paces emulation: wait while more than ~80 ms of sound is queued.
-        while (SDL_GetQueuedAudioSize(g_audio) > 80 * kAudioBytesPerMs) SDL_Delay(1);
-        return;
+    if (g_audio)
+    {
+        // A stalled device must not block the emulation thread during shutdown.
+        constexpr int limit = 80 * kAudioBytesPerMs;
+        int queued = SDL_GetAudioStreamQueued(g_audio);
+        if (queued > limit && !g_audio_stalled)
+        {
+            const Uint64 start = SDL_GetTicks();
+            for (; queued > limit && SDL_GetTicks() - start < 250; )
+            {
+                SDL_Delay(1);
+                queued = SDL_GetAudioStreamQueued(g_audio);
+            }
+        }
+        const bool stalled = queued < 0 || queued > limit;
+        if (stalled != g_audio_stalled)
+        {
+            g_audio_stalled = stalled;
+            g_last = 0;
+            std::fprintf(stderr, "[window] pacing with %s\n", stalled ? "system clock" : "audio device");
+        }
+        if (!stalled) { return; }
     }
     const std::uint64_t frequency = SDL_GetPerformanceFrequency();
     const std::uint64_t period = frequency / (ps2::g_options.pal ? 50 : 60);
@@ -292,36 +346,58 @@ void pace() {
 }
 
 double process_cpu_seconds() {
+#ifdef _WIN32
+    FILETIME creation{}, exit{}, kernel{}, user{};
+    if (!GetProcessTimes(GetCurrentProcess(), &creation, &exit, &kernel, &user)) return 0.0;
+    ULARGE_INTEGER kernel_ticks{}, user_ticks{};
+    kernel_ticks.LowPart = kernel.dwLowDateTime;
+    kernel_ticks.HighPart = kernel.dwHighDateTime;
+    user_ticks.LowPart = user.dwLowDateTime;
+    user_ticks.HighPart = user.dwHighDateTime;
+    return static_cast<double>(kernel_ticks.QuadPart + user_ticks.QuadPart) / 10000000.0;
+#else
     rusage usage{};
     getrusage(RUSAGE_SELF, &usage);
     return static_cast<double>(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) + static_cast<double>(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1e6;
+#endif
 }
 
 double resident_mb() {
-#ifdef __APPLE__
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS counters{};
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), &counters, static_cast<DWORD>(sizeof(counters)))) return 0.0;
+    return static_cast<double>(counters.WorkingSetSize) / (1024.0 * 1024.0);
+#elif defined(__APPLE__)
     mach_task_basic_info_data_t task{};
     mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
     if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, reinterpret_cast<task_info_t>(&task), &count) != KERN_SUCCESS) return 0.0;
     return static_cast<double>(task.resident_size) / (1024.0 * 1024.0);
-#endif
+#else
     long pages = 0, resident = 0;
     if (std::FILE *f = std::fopen("/proc/self/statm", "r")) {
         if (std::fscanf(f, "%ld %ld", &pages, &resident) != 2) resident = 0;
         std::fclose(f);
     }
     return static_cast<double>(resident) * static_cast<double>(sysconf(_SC_PAGESIZE)) / (1024.0 * 1024.0);
+#endif
 }
 
 void show_speed() {
     static std::uint64_t start = 0, frames = 0;
     static double cpu_start = 0.0, gpu_start = 0.0, emu_start = 0.0, vu_start = 0.0, gs_start = 0.0;
     static std::uint64_t interpreted_start = 0;
+#ifdef PS2_SDL_GPU
+    static double host_start_ms = -1.0;
+#endif
     const auto emu_idle = [] { return ps2::thread_waited_ms(0) + g_paced_ms.load(); };
     const std::uint64_t now = SDL_GetPerformanceCounter();
     if (!start) {
         start = now;
         cpu_start = process_cpu_seconds();
         gpu_start = ps2::gpu_busy_ms();
+#ifdef PS2_SDL_GPU
+        host_start_ms = ps2::gs::gpu::host_api_ms();
+#endif
         emu_start = emu_idle();
         vu_start = ps2::vu_thread_idle_ms();
         gs_start = ps2::thread_waited_ms(2);
@@ -332,15 +408,30 @@ void show_speed() {
     if (seconds < 1.0) return;
     const double cpu = process_cpu_seconds(), gpu = ps2::gpu_busy_ms(), emu = emu_idle(), vu = ps2::vu_thread_idle_ms(), gs = ps2::thread_waited_ms(2);
     const std::uint64_t interpreted = ps2::vu1_interpreted_calls();
-    char title[256];
-    const double queued = g_audio ? SDL_GetQueuedAudioSize(g_audio) / static_cast<double>(kAudioBytesPerMs) : 0.0;
-    std::snprintf(title, sizeof title, "ps2-web-recomp  %.1f fps  CPU %.0f%%  GPU %.0f%%  idle emu %.0f%% vu %.0f%% gs %.0f%%  RAM %.0f MB  audio %.0f ms",
-                  static_cast<double>(frames) / seconds, (cpu - cpu_start) / seconds * 100.0, (gpu - gpu_start) / (seconds * 10.0),
+    char title[320];
+    char gpu_usage[32] = "n/a";
+    if (gpu > 0.0 && gpu >= gpu_start)
+    {
+        std::snprintf(gpu_usage, sizeof gpu_usage, "%.0f%%", (gpu - gpu_start) / (seconds * 10.0));
+    }
+    const double queued = g_audio ? SDL_GetAudioStreamQueued(g_audio) / static_cast<double>(kAudioBytesPerMs) : 0.0;
+    std::snprintf(title, sizeof title, "ps2-web-recomp  %.1f fps  CPU %.0f%%  GPU %s  idle emu %.0f%% vu %.0f%% gs %.0f%%  RAM %.0f MB  audio %.0f ms",
+                  static_cast<double>(frames) / seconds, (cpu - cpu_start) / seconds * 100.0, gpu_usage,
                   (emu - emu_start) / (seconds * 10.0), (vu - vu_start) / (seconds * 10.0), (gs - gs_start) / (seconds * 10.0), resident_mb(), queued);
     if (interpreted > interpreted_start) {
         const std::size_t used = std::strlen(title);
         std::snprintf(title + used, sizeof title - used, "  vu1 interpreted %.0f/s", static_cast<double>(interpreted - interpreted_start) / seconds);
     }
+#ifdef PS2_SDL_GPU
+    const double host_ms = ps2::gs::gpu::host_api_ms();
+    if (host_start_ms >= 0.0 && host_ms >= host_start_ms)
+    {
+        const std::size_t used = std::strlen(title);
+        std::snprintf(title + used, sizeof title - used, "  GPU host %.2f ms/frame",
+                      (host_ms - host_start_ms) / static_cast<double>(frames));
+    }
+    host_start_ms = host_ms;
+#endif
     SDL_SetWindowTitle(g_window, title);
     start = now;
     frames = 0;
@@ -360,54 +451,133 @@ void on_vblank() {
 }
 
 void queue_audio(const std::int16_t *samples, std::size_t frames) {
-    if (SDL_GetQueuedAudioSize(g_audio) > 500 * kAudioBytesPerMs) return;
-    SDL_QueueAudio(g_audio, samples, static_cast<Uint32>(frames * 4));
+    const int queued = SDL_GetAudioStreamQueued(g_audio);
+    if (queued < 0 || queued > (g_audio_stalled ? 80 : 500) * kAudioBytesPerMs) { return; }
+    SDL_PutAudioStreamData(g_audio, samples, static_cast<int>(frames * 4));
 }
 
-}
-
-bool open_window(bool fullscreen) {
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) != 0) {
-        std::fprintf(stderr, "SDL: %s\n", SDL_GetError());
+#ifdef PS2_SDL3_WINDOW_TEST
+bool test_audio_queue_impl()
+{
+    // The dummy device is paused to make the queue assertions deterministic.
+    if (!g_audio || !SDL_PauseAudioStreamDevice(g_audio) || !SDL_ClearAudioStream(g_audio))
+    {
         return false;
     }
-#ifdef __APPLE__
-    const Uint32 metal = std::getenv("PS2_SDL_RENDERER") ? 0u : SDL_WINDOW_METAL;
-#else
-    const Uint32 metal = 0u;
+    const std::int16_t samples[96 * 2] = {};
+    queue_audio(samples, 96);
+    bool ok = SDL_GetAudioStreamQueued(g_audio) == sizeof(samples);
+    // Verify the production queue's overload guard, without waiting for playback.
+    std::vector<std::int16_t> backlog(501 * 48 * 2);
+    ok = ok && SDL_PutAudioStreamData(g_audio, backlog.data(), static_cast<int>(backlog.size() * sizeof(std::int16_t)));
+    const int queued = SDL_GetAudioStreamQueued(g_audio);
+    queue_audio(samples, 96);
+    ok = ok && queued > 500 * kAudioBytesPerMs && SDL_GetAudioStreamQueued(g_audio) == queued;
+    const bool cleared = SDL_ClearAudioStream(g_audio);
+    const bool resumed = SDL_ResumeAudioStreamDevice(g_audio);
+    return ok && cleared && resumed;
+}
 #endif
-    const Uint32 flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | metal | (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0u);
-    g_window = SDL_CreateWindow("ps2-web-recomp", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, ps2::g_options.widescreen ? 1280 : 960, 720, flags);
-    if (!g_window) {
+
+void close_window()
+{
+    ps2::set_audio_sink({});
+    if (g_audio) { SDL_DestroyAudioStream(g_audio); }
+    g_audio = nullptr;
+    g_audio_stalled = false;
+    g_last = 0;
+    for (auto *&pad : g_pads)
+    {
+        if (pad) { SDL_CloseGamepad(pad); }
+        pad = nullptr;
+    }
+    if (g_texture) { SDL_DestroyTexture(g_texture); }
+    if (g_renderer) { SDL_DestroyRenderer(g_renderer); }
+    g_texture = nullptr;
+    g_renderer = nullptr;
+    g_tex_w = g_tex_h = 0;
+#ifdef __APPLE__
+    if (g_metal_view) { SDL_Metal_DestroyView(g_metal_view); }
+    g_metal_view = nullptr;
+#endif
+#ifdef PS2_SDL_GPU
+    ps2::gs::gpu::shutdown_sdl_gpu();
+#endif
+    SDL_DestroyWindow(g_window);
+    SDL_Quit();
+}
+
+}
+
+#ifdef PS2_SDL3_WINDOW_TEST
+bool test_window_audio_queue()
+{
+    return test_audio_queue_impl();
+}
+#endif
+
+bool open_window(bool fullscreen)
+{
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD))
+    {
         std::fprintf(stderr, "SDL: %s\n", SDL_GetError());
         return false;
     }
-    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
-    SDL_AudioSpec want{}, have{};
-    want.freq = 48000;
-    want.format = AUDIO_S16SYS;
-    want.channels = 2;
-    want.samples = 1024;
-    g_audio = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
-    if (g_audio) {
-        SDL_PauseAudioDevice(g_audio, 0);
+    SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    if (fullscreen) { flags |= SDL_WINDOW_FULLSCREEN; }
+#if defined(__APPLE__) && !defined(PS2_SDL_GPU)
+    if (!std::getenv("PS2_SDL_RENDERER")) { flags |= SDL_WINDOW_METAL; }
+#endif
+    g_window = SDL_CreateWindow("ps2-web-recomp", ps2::g_options.widescreen ? 1280 : 960, ps2::g_options.widescreen ? 1280 * 9 / ps2::g_options.wide_units : 720, flags);
+    if (!g_window)
+    {
+        std::fprintf(stderr, "SDL: %s\n", SDL_GetError());
+        SDL_Quit();
+        return false;
+    }
+    const SDL_AudioSpec want{SDL_AUDIO_S16, 2, 48000};
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO))
+    {
+        g_audio = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &want, nullptr, nullptr);
+    }
+    if (g_audio && SDL_ResumeAudioStreamDevice(g_audio))
+    {
         ps2::set_audio_sink(queue_audio);
     }
-    for (int i = 0; i < SDL_NumJoysticks(); ++i)
-        if (SDL_IsGameController(i)) open_pad(i);
-    if (fullscreen) SDL_ShowCursor(SDL_DISABLE);
+    else
+    {
+        std::fprintf(stderr, "SDL audio unavailable: %s\n", SDL_GetError());
+        if (g_audio) { SDL_DestroyAudioStream(g_audio); }
+        g_audio = nullptr;
+    }
+    fill_free_ports();
+    if (fullscreen) { SDL_HideCursor(); }
     return true;
 }
 
 int run_window(const std::function<int()> &emulate) {
     ps2::init_graphics();
     g_gpu_present = attach_gpu();
+    if (const char *aa = std::getenv("PS2_EDGE_AA"); aa && std::atoi(aa) != 0)
+    {
+        if (g_gpu_present)
+        {
+            ps2::set_video_options(ps2::video_options() | 1u);
+            std::fprintf(stderr, "[window] Edge antialiasing enabled\n");
+        }
+        else
+        {
+            std::fprintf(stderr, "[window] Edge antialiasing requires direct GPU presentation\n");
+        }
+    }
     std::fprintf(stderr, "[window] %s\n", g_gpu_present ? "presenting through WebGPU" : "presenting through SDL");
-    if (!g_gpu_present && !create_renderer()) return 1;
+    if (!g_gpu_present && !create_renderer()) { close_window(); return 1; }
     const bool threads = !std::getenv("PS2_ONE_THREAD") && !std::getenv("PS2_TIME") && ps2::g_options.frames_dir.empty();
     if (!threads) {
         ps2::g_options.on_vblank = on_vblank;
-        return emulate();
+        const int result = emulate();
+        close_window();
+        return result;
     }
     ps2::g_options.on_vblank = [] {
         ps2::post_present();
@@ -431,7 +601,7 @@ int run_window(const std::function<int()> &emulate) {
         if (ps2::render_pending(g_gpu_present, g_gpu_present ? none : copy, show_speed, 8.0) == ps2::Rendered::idle) ps2::wait_render_work(4);
     }
     emulation.join();
-    SDL_Quit();
+    close_window();
     std::fflush(nullptr);
     std::_Exit(result);
 }

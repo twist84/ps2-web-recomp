@@ -37,7 +37,11 @@ public:
 
     void tag(const char *name) {
         char text[8] = {};
-        std::strncpy(text, name, sizeof text);
+        // State tags occupy exactly eight bytes, including any zero padding.
+        for (std::size_t i = 0; i < sizeof text && name[i] != '\0'; ++i)
+        {
+            text[i] = name[i];
+        }
         char got[8];
         std::memcpy(got, text, sizeof got);
         bytes(got, sizeof got);

@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <vector>
 
+struct SDL_Window;
+
 namespace ps2::gs::gpu {
 
 enum class Mode { off, mirror, primary };
@@ -15,7 +17,7 @@ struct DisplaySource {
 };
 
 struct SurfaceTarget {
-    enum Kind { X11, Wayland, Canvas, Metal } kind;
+    enum Kind { X11, Wayland, Canvas, Win32, Metal } kind;
     void *display;
     std::uint64_t window;
     void *surface;
@@ -23,6 +25,31 @@ struct SurfaceTarget {
     std::uint32_t width, height;
 };
 
+#ifdef PS2_SDL_GPU
+bool attach_sdl_window(SDL_Window *window);
+void shutdown_sdl_gpu();
+void discard_download();
+// Cumulative measured host API wall time, or -1 when profiling is disabled.
+// Read on the render owner; does not query the GPU or wait for a fence.
+double host_api_ms();
+#ifdef PS2_SDL_GPU_TEST
+bool test_present_mode_policy();
+const char *test_present_mode_name();
+void test_start_cache_near_wrap();
+std::uint32_t test_cache_entries();
+std::uint64_t test_upload_batches();
+bool test_upload_staging_reuse();
+bool test_pre_dispatch_reordering();
+bool test_upload_group_planner();
+bool test_decode_coalescing();
+bool test_scale2x_decode();
+std::uint64_t test_presented_frames();
+bool test_fused_readbacks();
+bool test_uniform_batch_payloads();
+bool test_compact_uniforms_and_data_growth();
+bool test_blit(const DisplaySource &src, std::uint32_t height, std::vector<std::uint32_t> &pixels);
+#endif
+#endif
 Mode mode();
 bool init(Mode m);
 void draw(const State &s, const Vertex *v, int count);

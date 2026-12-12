@@ -4,7 +4,19 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 EMSDK="${EMSDK:-$ROOT/tools/emsdk}"
 EMSDK_VERSION="6.0.11"
 web=1
-[ "${1:-}" = "--native-only" ] && web=0
+backend="${PS2_NATIVE_GS_BACKEND:-wgpu}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --native-only) web=0 ;;
+    --gs-backend) [ $# -ge 2 ] || { echo "--gs-backend needs a value" >&2; exit 2; }; backend="$2"; shift ;;
+    *) echo "unknown option $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+case "$backend" in
+  sdl|wgpu|software) ;;
+  *) echo "invalid native GS backend: $backend (expected sdl, wgpu or software)" >&2; exit 2 ;;
+esac
 
 if [ "$web" = 1 ] && [ ! -f "$EMSDK/emsdk_env.sh" ]; then
   echo "== installing the Emscripten SDK $EMSDK_VERSION into $EMSDK"
@@ -14,12 +26,13 @@ if [ "$web" = 1 ] && [ ! -f "$EMSDK/emsdk_env.sh" ]; then
   "$EMSDK/emsdk" activate "$EMSDK_VERSION"
 fi
 
-if [ ! -f "$ROOT/third_party/wgpu-native/lib/libwgpu_native.a" ]; then
+if [ "$backend" = wgpu ] && [ ! -f "$ROOT/third_party/wgpu-native/lib/libwgpu_native.a" ]; then
   echo "== fetching wgpu-native for the native runner"
   "$ROOT/scripts/fetch_wgpu.sh"
 fi
 
 . "$ROOT/scripts/cxx.sh"
-cmake -S "$ROOT" -B "$ROOT/build/tools" -G Ninja -DCMAKE_BUILD_TYPE=Release "${cxx_flags[@]}" > /dev/null
+# Translation tools do not need a native GPU library.
+cmake -S "$ROOT" -B "$ROOT/build/tools" -G Ninja -DCMAKE_BUILD_TYPE=Release "${cxx_flags[@]}" -DPS2_SDL_GPU=OFF -DPS2_NATIVE_WGPU=OFF > /dev/null
 ninja -C "$ROOT/build/tools" eerecomp vurecomp
 echo "== ready"

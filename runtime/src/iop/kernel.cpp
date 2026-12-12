@@ -431,7 +431,8 @@ std::uint32_t alloc(std::uint32_t size, int mode, std::uint32_t at) {
         if (start + size <= kRamSize) chosen = start;
     }
     if (!chosen) {
-        std::fprintf(stderr, "[iop] out of memory allocating 0x%X\n", size);
+        std::fprintf(stderr, "[iop] out of memory allocating 0x%X (free 0x%X, largest block 0x%X)\n",
+                     size, free_total(), free_max());
         return 0;
     }
     g_used[chosen] = size;
@@ -740,8 +741,16 @@ bool start_module(int id, const std::string &args, std::function<void(int, int)>
     Thread *t = thread(tid);
     t->on_exit = [id, tid, argv_at, done]() {
         const std::uint32_t result = thread(tid)->context.r[2];
-        if (done) done(id, static_cast<int>(result));
+        // The loader owns this one-shot thread. Both exit paths have already
+        // marked it dormant and moved this callback off the thread object.
+        // Release its 16 KiB stack before the next module can start.
+        if (g_current == tid)
+        {
+            g_current = 0;
+        }
+        delete_thread(tid);
         free(argv_at);
+        if (done) done(id, static_cast<int>(result));
         if (g_trace_modules) std::fprintf(stderr, "[iop] module %d started, result %d\n", id, static_cast<std::int32_t>(result));
         if ((result & 3u) == 1u) {
             const Module &m = g_modules[id];
@@ -751,6 +760,74 @@ bool start_module(int id, const std::string &args, std::function<void(int, int)>
     start_thread(tid, static_cast<std::uint32_t>(argv.size()), argv_at);
     return true;
 }
+
+#ifdef PS2_IOP_RUNTIME_TEST
+bool test_runtime_compatibility()
+{
+    using namespace kernel;
+    reset();
+    Cpu c{};
+    unsigned callback_count = 0;
+    std::uint32_t reason = 0;
+    const auto callback = hle_stub([&](Cpu &guest)
+    {
+        ++callback_count;
+        reason = guest.r[4];
+    });
+    const auto invoke = [&](std::uint32_t index, std::uint32_t arg = 0)
+    {
+        c.r[4] = arg;
+        call_hle(c, hle_id_for("cdvdman", index));
+        return c.r[2];
+    };
+    bool ok = invoke(37, callback) == 0 && invoke(13) == 2 &&
+              invoke(5) == 1 && invoke(5) == 0 && invoke(13) == 6 &&
+              invoke(11, 1) == 1;
+    run(usec_to_cycles(399) * kClockDivider);
+    ok = ok && callback_count == 0 && invoke(13) == 6;
+    run(usec_to_cycles(10) * kClockDivider);
+    ok = ok && callback_count == 1 && reason == 5 && invoke(13) == 2 &&
+         invoke(11, 1) == 0;
+    if (!ok)
+    {
+        std::fprintf(stderr, "CDVD standby completion regression failed\n");
+        reset();
+        return false;
+    }
+    invoke(37, 0);
+    reset();
+
+    // Exercise the real module-start lifecycle on both exit paths.
+    const auto normal = hle_stub([](Cpu &guest) { guest.r[2] = 0; });
+    const auto explicit_exit = hle_stub([](Cpu &guest)
+    {
+        guest.r[2] = 0;
+        call_hle(guest, hle_id_for("thbase", 8));
+    });
+    g_modules.emplace(1, Module{1, "return", 0, 0, normal, 0});
+    g_modules.emplace(2, Module{2, "exit", 0, 0, explicit_exit, 0});
+    g_module_paths[1] = "return.irx";
+    g_module_paths[2] = "exit.irx";
+    const auto available = free_total();
+    unsigned completed = 0;
+    for (int i = 0; i < 8 && ok; ++i)
+    {
+        const int id = 1 + (i & 1);
+        ok = start_module(id, "", [&, id](int module, int result)
+        {
+            ok = ok && module == id && result == 0 && free_total() == available;
+            ++completed;
+        });
+        if (!ok) break;
+        run(usec_to_cycles(1000) * kClockDivider);
+        ok = ok && completed == static_cast<unsigned>(i + 1) &&
+             free_total() == available && g_threads.empty();
+    }
+    if (!ok) std::fprintf(stderr, "IOP module-start stack reclamation regression failed\n");
+    reset();
+    return ok;
+}
+#endif
 
 void set_trace(bool modules_on, bool hle_on) {
     kernel::g_trace_modules = modules_on;
