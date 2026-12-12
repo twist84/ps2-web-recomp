@@ -73,21 +73,48 @@ target_compile_options(ps2runtime PRIVATE -Wall -Wextra)
 
 set(PS2_WGPU_DIR "${CMAKE_SOURCE_DIR}/third_party/wgpu-native" CACHE PATH "wgpu-native release folder")
 option(PS2_SDL_GPU "Use SDL_GPU's native WebGPU driver for GS compute" OFF)
+option(PS2_NATIVE_WGPU "Allow the legacy native wgpu-native backend" ON)
 if(PS2_SDL_GPU)
     if(EMSCRIPTEN)
         message(FATAL_ERROR "PS2_SDL_GPU is native only")
     endif()
     find_package(SDL3 CONFIG REQUIRED)
+    include(CheckCXXSourceCompiles)
+    # Probe the imported target's headers, not a version number: stable SDL3
+    # releases can lack the experimental WGSL API.
+    set(CMAKE_REQUIRED_LIBRARIES SDL3::SDL3)
+    unset(PS2_SDL_HAS_WGSL CACHE)
+    check_cxx_source_compiles("
+        #include <SDL3/SDL.h>
+        int main() {
+            SDL_GPUShaderFormat format = SDL_GPU_SHADERFORMAT_WGSL;
+            return format == 0;
+        }" PS2_SDL_HAS_WGSL)
+    unset(CMAKE_REQUIRED_LIBRARIES)
+    if(NOT PS2_SDL_HAS_WGSL)
+        message(FATAL_ERROR "PS2_SDL_GPU requires SDL3 with WGSL support and an enabled WebGPU driver (see README)")
+    endif()
+    message(STATUS "GS backend: SDL_GPU WebGPU (driver checked at runtime)")
+elseif(EMSCRIPTEN)
+    message(STATUS "GS backend: Emscripten WebGPU")
+elseif(PS2_NATIVE_WGPU AND EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
+    message(STATUS "GS backend: legacy wgpu-native")
+else()
+    message(STATUS "GS backend: software")
 endif()
-if(PS2_SDL_GPU OR EMSCRIPTEN OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
+if(PS2_SDL_GPU OR EMSCRIPTEN OR (PS2_NATIVE_WGPU AND EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a"))
+    # A backend switch must regenerate bindings and the parameter layout,
+    # even with build tools that do not track custom-command arguments.
+    set(PS2_SHADER_CONFIG "${CMAKE_BINARY_DIR}/gs_shader_config.txt")
+    file(CONFIGURE OUTPUT "${PS2_SHADER_CONFIG}" CONTENT "SDL_GPU=@PS2_SDL_GPU@\n" @ONLY)
     set(PS2_GS_WGSL "${CMAKE_BINARY_DIR}/gs_wgsl.cpp")
     add_custom_command(OUTPUT "${PS2_GS_WGSL}"
         COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/runtime/src/gs/gpu/gs.wgsl -DOUT=${PS2_GS_WGSL} -DSDL_GPU=${PS2_SDL_GPU} -DNAME=kGsShader -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
-        DEPENDS runtime/src/gs/gpu/gs.wgsl cmake/embed.cmake)
+        DEPENDS runtime/src/gs/gpu/gs.wgsl cmake/embed.cmake "${PS2_SHADER_CONFIG}")
     set(PS2_BLIT_WGSL "${CMAKE_BINARY_DIR}/blit_wgsl.cpp")
     add_custom_command(OUTPUT "${PS2_BLIT_WGSL}"
         COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/runtime/src/gs/gpu/blit.wgsl -DOUT=${PS2_BLIT_WGSL} -DSDL_GPU=${PS2_SDL_GPU} -DNAME=kBlitShader -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
-        DEPENDS runtime/src/gs/gpu/blit.wgsl cmake/embed.cmake)
+        DEPENDS runtime/src/gs/gpu/blit.wgsl cmake/embed.cmake "${PS2_SHADER_CONFIG}")
     target_sources(ps2runtime PRIVATE runtime/src/gs/gpu/gpu.cpp "${PS2_GS_WGSL}" "${PS2_BLIT_WGSL}")
     target_compile_definitions(ps2runtime PUBLIC PS2_GPU)
     if(PS2_SDL_GPU)

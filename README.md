@@ -52,7 +52,7 @@ Along the way it also needed a boot path like the BIOS gives, a module loaded fr
 
 ## Port a game of your own
 
-You need git, CMake, Ninja, a C++20 compiler (clang is preferred and picked up automatically), Python 3, and 7-Zip if your disc image is in a `.7z`. Everything has been run on Linux on x86-64, and the scripts also build on macOS on Apple silicon, where the scripts need a newer bash than the system 3.2 (`brew install bash cmake ninja sevenzip`) and the native runner links wgpu-native against Metal. The first run installs the Emscripten SDK into `tools/emsdk`, or uses the one `EMSDK` points to, and downloads wgpu-native for the native runner. With `--native-only` the script skips the browser build and never installs the SDK; the native window then needs the SDL3 development files (3.2 or newer). Expect about 300 MB of disk space per game for the generated code and the builds; an ISO is linked, not copied, while an archive or a BIN is unpacked into `games/<name>/disc.iso`.
+You need git, CMake, Ninja, a C++20 compiler (clang is preferred and picked up automatically), Python 3, and 7-Zip if your disc image is in a `.7z`. Everything has been run on Linux on x86-64, and the scripts also build on macOS on Apple silicon, where the scripts need a newer bash than the system 3.2 (`brew install bash cmake ninja sevenzip`) and the native runner links wgpu-native against Metal. The first run installs the Emscripten SDK into `tools/emsdk`, or uses the one `EMSDK` points to, and downloads wgpu-native only when the legacy native backend is selected. With `--native-only` the script skips the browser build and never installs the SDK; the native window then needs the SDL3 development files (3.2 or newer). Expect about 300 MB of disk space per game for the generated code and the builds; an ISO is linked, not copied, while an archive or a BIN is unpacked into `games/<name>/disc.iso`.
 
 ```bash
 git clone https://github.com/snuri00/ps2-web-recomp.git
@@ -97,10 +97,16 @@ build/native-mygame/ps2run games/mygame/disc/SLUS_123.45 --disc games/mygame/dis
 
 The default native GPU path uses wgpu-native. To try SDL_GPU compute, use SDL3 with WGSL support (development revision `b08d543` has the API). Build SDL with `-DSDL_WEBGPU=ON` and the Dawn CMake package available. Check that SDL configuration actually enables WebGPU. The standard SDL3 3.2 headers lack WGSL support.
 
-After generating the game, configure a separate build directory with your SDL installation prefix.
+The normal porting workflow can now select SDL_GPU without downloading or linking wgpu-native. Point CMake at a WGSL-enabled SDL installation, then select the native GS backend:
+```bash
+CMAKE_PREFIX_PATH=/path/to/sdl scripts/port.sh mygame "My Game.iso" --native-only --gs-backend sdl
+```
+Use `--gs-backend software` for a native build with no WebGPU dependency, or `--gs-backend wgpu` for the existing direct backend. `PS2_NATIVE_GS_BACKEND` supplies the default selection; absent an override the legacy backend remains the default until SDL_GPU qualification. The selection applies to exploring runs and the final native build, including when reusing an existing build directory. A combined native/browser port still uses direct Emscripten WebGPU on the browser side. SDL_GPU requires SDL's WebGPU driver, not merely the WGSL headers; the driver is checked at runtime.
+
+For a manual build after generating the game, configure a separate build directory with your SDL installation prefix.
 
 ```bash
-cmake -S . -B build/sdl-gpu-mygame -G Ninja -DPS2_GENERATED="$PWD/generated/mygame" -DPS2_SDL_GPU=ON -DCMAKE_PREFIX_PATH=/path/to/sdl -DPS2_BUILD_TESTS=ON
+cmake -S . -B build/sdl-gpu-mygame -G Ninja -DPS2_GENERATED="$PWD/generated/mygame" -DPS2_SDL_GPU=ON -DPS2_NATIVE_WGPU=OFF -DCMAKE_PREFIX_PATH=/path/to/sdl -DPS2_BUILD_TESTS=ON
 cmake --build build/sdl-gpu-mygame --target ps2run sdl_gpu_test
 ctest --test-dir build/sdl-gpu-mygame -R '^sdl_gpu' -V
 ```

@@ -15,6 +15,15 @@ Each script accepts `--recompiler /path/to/eerecomp` to check another build.
 The fallthrough test also uses `clang++` or `g++` from `PATH` to check that the
 generated C++ compiles.
 
+## Native backend selection
+
+Configure native SDL_GPU with `-DPS2_SDL_GPU=ON -DPS2_NATIVE_WGPU=OFF` and
+an SDL installation that includes WGSL support. This configuration needs no
+wgpu-native archive. Configure with both options OFF to verify the software-only
+build even when a wgpu-native archive is present. The normal porting workflow
+accepts `--gs-backend sdl|wgpu|software` and reconfigures an existing native
+build on a selection change.
+
 ## Native SDL_GPU tests
 
 Build `sdl_gpu_test` with `PS2_BUILD_TESTS=ON` and `PS2_SDL_GPU=ON` using SDL

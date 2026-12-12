@@ -20,6 +20,8 @@ options:
   --rounds N         exploring runs at most (default 8)
   --no-explore       translate and build without running the game
   --native-only      skip the browser build and the Emscripten SDK it needs
+  --gs-backend NAME  native GS backend: sdl (SDL_GPU WebGPU), wgpu (legacy),
+                     or software; defaults to PS2_NATIVE_GS_BACKEND or wgpu
   --quick            compile the native runner's game code with -O1: it builds
                      in about two thirds of the time and runs about a sixth
                      slower, for work on a port rather than for playing
@@ -39,6 +41,7 @@ EOF
 [ $# -ge 2 ] || { usage; exit 2; }
 name="$1"; source_path="$2"; shift 2
 frames=3600; rounds=8; explore=1; web=1; presses=(); pnach=(); state=""; game_flags=""
+backend="${PS2_NATIVE_GS_BACKEND:-wgpu}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --frames) frames="$2"; shift ;;
@@ -46,6 +49,7 @@ while [ $# -gt 0 ]; do
     --rounds) rounds="$2"; shift ;;
     --no-explore) explore=0 ;;
     --native-only) web=0 ;;
+    --gs-backend) [ $# -ge 2 ] || { echo "--gs-backend needs a value" >&2; exit 2; }; backend="$2"; shift ;;
     --quick) game_flags="-O1" ;;
     --pnach) pnach+=("$(realpath "$2")"); shift ;;
     --pnach-section) pnach=(--section "$2" "${pnach[@]}"); shift ;;
@@ -55,6 +59,12 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+case "$backend" in
+  sdl) sdl_gpu=ON; native_wgpu=OFF ;;
+  wgpu) sdl_gpu=OFF; native_wgpu=ON ;;
+  software) sdl_gpu=OFF; native_wgpu=OFF ;;
+  *) echo "invalid native GS backend: $backend (expected sdl, wgpu or software)" >&2; exit 2 ;;
+esac
 if [ ${#presses[@]} -eq 0 ]; then
   presses=(--press 300:start)
   for ((f = 600; f < frames; f += 300)); do presses+=(--press "$f:cross"); done
@@ -65,9 +75,13 @@ generated="$ROOT/generated/$name"
 native="$ROOT/build/native-$name"
 tools="$ROOT/build/tools"
 export EMSDK="${EMSDK:-$ROOT/tools/emsdk}"
-setup=()
-[ "$web" = 1 ] || setup=(--native-only)
-if { [ "$web" = 1 ] && [ ! -f "$EMSDK/emsdk_env.sh" ]; } || [ ! -x "$tools/eerecomp" ] || [ ! -x "$tools/vurecomp" ]; then "$here/setup.sh" "${setup[@]}"; fi
+setup=(--gs-backend "$backend")
+[ "$web" = 1 ] || setup+=(--native-only)
+if { [ "$web" = 1 ] && [ ! -f "$EMSDK/emsdk_env.sh" ]; } || [ ! -x "$tools/eerecomp" ] || [ ! -x "$tools/vurecomp" ]; then
+  "$here/setup.sh" "${setup[@]}"
+elif [ "$backend" = wgpu ] && [ ! -f "$ROOT/third_party/wgpu-native/lib/libwgpu_native.a" ]; then
+  "$here/fetch_wgpu.sh"
+fi
 mkdir -p "$game/disc" "$game/vu1" "$game/shots" "$generated"
 
 echo "== [1/6] disc"
@@ -146,11 +160,14 @@ touch "$game/entries.txt"
 translate
 
 build_native() {
+  local gpu_flags=(-DPS2_SDL_GPU="$sdl_gpu" -DPS2_NATIVE_WGPU="$native_wgpu")
   if [ ! -f "$native/build.ninja" ]; then
     . "$here/cxx.sh"
-    cmake -S "$ROOT" -B "$native" -G Ninja -DCMAKE_BUILD_TYPE=Release "${cxx_flags[@]}" -DPS2_GENERATED="$generated" -DPS2_GAME_FLAGS="$game_flags" > /dev/null
-  elif [ "$(sed -n 's/^PS2_GAME_FLAGS:STRING=//p' "$native/CMakeCache.txt")" != "$game_flags" ]; then
-    cmake -S "$ROOT" -B "$native" -DPS2_GAME_FLAGS="$game_flags" > /dev/null
+    cmake -S "$ROOT" -B "$native" -G Ninja -DCMAKE_BUILD_TYPE=Release "${cxx_flags[@]}" "${gpu_flags[@]}" -DPS2_GENERATED="$generated" -DPS2_GAME_FLAGS="$game_flags" > /dev/null
+  elif [ "$(sed -n 's/^PS2_GAME_FLAGS:STRING=//p' "$native/CMakeCache.txt")" != "$game_flags" ] ||
+       [ "$(sed -n 's/^PS2_SDL_GPU:BOOL=//p' "$native/CMakeCache.txt")" != "$sdl_gpu" ] ||
+       [ "$(sed -n 's/^PS2_NATIVE_WGPU:BOOL=//p' "$native/CMakeCache.txt")" != "$native_wgpu" ]; then
+    cmake -S "$ROOT" -B "$native" "${gpu_flags[@]}" -DPS2_GAME_FLAGS="$game_flags" > /dev/null
   fi
   ninja -C "$native" ps2run > "$native/ninja.log" 2>&1 || { tail -30 "$native/ninja.log"; exit 1; }
 }
