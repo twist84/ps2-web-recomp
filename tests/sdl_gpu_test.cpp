@@ -208,6 +208,11 @@ static int run_tests(int argc)
         return 1;
     }
 
+    if (!gpu::test_upload_group_planner())
+    {
+        std::fprintf(stderr, "GPU upload group planner regression failed\n");
+        return 1;
+    }
     if (!gpu::test_decode_coalescing())
     {
         std::fprintf(stderr, "SDL_GPU decode coalescing parity failed\n");

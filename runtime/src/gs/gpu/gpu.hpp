@@ -39,6 +39,7 @@ void test_start_cache_near_wrap();
 std::uint32_t test_cache_entries();
 std::uint64_t test_upload_batches();
 bool test_upload_staging_reuse();
+bool test_upload_group_planner();
 bool test_decode_coalescing();
 bool test_scale2x_decode();
 std::uint64_t test_presented_frames();

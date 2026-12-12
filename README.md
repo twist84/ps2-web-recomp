@@ -160,6 +160,17 @@ progressive, NTSC and PAL height calculations. `PS2_REQUIRE_SDL_GPU=1`
 rejects failed requested SDL_GPU initialization instead of silently falling
 back to software GS.
 
+### Upload hazard grouping (P2)
+
+The shared upload planner skips pairwise comparisons when the next fragment
+is outside the aggregate destination range, or when earlier fragments belong
+to the same contiguous image. Potential overlaps still use the original
+exact predicate, and CLUT boundaries remain unchanged. Native/browser
+fixtures compare group endpoints against the old planner over 32,768 mixed
+records and two 4,096-fragment worst cases. Each worst case removes
+8,386,560 redundant pairwise comparisons; actual workload gains depend on
+fragmentation.
+
 ### SDL_GPU decode batching (P1)
 
 Consecutive equal-sized texture decode jobs with disjoint decoded-arena

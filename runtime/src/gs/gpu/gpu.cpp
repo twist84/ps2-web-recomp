@@ -883,18 +883,55 @@ bool batch_conflict(const Range &r, bool clut) {
     return false;
 }
 
+// The exact pairwise predicate still decides every possible conflict.
+// A disjoint aggregate range or a contiguous suffix of the same image
+// cannot contain a conflict, so neither requires a pairwise scan.
+template<bool Measure = false>
+std::size_t pre_group_end(const std::vector<PreOp> &ops, std::size_t first,
+                          std::uint64_t *checks = nullptr)
+{
+    const bool clut = ops[first].clut;
+    std::size_t next = first + 1, suffix = first;
+    Range combined = ops[first].range;
+    for (; next < ops.size() && ops[next].clut == clut; ++next)
+    {
+        if (clut)
+        {
+            continue;
+        }
+        const auto &op = ops[next];
+        const bool same_image = op.image && op.image == ops[next - 1].image;
+        if (combined.overlaps(op.range.lo, op.range.hi))
+        {
+            const auto limit = same_image ? suffix : next;
+            bool overlap = false;
+            for (std::size_t k = first; k < limit && !overlap; ++k)
+            {
+                if constexpr (Measure)
+                {
+                    ++*checks;
+                }
+                overlap = uploads_overlap(ops[k], op);
+            }
+            if (overlap)
+            {
+                break;
+            }
+        }
+        if (!same_image)
+        {
+            suffix = next;
+        }
+        combined.add(op.range.lo, op.range.hi);
+    }
+    return next;
+}
+
 void emit_pre() {
     std::size_t i = 0;
     while (i < g_pre.size()) {
         const bool clut = g_pre[i].clut;
-        std::size_t j = i + 1;
-        while (j < g_pre.size() && g_pre[j].clut == clut) {
-            bool overlap = false;
-            if (!clut)
-                for (std::size_t k = i; k < j && !overlap; ++k) overlap = uploads_overlap(g_pre[k], g_pre[j]);
-            if (overlap) break;
-            ++j;
-        }
+        const std::size_t j = pre_group_end(g_pre, i);
         const std::uint32_t count = static_cast<std::uint32_t>(j - i);
         std::uint32_t *records = g_arena.grow(count * 12u);
         const std::uint32_t offset = static_cast<std::uint32_t>(records - g_arena.data());
@@ -2150,6 +2187,95 @@ bool test_upload_staging_reuse()
 std::uint64_t test_presented_frames()
 {
     return g_presented_frames;
+}
+
+bool test_upload_group_planner()
+{
+    const auto baseline = [](const std::vector<PreOp> &ops, std::size_t first, std::uint64_t &checks)
+    {
+        const bool clut = ops[first].clut;
+        std::size_t next = first + 1;
+        for (; next < ops.size() && ops[next].clut == clut; ++next)
+        {
+            bool overlap = false;
+            if (!clut)
+            {
+                for (std::size_t k = first; k < next && !overlap; ++k)
+                {
+                    ++checks;
+                    overlap = uploads_overlap(ops[k], ops[next]);
+                }
+            }
+            if (overlap) break;
+        }
+        return next;
+    };
+    const auto compare = [&](const std::vector<PreOp> &ops, std::uint64_t &old_checks, std::uint64_t &new_checks)
+    {
+        for (std::size_t i = 0; i < ops.size();)
+        {
+            const auto expected = baseline(ops, i, old_checks);
+            const auto actual = pre_group_end<true>(ops, i, &new_checks);
+            if (actual != expected) return false;
+            i = actual;
+        }
+        return true;
+    };
+
+    // One image split across thousands of GIF fragments: the old path
+    // compares every pair despite the same-image exemption.
+    std::vector<PreOp> fragments(4096);
+    for (auto &op : fragments)
+    {
+        op.image = 1;
+        op.range = {0, 8192};
+    }
+    std::uint64_t old_checks = 0, new_checks = 0;
+    if (!compare(fragments, old_checks, new_checks) ||
+        old_checks != 4096ull * 4095 / 2 || new_checks != 0)
+    {
+        return false;
+    }
+
+    // Disjoint address ranges must also avoid the quadratic scan.
+    for (std::size_t i = 0; i < fragments.size(); ++i)
+    {
+        fragments[i].image = 0;
+        fragments[i].range = {i * 256, (i + 1) * 256};
+    }
+    if (!compare(fragments, old_checks, new_checks) || new_checks != 0)
+    {
+        return false;
+    }
+
+    // Differentially exercise mixed image IDs, aliased formats, rectangles,
+    // CLUT boundaries and non-monotonic ranges.
+    std::uint32_t random = 0x8f321b59u;
+    const auto next = [&]()
+    {
+        random = random * 1664525u + 1013904223u;
+        return random >> 8;
+    };
+    for (unsigned trial = 0; trial < 256; ++trial)
+    {
+        std::vector<PreOp> ops(128);
+        for (auto &op : ops)
+        {
+            op.clut = next() % 13 == 0;
+            op.image = next() % 7;
+            const auto lo = std::uint64_t(next() % 64) * 256;
+            op.range = {lo, lo + 256 * (1 + next() % 8)};
+            op.rec[0] = next() % 4;
+            op.rec[1] = next() % 2 + 1;
+            op.rec[2] = next() % 2;
+            op.x0 = next() % 64;
+            op.y0 = next() % 64;
+            op.x1 = op.x0 + next() % 16;
+            op.y1 = op.y0 + next() % 16;
+        }
+        if (!compare(ops, old_checks, new_checks)) return false;
+    }
+    return new_checks <= old_checks;
 }
 
 bool test_decode_coalescing()
