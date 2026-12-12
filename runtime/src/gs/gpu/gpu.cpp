@@ -81,6 +81,7 @@ std::uint32_t g_decoded_used = 0;
 bool g_rendered[512] = {};
 bool g_decode = true;
 bool g_texture_upscale = false;
+bool g_sprite_clamp = false;
 std::uint64_t g_params_size = 0, g_data_size = 0;
 WGPUBindGroupLayout g_layout = nullptr;
 WGPUPipelineLayout g_pipeline_layout = nullptr;
@@ -1156,6 +1157,10 @@ std::uint32_t make_setup(const State &st, std::uint64_t attr, std::uint32_t *w) 
     if ((c.tex0 >> 34) & 1u) flags |= 8192u;
     if ((c.tex1 >> 5) & 1u) flags |= 16384u;
     if ((st.texa >> 15) & 1u) flags |= 32768u;
+    if (g_sprite_clamp && (attr & 7u) == 6u && (flags & 2u))
+    {
+        flags |= 65536u;
+    }
     const std::uint32_t zpsm = 0x30u | (static_cast<std::uint32_t>(c.zbuf >> 24) & 0xFu);
     w[0] = flags;
     w[1] = (static_cast<std::uint32_t>(c.frame) & 0x1FFu) * 32u;
@@ -1355,6 +1360,12 @@ bool init(Mode m) {
         }
     }
     std::fprintf(stderr, "[gpu] texture upscale=%u (Scale2x)\n", g_texture_upscale ? 2u : 0u);
+    const char* sprite_clamp = std::getenv("PS2_SPRITE_CLAMP");
+    g_sprite_clamp = sprite_clamp && std::strcmp(sprite_clamp, "1") == 0;
+    if (g_sprite_clamp)
+    {
+        std::fprintf(stderr, "[gpu] sprite UV clamp enabled at %ux\n", g_scale);
+    }
     g_copy_words = (1u << 20) * g_scale * g_scale;
     g_tiles_per_row = (2048 * static_cast<int>(g_scale) + 15) / 16;
     g_tile_count.assign(static_cast<std::size_t>(g_tiles_per_row) * g_tiles_per_row, 0);

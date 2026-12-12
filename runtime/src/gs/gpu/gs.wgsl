@@ -459,6 +459,7 @@ const F_FBA: u32 = 4096u;
 const F_TCC: u32 = 8192u;
 const F_BILINEAR: u32 = 16384u;
 const F_AEM: u32 = 32768u;
+const F_SPRITE_CLAMP: u32 = 65536u;
 
 fn load_setup(at: u32) -> Setup {
     var s: Setup;
@@ -986,6 +987,17 @@ fn edge_in(w: f32, inclusive: u32) -> bool {
     return w > 0.0 || (w == 0.0 && inclusive != 0u);
 }
 
+// Keep the filter footprint inside one sprite's atlas rectangle. Coordinates
+// are in source texels, even when the decoded texture is doubled.
+fn sprite_axis(value: f32, a: f32, b: f32, size: f32) -> f32 {
+    let lo = min(a, b);
+    let hi = max(a, b);
+    if (lo < 0.0 || hi > size || hi - lo < 1.0) {
+        return value;
+    }
+    return clamp(value, floor(lo) + 0.5, ceil(hi) - 0.5);
+}
+
 fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
     let kind = data[p + 1u];
     var at: Attr;
@@ -1058,6 +1070,15 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
             }
             let c = vertex_attr(p, 1u);
             at = Attr(c.x, c.y, c.z, c.w, a.x + (b.x - a.x) * tx, a.y + (b.y - a.y) * ty, b.z, b.w, data[p + 24u]);
+            if (has(s, F_SPRITE_CLAMP)) {
+                let size = vec2<f32>(f32(1u << s.tw), f32(1u << s.th));
+                let q = select(b.z, 1.0, b.z == 0.0);
+                let units = select(vec2<f32>(q) / size, vec2<f32>(16.0), has(s, F_FST));
+                let start = a.xy / units;
+                let end = b.xy / units;
+                at.s = sprite_axis(at.s / units.x, start.x, end.x, size.x) * units.x;
+                at.t = sprite_axis(at.t / units.y, start.y, end.y, size.y) * units.y;
+            }
         }
         case 2u {
             let x0 = fat(p + 4u);
