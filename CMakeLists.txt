@@ -45,7 +45,7 @@ if(NOT EMSCRIPTEN)
             "PS2_SOURCE_DIR=\"${PS2_SOURCE_DIR_NORMALIZED}\""
             "PS2_CMAKE_PATH=\"${CMAKE_COMMAND}\""
             "PS2_BUILD_TOOL=\"${CMAKE_MAKE_PROGRAM}\"")
-        target_link_libraries(ps2launcher PRIVATE user32 gdi32 comdlg32 shell32)
+        target_link_libraries(ps2launcher PRIVATE user32 gdi32 comdlg32 shell32 ole32 uuid)
     endif()
 
     add_executable(eerecomp

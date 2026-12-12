@@ -3,7 +3,10 @@
 #include <windows.h>
 #include <commdlg.h>
 #include <shellapi.h>
+#include <objbase.h>
+#include <shobjidl.h>
 
+#include "game_move.hpp"
 #include "patches.hpp"
 
 #include <algorithm>
@@ -12,6 +15,7 @@
 #include <cwchar>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -26,7 +30,7 @@ const fs::path recent = preferences / "last-game.txt";
 constexpr COLORREF background = RGB(15, 19, 29), panel = RGB(24, 30, 44), field = RGB(35, 43, 61);
 constexpr COLORREF ink = RGB(241, 245, 255), muted = RGB(162, 178, 204), mint = RGB(98, 235, 204);
 constexpr int width = 940, height = 624;
-enum e_page { library, add_game, settings, graphics, patch_page };
+enum e_page { library, add_game, settings, graphics, patch_page, rename_page };
 enum e_id
 {
     home = 100, add, setup, options, games, play, web, rebuild, folder, patches, fullscreen,
@@ -34,7 +38,8 @@ enum e_id
     profile_path, profile_pick, profile_section, profile_apply, profile_play, profile_clear,
     llvm_path, llvm_pick, install, install_web,
     render_scale, texture_scale, sprite_clamp, defaults, save_options, save_play,
-    log_view, log_open, stop, last
+    new_name, confirm_name, cancel_name,
+    log_view, log_open, stop, last, rename_game, move_game
 };
 
 HWND window_handle;
@@ -47,7 +52,7 @@ std::wstring selected, status = L"Ready", compiled;
 std::wstring active_patch;
 strings queue_next;
 HANDLE process_handle = nullptr, log_handle = INVALID_HANDLE_VALUE;
-bool serving = false, failed = false;
+bool moving = false, serving = false, failed = false;
 int dpi = 96;
 int px(int value) { return MulDiv(value, dpi, 96); }
 
@@ -105,7 +110,7 @@ void draw_item(const DRAWITEMSTRUCT& item)
     const int id = static_cast<int>(item.CtlID);
     const bool list = id == games;
     const bool active = list ? (item.itemState & ODS_SELECTED) != 0 :
-        ((page != patch_page && id == home + static_cast<int>(page)) || id == save_play || id == profile_play || id == play || id == import_game || id == install);
+        ((page <= graphics && id == home + static_cast<int>(page)) || id == save_play || id == profile_play || id == play || id == import_game || id == install);
     const bool disabled = (item.itemState & ODS_DISABLED) != 0;
     HDC dc = item.hDC;
     RECT r = item.rcItem;
@@ -159,7 +164,14 @@ void paint(HDC dc)
         label(dc, selected.empty() ? L"Add your first game" : selected, 295, 140, 380, 56, title, ink);
         label(dc, selected.empty() ? L"Choose Add game to import a disc image." : compiled,
               297, 211, 380, 28, normal, muted);
-        label(dc, L"Double-click a game to play", 27, 365, 239, 24, small_font, muted);
+        label(dc, L"Right-click for game actions", 27, 365, 239, 24, small_font, muted);
+    }
+    else if (page == rename_page)
+    {
+        label(dc, L"Rename    /    " + selected, 26, 78, 885, 46, title, ink);
+        label(dc, L"New game ID", 27, 149, 160, 30, bold, ink);
+        label(dc, L"Renames the game folder, generated code folder and memory card. The next play may rebuild.",
+              27, 201, 885, 34, normal, muted);
     }
     else if (page == add_game)
     {
@@ -208,13 +220,14 @@ void refresh()
         const bool visible = id <= options || (page == graphics && id >= render_scale && id <= save_play) || (page == library && id >= games && id <= fullscreen) ||
             (page == add_game && id >= game_name && id <= import_game) ||
             (page == patch_page && id >= profile_path && id <= profile_clear) ||
+            (page == rename_page && id >= new_name && id <= cancel_name) ||
             (page == settings && id >= llvm_path && id <= install_web) ||
             id == log_view || id == log_open || (id == stop && serving);
         ShowWindow(controls[id], visible ? SW_SHOW : SW_HIDE);
         const bool needs_game = id == options || (id >= play && id <= fullscreen);
         const bool enabled = id == log_open ? !log_path.empty() :
             id >= log_view || (!process_handle && (!needs_game || !selected.empty()));
-        EnableWindow(controls[id], enabled);
+        EnableWindow(controls[id], enabled && !moving);
         InvalidateRect(controls[id], nullptr, TRUE);
     }
     InvalidateRect(window_handle, nullptr, FALSE);
@@ -255,8 +268,12 @@ void load_library()
     SendMessageW(list, LB_RESETCONTENT, 0, 0);
     for (const auto& entry : fs::directory_iterator(root / "games", ec))
     {
-        if (!entry.is_directory()) continue;
+        if (!entry.is_directory(ec)) continue;
         const auto name = entry.path().filename().wstring();
+        if (name.ends_with(L".moving-link") || name.ends_with(L".previous-link") || name.ends_with(L".moving-data"))
+        {
+            continue;
+        }
         SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name.c_str()));
     }
     const auto index = SendMessageW(list, LB_FINDSTRINGEXACT, static_cast<WPARAM>(-1),
@@ -609,8 +626,126 @@ void show_patches()
     refresh();
 }
 
+std::future<std::wstring> transfer;
+
+void choose_destination()
+{
+    IFileOpenDialog* picker{};
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&picker))))
+    {
+        return error(L"Could not open the folder picker.");
+    }
+    picker->SetTitle(L"Choose a parent folder for the game");
+    IShellItem* item{};
+    PWSTR path{};
+    if (SUCCEEDED(picker->SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)) &&
+        SUCCEEDED(picker->Show(window_handle)) && SUCCEEDED(picker->GetResult(&item)))
+    {
+        item->GetDisplayName(SIGDN_FILESYSPATH, &path);
+        item->Release();
+    }
+    picker->Release();
+    if (!path)
+    {
+        return;
+    }
+    const fs::path parent(path);
+    CoTaskMemFree(path);
+    const auto link = root / "games" / selected;
+    const auto prompt = L"Move the disc, saves, patches and recordings to\n" + (parent / selected).wstring() +
+        L"?\n\nGenerated code and builds stay here. Close any other programs using this game first.";
+    if (MessageBoxW(window_handle, prompt.c_str(), L"Move game", MB_OKCANCEL | MB_ICONQUESTION) != IDOK)
+    {
+        return;
+    }
+    if (!SetTimer(window_handle, 2, 150, nullptr))
+    {
+        return error(L"Cannot start the move timer.");
+    }
+    try
+    {
+        transfer = std::async(std::launch::async, game_storage::relocate, link, parent);
+        moving = true;
+        failed = false;
+        status = L"Moving " + selected + L" to " + parent.wstring();
+        refresh();
+    }
+    catch (const std::exception&)
+    {
+        KillTimer(window_handle, 2);
+        error(L"Could not start the move.");
+    }
+}
+
+void finish_move()
+{
+    if (!moving || transfer.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+    {
+        return;
+    }
+    KillTimer(window_handle, 2);
+    moving = false;
+    std::wstring message;
+    try
+    {
+        message = transfer.get();
+    }
+    catch (const std::exception& ex)
+    {
+        message = from_utf8(ex.what());
+    }
+    failed = !message.empty();
+    status = failed ? L"Check game location" : L"Moved " + selected;
+    load_library();
+    if (failed)
+    {
+        MessageBoxW(window_handle, message.c_str(), L"Move game", MB_ICONWARNING);
+    }
+}
+
+bool valid_id(const std::wstring& id)
+{
+    return !id.empty() && id.find_first_not_of(L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") == std::wstring::npos;
+}
+
+void save_name()
+{
+    const auto id = value(new_name);
+    if (!valid_id(id))
+    {
+        return error(L"Use letters, numbers, underscores and hyphens only.");
+    }
+    if (id != selected)
+    {
+        try
+        {
+            const auto problem = game_storage::rename_game(root, selected, id);
+            if (!problem.empty())
+            {
+                MessageBoxW(window_handle, problem.c_str(), L"Rename game", MB_ICONWARNING);
+                return;
+            }
+        }
+        catch (const std::exception& ex)
+        {
+            return error(from_utf8(ex.what()));
+        }
+        selected = id;
+        std::ofstream(recent) << fs::path(id).string();
+    }
+    failed = false;
+    status = L"Ready";
+    page = library;
+    load_library();
+    SetFocus(controls[games]);
+}
+
 void action(int id)
 {
+    if (moving)
+    {
+        return;
+    }
     if (id == log_open)
     {
         if (!log_path.empty()) ShellExecuteW(window_handle, L"open", L"notepad.exe", quote(log_path.wstring()).c_str(), nullptr, SW_SHOW);
@@ -623,6 +758,23 @@ void action(int id)
     }
     switch (id)
     {
+    case rename_game:
+        page = rename_page;
+        set(new_name, selected);
+        refresh();
+        SetFocus(controls[new_name]);
+        SendMessageW(controls[new_name], EM_SETSEL, 0, -1);
+        break;
+    case confirm_name:
+        save_name();
+        break;
+    case move_game:
+        choose_destination();
+        break;
+    case cancel_name:
+        failed = false;
+        status = L"Ready";
+        [[fallthrough]];
     case home:
         page = library;
         load_library();
@@ -702,7 +854,7 @@ void action(int id)
     case import_game:
     {
         const auto name = value(game_name);
-        if (name.empty() || name.find_first_not_of(L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") != std::wstring::npos)
+        if (!valid_id(name))
             return error(L"Choose a valid profile name.");
         if (value(image_path).empty()) return error(L"Choose a disc image first.");
         if (fs::exists(root / "games" / name / "boot.txt") &&
@@ -740,6 +892,65 @@ void action(int id)
     case folder:
         ShellExecuteW(window_handle, L"open", (root / "games" / selected).c_str(), nullptr, nullptr, SW_SHOW);
         break;
+    }
+}
+
+void game_menu(LPARAM coordinates)
+{
+    if (page != library || moving || process_handle)
+    {
+        return;
+    }
+    const HWND list_handle = controls[games];
+    POINT point{static_cast<short>(LOWORD(coordinates)), static_cast<short>(HIWORD(coordinates))};
+    RECT row{};
+    if (point.x == -1 && point.y == -1)
+    {
+        const auto index = SendMessageW(list_handle, LB_GETCURSEL, 0, 0);
+        if (index == LB_ERR || SendMessageW(list_handle, LB_GETITEMRECT, index, reinterpret_cast<LPARAM>(&row)) == LB_ERR)
+        {
+            return;
+        }
+        point = {row.left + px(18), row.bottom};
+        ClientToScreen(list_handle, &point);
+    }
+    else
+    {
+        POINT client = point;
+        ScreenToClient(list_handle, &client);
+        const auto hit = SendMessageW(list_handle, LB_ITEMFROMPOINT, 0, MAKELPARAM(client.x, client.y));
+        if (HIWORD(hit) || SendMessageW(list_handle, LB_GETITEMRECT, LOWORD(hit), reinterpret_cast<LPARAM>(&row)) == LB_ERR ||
+            !PtInRect(&row, client))
+        {
+            return;
+        }
+        SendMessageW(list_handle, LB_SETCURSEL, LOWORD(hit), 0);
+        select_game();
+    }
+    SetFocus(list_handle);
+    HMENU menu = CreatePopupMenu();
+    if (!menu)
+    {
+        return;
+    }
+    AppendMenuW(menu, MF_STRING, play, L"&Play\tEnter");
+    AppendMenuW(menu, MF_STRING, fullscreen, L"Play &fullscreen");
+    AppendMenuW(menu, MF_STRING, web, L"Play in &browser");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, patches, L"Pa&tches...");
+    AppendMenuW(menu, MF_STRING, options, L"&Options...");
+    AppendMenuW(menu, MF_STRING, rebuild, L"Reb&uild");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, folder, L"Open game fol&der");
+    AppendMenuW(menu, MF_STRING, rename_game, L"&Rename...\tF2");
+    AppendMenuW(menu, MF_STRING, move_game, L"&Move...");
+    SetMenuDefaultItem(menu, play, FALSE);
+    const int command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                                      point.x, point.y, 0, window_handle, nullptr);
+    DestroyMenu(menu);
+    if (command)
+    {
+        action(command);
     }
 }
 
@@ -798,6 +1009,9 @@ void initialize()
     button(profile_clear, L"Disable patches", 27, 327, 180, 46);
     button(profile_apply, L"Apply", 578, 327, 125, 46);
     button(profile_play, L"Apply and play", 715, 327, 199, 46);
+    edit(new_name, 196, 149, 718);
+    button(cancel_name, L"Cancel", 606, 276, 148);
+    button(confirm_name, L"Rename", 766, 276, 148);
     edit(llvm_path, 212, 148, 574);
     button(llvm_pick, L"Browse...", 798, 143, 116);
     button(install, L"Set up native", 26, 296, 202, 50);
@@ -827,6 +1041,13 @@ LRESULT CALLBACK window_proc(HWND handle, UINT message, WPARAM w, LPARAM l)
         window_handle = handle;
         initialize();
         return 0;
+    case WM_CONTEXTMENU:
+        if (reinterpret_cast<HWND>(w) == controls[games])
+        {
+            game_menu(l);
+            return 0;
+        }
+        break;
     case WM_COMMAND:
         if (LOWORD(w) == patch_path && HIWORD(w) == EN_CHANGE)
         {
@@ -844,7 +1065,8 @@ LRESULT CALLBACK window_proc(HWND handle, UINT message, WPARAM w, LPARAM l)
         else if (HIWORD(w) == BN_CLICKED) action(LOWORD(w));
         return 0;
     case WM_TIMER:
-        poll();
+        if (w == 2) { finish_move(); }
+        else { poll(); }
         return 0;
     case WM_DRAWITEM:
         draw_item(*reinterpret_cast<DRAWITEMSTRUCT*>(l));
@@ -869,7 +1091,7 @@ LRESULT CALLBACK window_proc(HWND handle, UINT message, WPARAM w, LPARAM l)
         return 0;
     }
     case WM_CLOSE:
-        if (process_handle && !serving)
+        if (moving || (process_handle && !serving))
         {
             MessageBoxW(handle, L"Close the game or wait for the current command to finish.", L"PS2 Web Recomp", MB_OK);
             return 0;
@@ -919,14 +1141,29 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
         CW_USEDEFAULT, CW_USEDEFAULT, rect.right - rect.left, rect.bottom - rect.top,
         nullptr, nullptr, instance, nullptr);
     if (!handle) return 1;
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     ShowWindow(handle, show);
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0)
     {
-        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN && !process_handle)
+        if (msg.message == WM_KEYDOWN && !moving && !process_handle)
+        {
+            if (msg.wParam == VK_F2 && GetFocus() == controls[games] && !selected.empty())
+            {
+                action(rename_game);
+                continue;
+            }
+            if (page == rename_page && msg.wParam == VK_ESCAPE)
+            {
+                action(cancel_name);
+                continue;
+            }
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN && !process_handle && !moving)
         {
             HWND focused = GetFocus();
-            if (focused == controls[games]) action(play);
+            if (focused == controls[games]) { action(play); }
+            else if (focused == controls[new_name]) { action(confirm_name); }
             else if (focused && (GetWindowLongPtrW(focused, GWL_STYLE) & BS_TYPEMASK) == BS_OWNERDRAW)
                 SendMessageW(focused, BM_CLICK, 0, 0);
             continue;
@@ -937,5 +1174,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
             DispatchMessageW(&msg);
         }
     }
+    if (SUCCEEDED(com)) { CoUninitialize(); }
     return 0;
 }
