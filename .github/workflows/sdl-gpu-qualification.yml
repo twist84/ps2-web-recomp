@@ -22,7 +22,6 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  SDL_REVISION: b08d543fe2fc7995e51dceb481cbc71fc7ad609c
   EMSDK_VERSION: '6.0.11'
 
 jobs:
@@ -34,6 +33,7 @@ jobs:
       PS2_REQUIRE_SDL_GPU: '1'
     steps:
       - uses: actions/checkout@v6
+      - run: cmake -P cmake/sdl_versions.cmake
       - name: Install build and software GPU dependencies
         run: |
           sudo apt-get update
@@ -41,7 +41,7 @@ jobs:
       - name: Fetch pinned Dawn and SDL
         run: |
           mkdir -p "$RUNNER_TEMP/dawn"
-          curl -fL --retry 3 -o "$RUNNER_TEMP/dawn.tar.gz" https://github.com/google/dawn/releases/download/v20261120.121236/Dawn-fec851bab7b360449e3de9ebf771bd13d7942194-ubuntu-latest-Release.tar.gz
+          curl -fL --retry 3 -o "$RUNNER_TEMP/dawn.tar.gz" https://github.com/google/dawn/releases/download/${DAWN_RELEASE}/Dawn-${DAWN_REVISION}-ubuntu-latest-Release.tar.gz
           echo "1f887d5afc896789b16fa9f671a62eca1c8ef57b7c8f5e19f7ecadfe31941e2a  $RUNNER_TEMP/dawn.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/dawn.tar.gz" -C "$RUNNER_TEMP/dawn"
           dawn_config=$(find "$RUNNER_TEMP/dawn" -iname 'DawnConfig.cmake' -print -quit)
@@ -50,10 +50,10 @@ jobs:
           git init "$RUNNER_TEMP/SDL"
           git -C "$RUNNER_TEMP/SDL" fetch --depth=1 https://github.com/libsdl-org/SDL.git "$SDL_REVISION"
           git -C "$RUNNER_TEMP/SDL" checkout --detach FETCH_HEAD
-          cmake -DPS2_SDL_SOURCE="$RUNNER_TEMP/SDL" -P cmake/patch_sdl_uniforms.cmake
-          cmake -DPS2_SDL_SOURCE="$RUNNER_TEMP/SDL" -P cmake/patch_sdl_uniforms.cmake
-          cmake -DPS2_SDL_SOURCE="$RUNNER_TEMP/SDL" -P cmake/patch_sdl_retirement.cmake
-          cmake -DPS2_SDL_SOURCE="$RUNNER_TEMP/SDL" -P cmake/patch_sdl_retirement.cmake
+          # Reapply to verify that a cached checkout stays patchable.
+          for pass in 1 2; do
+            cmake -DPS2_SDL_SOURCE="$RUNNER_TEMP/SDL" -P cmake/patch_sdl.cmake
+          done
       - name: Build SDL with Dawn
         run: |
           cmake -S "$RUNNER_TEMP/SDL" -B "$RUNNER_TEMP/sdl-build" -G Ninja \
@@ -85,6 +85,7 @@ jobs:
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v6
+      - run: cmake -P cmake/sdl_versions.cmake
       - name: Install Emscripten and pinned SDL
         run: |
           git clone --depth=1 https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
@@ -93,10 +94,10 @@ jobs:
           git init "$RUNNER_TEMP/SDL"
           git -C "$RUNNER_TEMP/SDL" fetch --depth=1 https://github.com/libsdl-org/SDL.git "$SDL_REVISION"
           git -C "$RUNNER_TEMP/SDL" checkout --detach FETCH_HEAD
-          cmake -DPS2_SDL_SOURCE="$RUNNER_TEMP/SDL" -P cmake/patch_sdl_uniforms.cmake
-          cmake -DPS2_SDL_SOURCE="$RUNNER_TEMP/SDL" -P cmake/patch_sdl_uniforms.cmake
-          cmake -DPS2_SDL_SOURCE="$RUNNER_TEMP/SDL" -P cmake/patch_sdl_retirement.cmake
-          cmake -DPS2_SDL_SOURCE="$RUNNER_TEMP/SDL" -P cmake/patch_sdl_retirement.cmake
+          # Reapply to verify that a cached checkout stays patchable.
+          for pass in 1 2; do
+            cmake -DPS2_SDL_SOURCE="$RUNNER_TEMP/SDL" -P cmake/patch_sdl.cmake
+          done
       - name: Build SDL for wasm and the browser qualification fixtures
         run: |
           source "$RUNNER_TEMP/emsdk/emsdk_env.sh"

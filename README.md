@@ -246,7 +246,7 @@ cmake -DPS2_ROOT="%CD%" -P cmake/setup_sdl_webgpu.cmake
 ```
 
 This builds pinned SDL and Dawn support into `build/sdl3-webgpu`, applies
-the two pinned Windows source fixes (clang-cl descriptor and surface output),
+the Windows descriptor, surface and D3D12-first adapter fixes,
 and stages the shader compiler DLLs. The printed SDL3 and Dawn package
 directories are also recorded in `build/sdl3-native-dir.txt` and
 `build/dawn-dir.txt`. Use these paths as `-DSDL3_DIR=...` and
