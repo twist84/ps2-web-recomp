@@ -3,6 +3,10 @@
 #include "ps2/system.hpp"
 #include "ps2/video.hpp"
 
+#ifdef PS2_SDL_GPU
+#include <SDL3/SDL.h>
+#endif
+
 #include <emscripten.h>
 #include <emscripten/threading.h>
 #include <pthread.h>
@@ -433,10 +437,19 @@ int main(int argc, char **argv) {
     register_generated_code();
     register_generated_vu();
 
+#ifdef PS2_SDL_GPU
+    // SDL owns compute only; the page retains canvas and input ownership.
+    if (!SDL_Init(0))
+    {
+        std::fprintf(stderr, "[web] SDL initialization failed: %s\n", SDL_GetError());
+        return 1;
+    }
+#endif
     ps2::init_graphics();
     const bool no_surface = EM_ASM_INT({ return Module.noSurface ? 1 : 0; });
     bool copy = EM_ASM_INT({ return Module.presentCopy ? 1 : 0; });
     bool surface = false;
+#ifndef PS2_SDL_GPU
     if (!copy && !no_surface) {
         ps2::WindowTarget target;
         target.kind = ps2::WindowTarget::Canvas;
@@ -445,12 +458,18 @@ int main(int argc, char **argv) {
         target.height = static_cast<std::uint32_t>(EM_ASM_INT({ return Module.canvas.height; }));
         surface = ps2::attach_window(target);
     }
+#endif
     copy = copy || (!surface && !no_surface);
     EM_ASM({
         Module.videoEffectsAvailable = !!$0;
         if (Module.refreshVideoControls) Module.refreshVideoControls();
     }, surface);
+#ifdef PS2_SDL_GPU
+    EM_ASM({ Module.gpuTimingAvailable = false; });
+    std::fprintf(stderr, "[web] SDL_GPU build: %s\n", copy ? "presenting through a 2D canvas copy" : "not presenting");
+#else
     std::fprintf(stderr, "[web] %s\n", surface ? "presenting through WebGPU" : copy ? "presenting through a 2D canvas copy" : "not presenting");
+#endif
 
     ps2::start_render_thread();
     pthread_attr_t attr;
@@ -481,9 +500,10 @@ int main(int argc, char **argv) {
     };
     const std::function<void(const std::uint32_t *, std::uint32_t, std::uint32_t)> none;
     const std::function<void()> wait_shown = [] {
+        const double start = emscripten_get_now();
+#ifndef PS2_SDL_GPU
         static int since_skip = 0;
         static double window_start = 0.0, window_gpu = 0.0, gpu_load = 1.0;
-        const double start = emscripten_get_now();
         if (start - window_start > 500.0) {
             const double gpu = ps2::gpu_busy_ms();
             gpu_load = window_start > 0.0 ? (gpu - window_gpu) / (start - window_start) : 1.0;
@@ -494,6 +514,8 @@ int main(int argc, char **argv) {
             since_skip = 0;
             return;
         }
+#endif
+        // SDL_GPU has no GPU timestamps; do not mistake zero for idle GPU time.
         ps2web_wait_shown();
         g_render_idle.store(g_render_idle.load() + emscripten_get_now() - start);
     };

@@ -8,7 +8,12 @@
 int unavailable()
 {
     const char *required = std::getenv("PS2_REQUIRE_SDL_GPU");
+#ifdef __EMSCRIPTEN__
+    (void)required;
+    return 1;
+#else
     return required && std::atoi(required) ? 1 : 77;
+#endif
 }
 
 // Rotate the destinations on each pass. A stale page must not pass simply
@@ -165,7 +170,12 @@ int main(int argc, char **)
         std::fprintf(stderr, "SDL_GPU presentation mode selection failed\n");
         return 1;
     }
+#ifdef __EMSCRIPTEN__
+    // Compute-only browser fixture: do not claim or resize the shell canvas.
+    if (!SDL_Init(0))
+#else
     if (!SDL_Init(SDL_INIT_VIDEO))
+#endif
     {
         std::fprintf(stderr, "%s\n", SDL_GetError());
         return unavailable();
@@ -285,6 +295,7 @@ int main(int argc, char **)
     {
         return 1;
     }
+#ifndef __EMSCRIPTEN__
     if (argc > 1)
     {
         SDL_Window *window = SDL_CreateWindow("SDL_GPU presentation test", 320, 240, SDL_WINDOW_RESIZABLE);
@@ -320,5 +331,10 @@ int main(int argc, char **)
             return 1;
         }
     }
+#else
+    (void)argc;
+    std::fprintf(stderr, "SDL_GPU browser offscreen regressions passed\n");
+    gpu::shutdown_sdl_gpu();
+#endif
     return 0;
 }

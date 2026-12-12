@@ -101,7 +101,7 @@ The normal porting workflow can now select SDL_GPU without downloading or linkin
 ```bash
 CMAKE_PREFIX_PATH=/path/to/sdl scripts/port.sh mygame "My Game.iso" --native-only --gs-backend sdl
 ```
-Use `--gs-backend software` for a native build with no WebGPU dependency, or `--gs-backend wgpu` for the existing direct backend. `PS2_NATIVE_GS_BACKEND` supplies the default selection; absent an override the legacy backend remains the default until SDL_GPU qualification. The selection applies to exploring runs and the final native build, including when reusing an existing build directory. A combined native/browser port still uses direct Emscripten WebGPU on the browser side. SDL_GPU requires SDL's WebGPU driver, not merely the WGSL headers; the driver is checked at runtime.
+Use `--gs-backend software` for a native build with no WebGPU dependency, or `--gs-backend wgpu` for the existing direct backend. `PS2_NATIVE_GS_BACKEND` supplies the default selection; absent an override the legacy backend remains the default until SDL_GPU qualification. The selection applies to exploring runs and the final native build, including when reusing an existing build directory. A combined native/browser port defaults to direct Emscripten WebGPU on the browser side unless `PS2_WEB_GS_BACKEND=sdl` is selected. SDL_GPU requires SDL's WebGPU driver, not merely the WGSL headers; the driver is checked at runtime.
 
 For a manual build after generating the game, configure a separate build directory with your SDL installation prefix.
 
@@ -125,7 +125,31 @@ Set `PS2_SDL_GPU_COALESCE_DECODES=1` to experiment with sharing a compute pass b
 
 The swapchain prefers mailbox, then immediate, then VSync, matching the direct WebGPU backend. Override this with `PS2_SDL_GPU_PRESENT_MODE=vsync`, `immediate` or `mailbox`; unsupported explicit modes fall back to VSync. Acquisition remains bounded by SDL's default two frames in flight. The selected mode is printed at startup.
 
-SDL_GPU lacks timestamp queries, so the window shows `GPU n/a`. Set `PS2_SDL_GPU_PROFILE=1` to log host time for staging upload batches, readback completion (fence wait, mapping and copy), swapchain acquisition and presentation submission at shutdown. The report includes call counts, total, mean and peak milliseconds, and transfer volumes, plus counts of retained staging allocations, reuse, transient allocations, compute passes, coalesced dispatches, command-data growths and capacity, uniform payload bytes, readback submissions, readbacks fused with compute, submitted and skipped presentations and acquisition failures. These timings include CPU work and waiting. They cannot measure GPU utilization. The browser continues to use Emscripten WebGPU.
+SDL_GPU lacks timestamp queries, so the window shows `GPU n/a`. Set `PS2_SDL_GPU_PROFILE=1` to log host time for staging upload batches, readback completion (fence wait, mapping and copy), swapchain acquisition and presentation submission at shutdown. The report includes call counts, total, mean and peak milliseconds, and transfer volumes, plus counts of retained staging allocations, reuse, transient allocations, compute passes, coalesced dispatches, command-data growths and capacity, uniform payload bytes, readback submissions, readbacks fused with compute, submitted and skipped presentations and acquisition failures. These timings include CPU work and waiting. They cannot measure GPU utilization. The default browser build continues to use direct Emscripten WebGPU.
+
+### Experimental browser SDL_GPU compute
+
+SDL's WebGPU driver also supports Emscripten. Build the pinned SDL source with
+the **same Emscripten SDK** as the game, using a separate wasm installation:
+
+```bash
+source tools/emsdk/emsdk_env.sh
+emcmake cmake -S /path/to/SDL -B build/sdl-wasm -G Ninja \
+  -DSDL_WEBGPU=ON -DSDL_WEBGPU_EMSCRIPTEN=ON -DSDL_SHARED=OFF -DSDL_STATIC=ON \
+  -DSDL_TEST_LIBRARY=OFF -DCMAKE_C_FLAGS=-pthread -DCMAKE_CXX_FLAGS=-pthread \
+  -DCMAKE_INSTALL_PREFIX="$PWD/build/sdl-wasm-install"
+cmake --build build/sdl-wasm --target install
+PS2_WEB_GS_BACKEND=sdl PS2_WEB_SDL3_DIR="$PWD/build/sdl-wasm-install/lib/cmake/SDL3" \
+  scripts/build_web.sh mygame
+```
+
+This build links SDL3 for all GS compute, transfers and synchronization; SDL
+itself supplies the Emdawnwebgpu port dependency. It retains the existing
+JavaScript canvas-copy, input, audio, saves and multiplayer interfaces.
+The experimental browser path does not yet claim a direct SDL swapchain;
+video effects that require direct presentation stay disabled, and GPU timing
+is reported as unavailable. Use `PS2_WEB_GS_BACKEND=wgpu` to switch back.
+The browser SDL_GPU build and runtime have not yet been qualified.
 
 ## Saves
 

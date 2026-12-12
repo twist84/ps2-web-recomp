@@ -24,6 +24,25 @@ build even when a wgpu-native archive is present. The normal porting workflow
 accepts `--gs-backend sdl|wgpu|software` and reconfigures an existing native
 build on a selection change.
 
+## Browser SDL_GPU offscreen qualification
+
+With the wasm SDL installation described in the main README, configure a
+game-independent build and serve the generated test page:
+
+```sh
+source tools/emsdk/emsdk_env.sh
+emcmake cmake -S . -B build/sdl-gpu-web-test -G Ninja \
+  -DPS2_SDL_GPU=ON -DPS2_BUILD_TESTS=ON -DSDL3_DIR=/path/to/wasm-sdl/lib/cmake/SDL3
+cmake --build build/sdl-gpu-web-test --target sdl_gpu_web_test
+```
+
+Serve the HTML, JS and Wasm with cross-origin isolation headers (COOP
+same-origin, COEP require-corp), as for the threaded game build. Open
+`sdl_gpu_web_test.html` in a JSPI/WebGPU-capable browser. A missing driver is
+a failure, not a skip. Success prints "SDL_GPU browser offscreen regressions
+passed". This exercises the same synthetic compute and transfer fixtures as
+the native test, at the default 1× scale, without claiming the canvas.
+
 ## Native SDL_GPU tests
 
 Build `sdl_gpu_test` with `PS2_BUILD_TESTS=ON` and `PS2_SDL_GPU=ON` using SDL
