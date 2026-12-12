@@ -86,7 +86,7 @@ if(PS2_SDL_GPU OR EMSCRIPTEN OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
         DEPENDS runtime/src/gs/gpu/gs.wgsl cmake/embed.cmake)
     set(PS2_BLIT_WGSL "${CMAKE_BINARY_DIR}/blit_wgsl.cpp")
     add_custom_command(OUTPUT "${PS2_BLIT_WGSL}"
-        COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/runtime/src/gs/gpu/blit.wgsl -DOUT=${PS2_BLIT_WGSL} -DNAME=kBlitShader -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
+        COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/runtime/src/gs/gpu/blit.wgsl -DOUT=${PS2_BLIT_WGSL} -DSDL_GPU=${PS2_SDL_GPU} -DNAME=kBlitShader -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
         DEPENDS runtime/src/gs/gpu/blit.wgsl cmake/embed.cmake)
     target_sources(ps2runtime PRIVATE runtime/src/gs/gpu/gpu.cpp "${PS2_GS_WGSL}" "${PS2_BLIT_WGSL}")
     target_compile_definitions(ps2runtime PUBLIC PS2_GPU)
@@ -119,7 +119,8 @@ if(PS2_BUILD_TESTS AND NOT EMSCRIPTEN)
         target_include_directories(sdl_gpu_test PRIVATE runtime/src)
         target_link_libraries(sdl_gpu_test PRIVATE ps2runtime)
         add_test(NAME sdl_gpu COMMAND sdl_gpu_test)
-        set_tests_properties(sdl_gpu PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "PS2_GS=gpu;PS2_SCALE=1")
+        add_test(NAME sdl_gpu_present COMMAND sdl_gpu_test --present)
+        set_tests_properties(sdl_gpu sdl_gpu_present PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77 ENVIRONMENT "PS2_GS=gpu;PS2_SCALE=1")
     endif()
     if(TARGET SDL3::SDL3)
         add_executable(sdl3_window_test tests/sdl3_window_test.cpp host/window.cpp)

@@ -1,5 +1,7 @@
 // Included in gpu.cpp's private namespace to share its GS command stream.
 SDL_GPUDevice *g_device = nullptr;
+SDL_Window *g_window = nullptr;
+SDL_GPUGraphicsPipeline *g_blit = nullptr;
 SDL_GPUBuffer *g_tables = nullptr, *g_data = nullptr, *g_vram = nullptr;
 SDL_GPUBuffer *g_clut = nullptr, *g_scratch = nullptr, *g_decoded = nullptr;
 SDL_GPUComputePipeline *g_pipelines[kPipelines] = {};
@@ -7,6 +9,13 @@ Uint32 g_data_size = 0;
 
 void release_sdl_gpu()
 {
+    if (g_window)
+    {
+        SDL_ReleaseGPUGraphicsPipeline(g_device, g_blit);
+        SDL_ReleaseWindowFromGPUDevice(g_device, g_window);
+        g_window = nullptr;
+        g_blit = nullptr;
+    }
     for (auto *pipeline : g_pipelines)
     {
         if (pipeline)
@@ -35,11 +44,11 @@ void check_gpu(bool ok)
     }
 }
 
-SDL_GPUBuffer *make_buffer(Uint32 bytes, bool writable = false)
+SDL_GPUBuffer *make_buffer(Uint32 bytes, bool writable = false, SDL_GPUBufferUsageFlags extra = 0)
 {
     SDL_GPUBufferCreateInfo info{};
     info.size = bytes;
-    info.usage = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ;
+    info.usage = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | extra;
     if (writable)
     {
         info.usage |= SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE;
@@ -151,7 +160,7 @@ bool init_sdl_gpu(Mode mode)
     g_cache = make_buffer(kCacheWords * 4);
     g_vram = make_buffer(kMemorySize * g_scale * g_scale, true);
     g_clut = make_buffer(kClutSlots * kClutEntries * 4, true);
-    g_scratch = make_buffer((g_copy_words + 2 * g_field_words) * 4, true);
+    g_scratch = make_buffer((g_copy_words + 2 * g_field_words) * 4, true, SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ);
     g_decoded = make_buffer(kDecodedWords * 4, true);
     if (!g_data || !g_tables || !g_cache || !g_vram || !g_clut || !g_scratch || !g_decoded || !create_pipelines())
     {
@@ -163,11 +172,11 @@ bool init_sdl_gpu(Mode mode)
     write_buffer(g_tables, 0, tables.data(), tables.size() * 4);
     g_cache_copy.assign(kCacheWords, 0);
     g_mode = mode;
-    std::fprintf(stderr, "[gpu] SDL_GPU WebGPU compute, synchronous display readback\n");
+    std::fprintf(stderr, "[gpu] SDL_GPU WebGPU compute\n");
     return true;
 }
 
-void submit()
+void encode_compute(SDL_GPUCommandBuffer *cmd)
 {
     if (g_commands.empty())
     {
@@ -183,16 +192,23 @@ void submit()
         check_gpu(g_data != nullptr);
     }
     write_buffer(g_data, 0, g_arena.data(), bytes);
-    auto *cmd = SDL_AcquireGPUCommandBuffer(g_device);
-    check_gpu(cmd != nullptr);
     SDL_GPUBuffer *inputs[] = {g_tables, g_data, g_cache};
     SDL_GPUStorageBufferReadWriteBinding outputs[4]{};
     outputs[0].buffer = g_vram;
     outputs[1].buffer = g_clut;
     outputs[2].buffer = g_scratch;
     outputs[3].buffer = g_decoded;
-    for (const auto &c : g_commands)
+    // SDL's WebGPU backend reserves 1 MiB per uniform slot per command buffer.
+    constexpr std::size_t max_dispatches = (1u << 20) / kParamStride;
+    SDL_GPUCommandBuffer *last = cmd;
+    for (std::size_t i = 0; i < g_commands.size(); ++i)
     {
+        if (i % max_dispatches == 0 && g_commands.size() - i > max_dispatches)
+        {
+            cmd = SDL_AcquireGPUCommandBuffer(g_device);
+            check_gpu(cmd != nullptr);
+        }
+        const auto &c = g_commands[i];
         // A later dispatch may consume writes from the previous one.
         auto *pass = SDL_BeginGPUComputePass(cmd, nullptr, 0, outputs, 4);
         check_gpu(pass != nullptr);
@@ -202,8 +218,13 @@ void submit()
         SDL_DispatchGPUCompute(pass, c.x, c.y, 1);
         SDL_EndGPUComputePass(pass);
         ++g_dispatches[c.pipeline];
+        if ((i + 1) % max_dispatches == 0 && cmd != last)
+        {
+            check_gpu(SDL_SubmitGPUCommandBuffer(cmd));
+            ++g_submits;
+            cmd = last;
+        }
     }
-    check_gpu(SDL_SubmitGPUCommandBuffer(cmd));
     ++g_submits;
     g_commands.clear();
     g_command_info.clear();
@@ -212,4 +233,118 @@ void submit()
     g_arena.clear();
     g_decoded_used = 0;
     g_clut_loads = 0;
+}
+
+void submit()
+{
+    if (!g_commands.empty())
+    {
+        auto *cmd = SDL_AcquireGPUCommandBuffer(g_device);
+        check_gpu(cmd != nullptr);
+        encode_compute(cmd);
+        check_gpu(SDL_SubmitGPUCommandBuffer(cmd));
+    }
+}
+
+SDL_GPUShader *create_blit_shader(SDL_GPUShaderStage stage)
+{
+    SDL_GPUShaderCreateInfo info{};
+    info.code = reinterpret_cast<const Uint8 *>(kBlitShader);
+    info.code_size = std::strlen(kBlitShader);
+    info.format = SDL_GPU_SHADERFORMAT_WGSL;
+    info.stage = stage;
+    info.entrypoint = "vs";
+    if (stage == SDL_GPU_SHADERSTAGE_FRAGMENT)
+    {
+        info.entrypoint = "fs";
+        info.num_storage_buffers = 1;
+        info.num_uniform_buffers = 1;
+    }
+    return SDL_CreateGPUShader(g_device, &info);
+}
+
+bool claim_window(SDL_Window *window)
+{
+    if (!SDL_ClaimWindowForGPUDevice(g_device, window))
+    {
+        return false;
+    }
+    SDL_GPUColorTargetDescription target{};
+    target.format = SDL_GetGPUSwapchainTextureFormat(g_device, window);
+    SDL_GPUGraphicsPipelineCreateInfo info{};
+    info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+    info.target_info.num_color_targets = 1;
+    info.target_info.color_target_descriptions = &target;
+    info.vertex_shader = create_blit_shader(SDL_GPU_SHADERSTAGE_VERTEX);
+    if (info.vertex_shader)
+    {
+        info.fragment_shader = create_blit_shader(SDL_GPU_SHADERSTAGE_FRAGMENT);
+        if (info.fragment_shader)
+        {
+            g_blit = SDL_CreateGPUGraphicsPipeline(g_device, &info);
+            SDL_ReleaseGPUShader(g_device, info.fragment_shader);
+        }
+        SDL_ReleaseGPUShader(g_device, info.vertex_shader);
+    }
+    if (!g_blit)
+    {
+        SDL_ReleaseWindowFromGPUDevice(g_device, window);
+        return false;
+    }
+    g_window = window;
+    std::fprintf(stderr, "[gpu] SDL_GPU direct swapchain presentation\n");
+    return true;
+}
+
+bool present_sdl(const DisplaySource &src)
+{
+    if ((SDL_GetWindowFlags(g_window) & SDL_WINDOW_MINIMIZED) ||
+        static_cast<Uint64>(src.width) * src.height * g_scale * g_scale > g_copy_words + 2 * g_field_words)
+    {
+        flush();
+        g_have_previous = false;
+        return true;
+    }
+
+    auto *cmd = SDL_AcquireGPUCommandBuffer(g_device);
+    check_gpu(cmd != nullptr);
+    SDL_GPUTexture *texture = nullptr;
+    Uint32 width = 0, height = 0;
+    if (!SDL_WaitAndAcquireGPUSwapchainTexture(cmd, g_window, &texture, &width, &height))
+    {
+        std::fprintf(stderr, "[gpu] SDL swapchain acquisition failed: %s\n", SDL_GetError());
+        SDL_CancelGPUCommandBuffer(cmd);
+        flush();
+        g_have_previous = false;
+        return false;
+    }
+    if (!texture || !width || !height)
+    {
+        check_gpu(SDL_SubmitGPUCommandBuffer(cmd));
+        flush();
+        g_have_previous = false;
+        return true;
+    }
+
+    const auto blit = queue_display(src, width, height);
+    encode_compute(cmd);
+    SDL_GPUColorTargetInfo target{};
+    target.texture = texture;
+    target.clear_color.a = 1.0f;
+    target.load_op = SDL_GPU_LOADOP_CLEAR;
+    target.store_op = SDL_GPU_STOREOP_STORE;
+    auto *pass = SDL_BeginGPURenderPass(cmd, &target, 1, nullptr);
+    check_gpu(pass != nullptr);
+    const float w = static_cast<float>(width), h = static_cast<float>(height);
+    const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
+    const float vw = std::min(w, h * aspect), vh = vw / aspect;
+    const SDL_GPUViewport viewport{(w - vw) * 0.5f, (h - vh) * 0.5f, vw, vh, 0.0f, 1.0f};
+    SDL_SetGPUViewport(pass, &viewport);
+    SDL_BindGPUGraphicsPipeline(pass, g_blit);
+    SDL_BindGPUFragmentStorageBuffers(pass, 0, &g_scratch, 1);
+    SDL_PushGPUFragmentUniformData(cmd, 0, blit.data(), sizeof blit);
+    SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
+    SDL_EndGPURenderPass(pass);
+    check_gpu(SDL_SubmitGPUCommandBuffer(cmd));
+    return true;
 }

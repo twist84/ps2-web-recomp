@@ -1,13 +1,18 @@
 file(READ "${SRC}" content)
 if(SDL_GPU)
-    # SDL groups compute resources by access (read, read/write, uniform).
-    set(slots 1:0 0:0 2:0 0:1 1:1 1:2 0:2 1:3)
+    if(NAME STREQUAL "kBlitShader")
+        # Fragment storage and uniforms follow the two vertex groups.
+        set(slots 2:0 3:0)
+    else()
+        # Compute resources are grouped by access (read, read/write, uniform).
+        set(slots 1:0 0:0 2:0 0:1 1:1 1:2 0:2 1:3)
+    endif()
     set(index 0)
     foreach(slot IN LISTS slots)
         set(old "@group(0) @binding(${index})")
         string(FIND "${content}" "${old}" pos)
         if(pos EQUAL -1)
-            message(FATAL_ERROR "Missing GS binding ${index}")
+            message(FATAL_ERROR "Missing ${NAME} binding ${index}")
         endif()
         string(REPLACE ":" ") @binding(" pair "${slot}")
         string(REPLACE "${old}" "@group(${pair})" content "${content}")

@@ -60,14 +60,14 @@ std::uint32_t g_surface_width = 0, g_surface_height = 0;
 WGPURenderPipeline g_blit = nullptr;
 WGPUBindGroup g_blit_group = nullptr;
 WGPUBuffer g_blit_params = nullptr;
+#endif
 std::uint32_t g_field = 0, g_last_width = 0, g_last_height = 0;
 bool g_have_previous = false;
-#endif
 std::uint32_t g_scale = 1, g_copy_words = 1u << 20, g_field_words = 1u << 19;
 
-#ifndef PS2_SDL_GPU
 std::uint32_t field_base(std::uint32_t field) { return g_copy_words + (field & 1u) * g_field_words; }
 
+#ifndef PS2_SDL_GPU
 bool g_timestamps = false;
 WGPUQuerySet g_queries = nullptr;
 WGPUBuffer g_query_resolve = nullptr, g_query_read = nullptr;
@@ -810,6 +810,28 @@ void flush_image() {
 void flush_all() {
     flush_image();
     emit_all();
+}
+
+std::array<std::uint32_t, 8> queue_display(const DisplaySource &src, std::uint32_t width, std::uint32_t height)
+{
+    flush_all();
+    // Large progressive modes can use the whole scratch buffer after GS work.
+    const bool paired = static_cast<std::uint64_t>(src.width) * src.height * g_scale * g_scale <= g_field_words;
+    const std::uint32_t current = paired ? field_base(g_field) : 0;
+    const std::uint32_t previous = paired ? field_base(g_field + 1) : 0;
+    static const bool weave_off = std::getenv("PS2_NO_DEINTERLACE") != nullptr;
+    const bool blend = paired && src.halved && g_have_previous && g_last_width == src.width && g_last_height == src.height && !weave_off;
+    const std::uint32_t param = push_params({src.fbp, src.fbw, src.psm, src.dbx, src.dby, src.width, src.height, src.halved ? 1u : 0u, current});
+    g_commands.push_back({kDisplay, (src.width * g_scale + 7) / 8, (src.height * g_scale + 7) / 8, param});
+    const float sw = static_cast<float>(width), sh = static_cast<float>(height);
+    const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
+    const float vw = std::min(sw, sh * aspect), vh = vw / aspect;
+    const std::array<std::uint32_t, 8> blit = {src.width * g_scale, src.height * g_scale, current, previous, blend ? 1u : 0u, static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), ps2::video_options()};
+    ++g_field;
+    g_have_previous = paired;
+    g_last_width = src.width;
+    g_last_height = src.height;
+    return blit;
 }
 
 #ifdef PS2_SDL_GPU
@@ -1756,11 +1778,28 @@ void stats() {
 }
 
 #ifdef PS2_SDL_GPU
-// The SDL window renderer presents the resolved pixels for this backend.
+bool attach_sdl_window(SDL_Window *window)
+{
+    if (g_mode != Mode::primary || !window || g_window)
+    {
+        return false;
+    }
+    if (!claim_window(window))
+    {
+        std::fprintf(stderr, "[gpu] SDL swapchain unavailable: %s, using readback\n", SDL_GetError());
+        return false;
+    }
+    return true;
+}
+
+// SDL manages pixel-size changes and the platform-specific surface.
 bool attach_surface(const SurfaceTarget &) { return false; }
 void resize_surface(std::uint32_t, std::uint32_t) {}
-bool has_surface() { return false; }
-bool present(const DisplaySource &) { return false; }
+bool has_surface() { return g_window != nullptr; }
+bool present(const DisplaySource &src)
+{
+    return g_window && present_sdl(src);
+}
 double busy_ms() { return 0; }
 bool display_async(const DisplaySource &src, std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height)
 {
@@ -1891,21 +1930,8 @@ bool has_surface() { return g_surface != nullptr; }
 
 bool present(const DisplaySource &src) {
     if (!g_surface) return false;
-    flush_all();
-    const std::uint32_t current = field_base(g_field), previous = field_base(g_field + 1);
-    static const bool weave_off = std::getenv("PS2_NO_DEINTERLACE") != nullptr;
-    const bool blend = src.halved && g_have_previous && g_last_width == src.width && g_last_height == src.height && !weave_off;
-    const std::uint32_t param = push_params({src.fbp, src.fbw, src.psm, src.dbx, src.dby, src.width, src.height, src.halved ? 1u : 0u, current});
-    g_commands.push_back({kDisplay, (src.width * g_scale + 7) / 8, (src.height * g_scale + 7) / 8, param});
-    const float sw = static_cast<float>(g_surface_width), sh = static_cast<float>(g_surface_height);
-    const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
-    const float vw = std::min(sw, sh * aspect), vh = vw / aspect;
-    const std::uint32_t blit[8] = {src.width * g_scale, src.height * g_scale, current, previous, blend ? 1u : 0u, static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), ps2::video_options()};
-    wgpuQueueWriteBuffer(g_queue, g_blit_params, 0, blit, sizeof blit);
-    ++g_field;
-    g_have_previous = true;
-    g_last_width = src.width;
-    g_last_height = src.height;
+    const auto blit = queue_display(src, g_surface_width, g_surface_height);
+    wgpuQueueWriteBuffer(g_queue, g_blit_params, 0, blit.data(), sizeof blit);
     WGPUSurfaceTexture st = WGPU_SURFACE_TEXTURE_INIT;
     wgpuSurfaceGetCurrentTexture(g_surface, &st);
     if (st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal && st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) {

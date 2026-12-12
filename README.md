@@ -102,10 +102,10 @@ After generating the game, configure a separate build directory with your SDL in
 ```bash
 cmake -S . -B build/sdl-gpu-mygame -G Ninja -DPS2_GENERATED="$PWD/generated/mygame" -DPS2_SDL_GPU=ON -DCMAKE_PREFIX_PATH=/path/to/sdl -DPS2_BUILD_TESTS=ON
 cmake --build build/sdl-gpu-mygame --target ps2run sdl_gpu_test
-ctest --test-dir build/sdl-gpu-mygame -R '^sdl_gpu$' -V
+ctest --test-dir build/sdl-gpu-mygame -R '^sdl_gpu' -V
 ```
 
-The test checks display pixels after a synthetic VRAM upload. It skips if video or the WebGPU driver is unavailable. Look for `[gpu] SDL_GPU WebGPU compute` at startup. A missing driver selects software rendering. This experiment uses synchronous readback and SDL presentation, with no GPU timestamps or direct swapchain. Use the default backend for performance comparisons. The browser continues to use Emscripten WebGPU.
+The tests check display pixels after a synthetic VRAM upload and exercise swapchain presentation, resizing and field blending. They skip if video or the WebGPU driver is unavailable. Look for `[gpu] SDL_GPU WebGPU compute` at startup. A missing driver selects software rendering. On supported windows, `[gpu] SDL_GPU direct swapchain presentation` confirms that frames stay on the GPU. If SDL cannot claim the window, the runner uses synchronous readback. Set `PS2_SDL_RENDERER=1` to force that fallback. GPU timestamps are unavailable with this backend. The browser continues to use Emscripten WebGPU.
 
 ## Saves
 

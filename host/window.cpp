@@ -84,6 +84,9 @@ bool create_renderer() {
 
 bool attach_gpu() {
     if (std::getenv("PS2_SDL_RENDERER")) return false;
+#ifdef PS2_SDL_GPU
+    return ps2::gs::gpu::attach_sdl_window(g_window);
+#else
     ps2::WindowTarget target;
     int w = 0, h = 0;
     if (!SDL_GetWindowSizeInPixels(g_window, &w, &h) || w <= 0 || h <= 0)
@@ -114,6 +117,7 @@ bool attach_gpu() {
     target.display = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_X11_DISPLAY_POINTER, nullptr);
     target.window = static_cast<std::uint64_t>(SDL_GetNumberProperty(props, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0));
     return target.display && target.window && ps2::attach_window(target);
+#endif
 #endif
 }
 
@@ -392,7 +396,7 @@ bool open_window(bool fullscreen)
     }
     SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
     if (fullscreen) { flags |= SDL_WINDOW_FULLSCREEN; }
-#ifdef __APPLE__
+#if defined(__APPLE__) && !defined(PS2_SDL_GPU)
     if (!std::getenv("PS2_SDL_RENDERER")) { flags |= SDL_WINDOW_METAL; }
 #endif
     g_window = SDL_CreateWindow("ps2-web-recomp", ps2::g_options.widescreen ? 1280 : 960, 720, flags);

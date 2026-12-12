@@ -4,7 +4,7 @@
 #include <cstdlib>
 #include <cstdio>
 
-int main()
+int main(int argc, char **)
 {
     namespace gpu = ps2::gs::gpu;
     if (!SDL_Init(SDL_INIT_VIDEO))
@@ -37,6 +37,32 @@ int main()
     {
         std::fprintf(stderr, "SDL WebGPU display readback mismatch\n");
         return 1;
+    }
+    if (argc > 1)
+    {
+        SDL_Window *window = SDL_CreateWindow("SDL_GPU presentation test", 320, 240, SDL_WINDOW_RESIZABLE);
+        if (!window)
+        {
+            std::fprintf(stderr, "%s\n", SDL_GetError());
+            return 77;
+        }
+        bool ok = gpu::attach_sdl_window(window) && gpu::has_surface();
+        if (ok)
+        {
+            ok = gpu::present({0, 1, 0, 0, 0, 13, 9, false}) && SDL_SetWindowSize(window, 480, 270);
+            SDL_PumpEvents();
+            for (int i = 0; ok && i < 2; ++i)
+            {
+                ok = gpu::present({0, 1, 0, 0, 0, 13, 18, true});
+            }
+        }
+        gpu::shutdown_sdl_gpu();
+        SDL_DestroyWindow(window);
+        if (!ok || gpu::has_surface())
+        {
+            std::fprintf(stderr, "SDL swapchain test failed: %s\n", SDL_GetError());
+            return 1;
+        }
     }
     return 0;
 }

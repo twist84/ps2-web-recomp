@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <vector>
 
+struct SDL_Window;
+
 namespace ps2::gs::gpu {
 
 enum class Mode { off, mirror, primary };
@@ -24,6 +26,7 @@ struct SurfaceTarget {
 };
 
 #ifdef PS2_SDL_GPU
+bool attach_sdl_window(SDL_Window *window);
 void shutdown_sdl_gpu();
 #endif
 Mode mode();
