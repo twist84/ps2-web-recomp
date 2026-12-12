@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -25,13 +26,15 @@ const fs::path recent = preferences / "last-game.txt";
 constexpr COLORREF background = RGB(15, 19, 29), panel = RGB(24, 30, 44), field = RGB(35, 43, 61);
 constexpr COLORREF ink = RGB(241, 245, 255), muted = RGB(162, 178, 204), mint = RGB(98, 235, 204);
 constexpr int width = 940, height = 624;
-enum e_page { library, add_game, settings, patch_page };
+enum e_page { library, add_game, settings, graphics, patch_page };
 enum e_id
 {
-    home = 100, add, setup, games, play, web, rebuild, folder, patches, fullscreen,
+    home = 100, add, setup, options, games, play, web, rebuild, folder, patches, fullscreen,
     game_name, image_path, image_pick, patch_path, patch_pick, import_section, import_game,
     profile_path, profile_pick, profile_section, profile_apply, profile_play, profile_clear,
-    llvm_path, llvm_pick, install, install_web, log_view, log_open, stop, last
+    llvm_path, llvm_pick, install, install_web,
+    render_scale, texture_scale, sprite_clamp, defaults, save_options, save_play,
+    log_view, log_open, stop, last
 };
 
 HWND window_handle;
@@ -102,7 +105,7 @@ void draw_item(const DRAWITEMSTRUCT& item)
     const int id = static_cast<int>(item.CtlID);
     const bool list = id == games;
     const bool active = list ? (item.itemState & ODS_SELECTED) != 0 :
-        ((page != patch_page && id == home + static_cast<int>(page)) || id == profile_play || id == play || id == import_game || id == install);
+        ((page != patch_page && id == home + static_cast<int>(page)) || id == save_play || id == profile_play || id == play || id == import_game || id == install);
     const bool disabled = (item.itemState & ODS_DISABLED) != 0;
     HDC dc = item.hDC;
     RECT r = item.rcItem;
@@ -167,6 +170,17 @@ void paint(HDC dc)
         label(dc, L"PNACH (optional)", 27, 246, 190, 28, bold, muted);
         label(dc, L"Section", 27, 300, 180, 30, bold, muted);
     }
+    else if (page == graphics)
+    {
+        label(dc, L"Graphics    /    " + selected, 26, 78, 885, 46, title, ink);
+        label(dc, L"Internal resolution", 27, 145, 204, 30, bold, ink);
+        label(dc, L"Texture upscaling", 27, 199, 204, 30, bold, ink);
+        label(dc, L"Sprite UV clamp", 27, 253, 204, 30, bold, ink);
+        label(dc, L"Higher scales use more GPU memory.", 480, 145, 434, 30, normal, muted);
+        label(dc, L"Scale2x smooths edges on eligible textures.", 480, 199, 434, 30, normal, muted);
+        label(dc, L"Limits texture bleed at sprite edges.", 480, 253, 434, 30, normal, muted);
+        label(dc, L"Applies on the next native launch. No rebuild required.", 27, 291, 880, 28, normal, muted);
+    }
     else if (page == patch_page)
     {
         label(dc, L"Patches    /    " + selected, 26, 78, 885, 46, title, ink);
@@ -191,13 +205,13 @@ void refresh()
 {
     for (int id = home; id < last; ++id)
     {
-        const bool visible = id <= setup || (page == library && id >= games && id <= fullscreen) ||
+        const bool visible = id <= options || (page == graphics && id >= render_scale && id <= save_play) || (page == library && id >= games && id <= fullscreen) ||
             (page == add_game && id >= game_name && id <= import_game) ||
             (page == patch_page && id >= profile_path && id <= profile_clear) ||
             (page == settings && id >= llvm_path && id <= install_web) ||
             id == log_view || id == log_open || (id == stop && serving);
         ShowWindow(controls[id], visible ? SW_SHOW : SW_HIDE);
-        const bool needs_game = id >= play && id <= fullscreen;
+        const bool needs_game = id == options || (id >= play && id <= fullscreen);
         const bool enabled = id == log_open ? !log_path.empty() :
             id >= log_view || (!process_handle && (!needs_game || !selected.empty()));
         EnableWindow(controls[id], enabled);
@@ -331,10 +345,120 @@ void error(const std::wstring& message)
     refresh();
 }
 
+struct s_graphics
+{
+    int scale = 1;
+    int upscale = 0;
+    int clamp = 0;
+};
+
+constexpr std::array graphics_names{L"PS2_SCALE", L"PS2_TEXTURE_UPSCALE", L"PS2_SPRITE_CLAMP"};
+
+fs::path graphics_path(const std::wstring& game)
+{
+    return root / "games" / game / "launcher-graphics.txt";
+}
+
+s_graphics read_graphics(const std::wstring& game)
+{
+    s_graphics result;
+    std::ifstream input(graphics_path(game));
+    if (!(input >> result.scale >> result.upscale >> result.clamp))
+    {
+        // Use the command prompt's settings until the first explicit save.
+        const auto inherited = [](const wchar_t* name, int fallback)
+        {
+            wchar_t buf[2]{};
+            return GetEnvironmentVariableW(name, buf, 2) == 1 ? int(buf[0] - L'0') : fallback;
+        };
+        result = {inherited(graphics_names[0], 1), inherited(graphics_names[1], 0),
+                  inherited(graphics_names[2], 0)};
+    }
+    if (result.scale < 1 || result.scale > 3)
+    {
+        result.scale = 1;
+    }
+    result.upscale = result.upscale == 2 ? 2 : 0;
+    result.clamp = result.clamp == 1 ? 1 : 0;
+    return result;
+}
+
+void display_graphics(const s_graphics& config)
+{
+    SendMessageW(controls[render_scale], CB_SETCURSEL, config.scale - 1, 0);
+    SendMessageW(controls[texture_scale], CB_SETCURSEL, config.upscale / 2, 0);
+    SendMessageW(controls[sprite_clamp], CB_SETCURSEL, config.clamp, 0);
+}
+
+bool save_graphics()
+{
+    const auto index = [](int id)
+    {
+        return static_cast<int>(SendMessageW(controls[id], CB_GETCURSEL, 0, 0));
+    };
+    const int scale = index(render_scale), upscale = index(texture_scale), clamp = index(sprite_clamp);
+    if (scale < 0 || upscale < 0 || clamp < 0)
+    {
+        return false;
+    }
+    const auto path = graphics_path(selected);
+    auto temp = path;
+    temp += L".tmp";
+    std::ofstream output(temp);
+    output << scale + 1 << ' ' << upscale * 2 << ' ' << clamp << '\n';
+    output.close();
+    return output.good() && MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+
+// Build a private environment for ps2ctl run, preserving PATH and drive entries.
+bool native_environment(const s_graphics& config, std::vector<wchar_t>& block)
+{
+    auto* env = GetEnvironmentStringsW();
+    if (!env)
+    {
+        return false;
+    }
+    strings entries;
+    for (auto* entry = env; *entry; entry += std::wcslen(entry) + 1)
+    {
+        const auto matches = [entry](const wchar_t* name)
+        {
+            const auto length = std::wcslen(name);
+            return _wcsnicmp(entry, name, length) == 0 && entry[length] == L'=';
+        };
+        if (std::none_of(graphics_names.begin(), graphics_names.end(), matches))
+        {
+            entries.emplace_back(entry);
+        }
+    }
+    FreeEnvironmentStringsW(env);
+    const int values[] = {config.scale, config.upscale, config.clamp};
+    for (size_t i = 0; i < graphics_names.size(); ++i)
+    {
+        entries.emplace_back(std::wstring(graphics_names[i]) + L"=" + std::to_wstring(values[i]));
+    }
+    std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b)
+    {
+        return _wcsicmp(a.c_str(), b.c_str()) < 0;
+    });
+    for (const auto& entry : entries)
+    {
+        block.insert(block.end(), entry.begin(), entry.end());
+        block.push_back(0);
+    }
+    block.push_back(0);
+    return true;
+}
+
 void start(const strings& args)
 {
     if (process_handle || args.empty()) return;
     const auto& command = args.front();
+    std::vector<wchar_t> environment;
+    if (command == L"run" && args.size() > 1 && !native_environment(read_graphics(args[1]), environment))
+    {
+        return error(L"Could not prepare native graphics settings.");
+    }
     std::wstring line = quote(cli.wstring());
     for (const auto& arg : args) line += L" " + quote(arg);
     std::error_code ec;
@@ -355,7 +479,8 @@ void start(const strings& args)
     si.hStdError = output;
     PROCESS_INFORMATION pi{};
     const BOOL ok = CreateProcessW(cli.c_str(), line.data(), nullptr, nullptr, TRUE,
-                                    CREATE_NEW_CONSOLE, nullptr, root.c_str(), &si, &pi);
+                                    CREATE_NEW_CONSOLE | CREATE_UNICODE_ENVIRONMENT,
+                                    environment.empty() ? nullptr : environment.data(), root.c_str(), &si, &pi);
     const auto code = GetLastError();
     CloseHandle(output);
     if (input != INVALID_HANDLE_VALUE) CloseHandle(input);
@@ -507,6 +632,31 @@ void action(int id)
         page = id == add ? add_game : settings;
         refresh();
         break;
+    case options:
+        page = graphics;
+        display_graphics(read_graphics(selected));
+        refresh();
+        SetFocus(controls[render_scale]);
+        break;
+    case defaults:
+        display_graphics({});
+        break;
+    case save_options:
+    case save_play:
+        if (!save_graphics())
+        {
+            return error(L"Could not save graphics options for " + selected);
+        }
+        page = library;
+        failed = false;
+        status = L"Graphics options saved for " + selected;
+        refresh();
+        SetFocus(controls[play]);
+        if (id == save_play)
+        {
+            action(play);
+        }
+        break;
     case image_pick:
         browse(image_path, L"Disc images and archives\0*.iso;*.bin;*.img;*.cue;*.zip;*.7z\0\0");
         break;
@@ -607,9 +757,10 @@ void initialize()
     small_font = font(14, FW_SEMIBOLD);
     mono = font(14, FW_NORMAL, L"Consolas");
     field_brush = CreateSolidBrush(field);
-    button(home, L"Library", 518, 18, 122);
-    button(add, L"+ Add game", 650, 18, 132);
-    button(setup, L"Setup", 792, 18, 122);
+    button(home, L"Library", 386, 18, 122);
+    button(add, L"+ Add game", 518, 18, 132);
+    button(setup, L"Setup", 660, 18, 122);
+    button(options, L"Options", 792, 18, 122);
     control(games, L"LISTBOX", L"", LBS_NOTIFY | LBS_SORT | LBS_HASSTRINGS | LBS_OWNERDRAWFIXED |
             LBS_NOINTEGRALHEIGHT | WS_VSCROLL, 26, 116, 224, 240, normal);
     SendMessageW(controls[games], LB_SETITEMHEIGHT, 0, px(40));
@@ -619,6 +770,20 @@ void initialize()
     button(web, L"Browser", 624, 301, 94, 52);
     button(rebuild, L"Rebuild", 726, 301, 92, 52);
     button(folder, L"Folder", 826, 301, 88, 52);
+    const auto dropdown = [](int id, int y, const strings& choices)
+    {
+        control(id, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 240, y, 215, 145, normal);
+        for (const auto& choice : choices)
+        {
+            SendMessageW(controls[id], CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(choice.c_str()));
+        }
+    };
+    dropdown(render_scale, 146, {L"1x (Native)", L"2x", L"3x"});
+    dropdown(texture_scale, 200, {L"Off", L"2x (Scale2x)"});
+    dropdown(sprite_clamp, 254, {L"Off", L"On"});
+    button(defaults, L"Defaults", 27, 327, 140, 46);
+    button(save_options, L"Save", 578, 327, 125, 46);
+    button(save_play, L"Save and play", 715, 327, 199, 46);
     edit(game_name, 212, 138, 302);
     edit(image_path, 212, 192, 574);
     button(image_pick, L"Browse...", 798, 187, 116);
