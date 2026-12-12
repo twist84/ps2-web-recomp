@@ -211,6 +211,10 @@ bool uploads_overlap(const PreOp &a, const PreOp &b) {
 // Uploads and CLUT loads run before the pending primitive batch unless they touch memory it reads or writes.
 std::vector<PreOp> g_pre;
 std::vector<Range> g_batch_reads;
+#ifdef PS2_SDL_GPU
+bool g_reorder_pre = true;
+std::uint64_t g_reordered_pre_ops = 0;
+#endif
 
 int g_tiles_per_row = 128;
 std::vector<std::uint32_t> g_tile_count(128 * 128), g_tile_fill(128 * 128);
@@ -927,7 +931,71 @@ std::size_t pre_group_end(const std::vector<PreOp> &ops, std::size_t first,
     return next;
 }
 
+#ifdef PS2_SDL_GPU
+bool pre_can_cross(const PreOp &a, const PreOp &b)
+{
+    if (a.clut == b.clut)
+    {
+        return false;
+    }
+    const auto valid = [](const PreOp &op)
+    {
+        // The region is a conservative byte interval covering whole GS
+        // pages. Do not use it to prove independence across VRAM wrap.
+        return op.range.lo < op.range.hi && op.range.hi <= kMemorySize &&
+               (op.clut || (op.x1 < 2048 && op.y1 < 2048));
+    };
+    return valid(a) && valid(b) && !a.range.overlaps(b.range.lo, b.range.hi);
+}
+
+std::uint64_t reorder_pre_ops(std::vector<PreOp> &ops)
+{
+    constexpr std::size_t lookahead = 8;
+    std::uint64_t moved = 0;
+    for (std::size_t i = 0; i + 1 < ops.size(); ++i)
+    {
+        if (ops[i].clut == ops[i + 1].clut)
+        {
+            continue;
+        }
+        const std::size_t limit = std::min(ops.size(), i + 2 + lookahead);
+        std::size_t j = i + 2;
+        while (j < limit && ops[j].clut != ops[i].clut)
+        {
+            ++j;
+        }
+        if (j == limit)
+        {
+            continue;
+        }
+        bool independent = true;
+        for (std::size_t k = i + 1; k < j; ++k)
+        {
+            if (!pre_can_cross(ops[j], ops[k]))
+            {
+                independent = false;
+                break;
+            }
+        }
+        if (independent)
+        {
+            // Move only across the other operation type. The relative
+            // order of uploads and of CLUT slot chains is unchanged.
+            std::rotate(ops.begin() + i + 1, ops.begin() + j, ops.begin() + j + 1);
+            ++moved;
+        }
+    }
+    return moved;
+}
+#endif
+
 void emit_pre() {
+#ifdef PS2_SDL_GPU
+    if (g_reorder_pre)
+    {
+        g_reordered_pre_ops += reorder_pre_ops(g_pre);
+    }
+#endif
     std::size_t i = 0;
     while (i < g_pre.size()) {
         const bool clut = g_pre[i].clut;
@@ -2187,6 +2255,83 @@ bool test_upload_staging_reuse()
 std::uint64_t test_presented_frames()
 {
     return g_presented_frames;
+}
+
+bool test_pre_dispatch_reordering()
+{
+    // Check wrap guards independently of the GPU fixture.
+    PreOp upload{}, palette{};
+    upload.range = {0, 8192};
+    palette.clut = true;
+    palette.range = {8192, 16384};
+    if (!pre_can_cross(upload, palette)) return false;
+    upload.x1 = 2048;
+    if (pre_can_cross(upload, palette)) return false;
+    upload.x1 = 0;
+    upload.range = {kMemorySize - 256, kMemorySize + 7936};
+    if (pre_can_cross(upload, palette)) return false;
+    upload.range = {8192, 16384};
+    if (pre_can_cross(upload, palette)) return false;
+
+    const bool saved = g_reorder_pre;
+    constexpr Uint32 old_color = 0x80102030u, new_color = 0x80405060u;
+    std::vector<Uint32> base(kMemorySize / 4, old_color);
+    std::vector<Uint32> initial_clut(kClutEntries, 0x12345678u);
+    std::vector<Uint32> reference_vram, reference_clut;
+    bool ok = true;
+    for (unsigned enabled = 0; enabled < 2; ++enabled)
+    {
+        g_reorder_pre = enabled != 0;
+        write_state(base, 1, initial_clut);
+        const auto uploads = g_dispatches[kUpload], palettes = g_dispatches[kLoadClut];
+        const auto moved = g_reordered_pre_ops;
+        const auto put = [&](Uint32 bp)
+        {
+            State state{};
+            state.bitbltbuf = (std::uint64_t(bp) << 32) | (1ull << 48);
+            state.trxreg = (32ull << 32) | 64;
+            std::vector<Uint32> page(64 * 32, new_color);
+            image_begin(state);
+            image_data(reinterpret_cast<const Uint8 *>(page.data()), page.size() * 4);
+        };
+        const auto load = [&](Uint32 csa)
+        {
+            load_clut((std::uint64_t(PSMT4) << 20) | (32ull << 37) |
+                      (std::uint64_t(csa) << 56), 0);
+        };
+        put(0);
+        load(0);
+        put(64);
+        load(1);
+        put(96);
+        // This upload changes the palette source. The following CLUT
+        // load must not be moved ahead of it (nor the upload ahead of
+        // earlier CLUT reads).
+        put(32);
+        load(2);
+        std::vector<Uint32> vram, clut;
+        Uint32 scale = 0;
+        read_state(vram, scale, clut);
+        ok = ok && scale == g_scale && g_dispatches[kUpload] - uploads == (enabled ? 2 : 3) &&
+             g_dispatches[kLoadClut] - palettes == (enabled ? 2 : 3);
+        if (!enabled)
+        {
+            reference_vram = std::move(vram);
+            reference_clut = std::move(clut);
+        }
+        else
+        {
+            ok = ok && vram == reference_vram && clut == reference_clut &&
+                 g_reordered_pre_ops - moved == 2;
+        }
+    }
+    g_reorder_pre = saved;
+    for (Uint32 i = 0; i < kClutEntries; ++i)
+    {
+        const auto expected = i < 32 ? old_color : i < 48 ? new_color : initial_clut[i];
+        ok = ok && reference_clut[i] == expected;
+    }
+    return ok;
 }
 
 bool test_upload_group_planner()

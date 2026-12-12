@@ -160,6 +160,19 @@ progressive, NTSC and PAL height calculations. `PS2_REQUIRE_SDL_GPU=1`
 rejects failed requested SDL_GPU initialization instead of silently falling
 back to software GS.
 
+### Upload/CLUT dispatch grouping (P5)
+
+SDL_GPU uses bounded lookahead within an existing pending pre-operation list
+to group uploads and CLUT loads across independent operations. Only disjoint
+conservative physical VRAM ranges may cross; wrapping coordinates or ranges,
+overlap and same-type ordering are preserved. No operation crosses a raster
+or other command boundary. Set `PS2_SDL_GPU_REORDER_PRE=0` for the original
+ordering. Profiling reports the number of independent operations moved.
+The regression compares full VRAM and CLUT results with the original path,
+including a palette update that must remain ordered, and requires six
+dispatches to become four in the synthetic workload. Actual retail savings
+depend on the pending operation sequences.
+
 ### SDL command retirement (P4)
 
 The pinned WebGPU driver retains its submitted-command and deferred-destruction

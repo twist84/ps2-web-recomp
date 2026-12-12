@@ -159,6 +159,8 @@ void release_sdl_gpu()
         std::fprintf(stderr, "[sdl-gpu] compute: %llu passes, %llu coalesced dispatches\n",
                      static_cast<unsigned long long>(g_compute_passes),
                      static_cast<unsigned long long>(g_coalesced_dispatches));
+        std::fprintf(stderr, "[sdl-gpu] pre-operation grouping: %llu independent operations moved\n",
+                     static_cast<unsigned long long>(g_reordered_pre_ops));
         std::fprintf(stderr, "[sdl-gpu] batched texture decodes: %llu dispatches avoided\n",
                      static_cast<unsigned long long>(g_batched_decode_jobs));
         std::fprintf(stderr, "[sdl-gpu] command data: %llu growths, %u bytes capacity, %llu uniform payload bytes\n",
@@ -521,6 +523,8 @@ bool init_sdl_gpu(Mode mode)
     }
     const char *profile = std::getenv("PS2_SDL_GPU_PROFILE");
     g_host_profile = profile && std::atoi(profile) != 0;
+    const char *reorder = std::getenv("PS2_SDL_GPU_REORDER_PRE");
+    g_reorder_pre = !reorder || std::atoi(reorder) != 0;
     const char *batch = std::getenv("PS2_SDL_GPU_BATCH_DECODES");
     g_batch_decodes = !batch || std::atoi(batch) != 0;
     const char *coalesce = std::getenv("PS2_SDL_GPU_COALESCE_DECODES");
