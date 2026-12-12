@@ -237,7 +237,7 @@ void refresh()
     InvalidateRect(window_handle, nullptr, FALSE);
 }
 
-void select_game()
+void read_selection()
 {
     const auto index = SendMessageW(controls[games], LB_GETCURSEL, 0, 0);
     selected.clear();
@@ -262,7 +262,14 @@ void select_game()
         }
         compiled += L"    /    " + std::to_wstring(programs) + L" generated programs";
     }
-    refresh();
+}
+
+void select_game()
+{
+    read_selection();
+    // Switching between rows only changes the title and VU1 counts.
+    const RECT details{px(295), px(140), px(677), px(239)};
+    InvalidateRect(window_handle, &details, FALSE);
 }
 
 void load_library()
@@ -283,7 +290,8 @@ void load_library()
     const auto index = SendMessageW(list, LB_FINDSTRINGEXACT, static_cast<WPARAM>(-1),
                                     reinterpret_cast<LPARAM>(selected.c_str()));
     SendMessageW(list, LB_SETCURSEL, index == LB_ERR ? 0 : index, 0);
-    select_game();
+    read_selection();
+    refresh();
 }
 
 void browse(int id, const wchar_t* filter)
@@ -1092,8 +1100,13 @@ void game_menu(LPARAM coordinates)
         {
             return;
         }
-        SendMessageW(list_handle, LB_SETCURSEL, LOWORD(hit), 0);
-        select_game();
+        if (SendMessageW(list_handle, LB_GETCURSEL, 0, 0) != LOWORD(hit))
+        {
+            SendMessageW(list_handle, LB_SETCURSEL, LOWORD(hit), 0);
+            select_game();
+            UpdateWindow(list_handle);
+            UpdateWindow(window_handle);
+        }
     }
     SetFocus(list_handle);
     HMENU menu = CreatePopupMenu();
@@ -1259,7 +1272,26 @@ LRESULT CALLBACK window_proc(HWND handle, UINT message, WPARAM w, LPARAM l)
     {
         PAINTSTRUCT ps{};
         HDC dc = BeginPaint(handle, &ps);
-        paint(dc);
+        // Present the background and text together, even during popup animation.
+        const RECT& area = ps.rcPaint;
+        const int w_px = area.right - area.left;
+        const int h_px = area.bottom - area.top;
+        HDC buffer = CreateCompatibleDC(dc);
+        HBITMAP bitmap = buffer ? CreateCompatibleBitmap(dc, w_px, h_px) : nullptr;
+        if (bitmap)
+        {
+            const auto previous = SelectObject(buffer, bitmap);
+            SetViewportOrgEx(buffer, -area.left, -area.top, nullptr);
+            paint(buffer);
+            BitBlt(dc, area.left, area.top, w_px, h_px, buffer, area.left, area.top, SRCCOPY);
+            SelectObject(buffer, previous);
+            DeleteObject(bitmap);
+        }
+        else
+        {
+            paint(dc);
+        }
+        if (buffer) { DeleteDC(buffer); }
         EndPaint(handle, &ps);
         return 0;
     }
