@@ -112,6 +112,9 @@ struct Command {
     Pipeline pipeline;
     std::uint32_t x, y;
     std::uint32_t param;
+#ifdef PS2_SDL_GPU
+    std::uint32_t z = 1;
+#endif
 };
 
 struct CommandInfo {
@@ -530,6 +533,65 @@ struct Decode {
     std::uint32_t setup, offset, words;
 };
 std::vector<Decode> g_decodes;
+#ifdef PS2_SDL_GPU
+bool g_batch_decodes = true;
+std::uint64_t g_batched_decode_jobs = 0;
+#endif
+
+void queue_texture_decodes(const std::vector<Decode> &decodes, std::uint32_t setup_offset)
+{
+    for (std::size_t first = 0; first < decodes.size();)
+    {
+        const auto &d = decodes[first];
+        std::size_t count = 1;
+#ifdef PS2_SDL_GPU
+        // Each decode reads VRAM/CLUT and writes its own decoded arena range.
+        // Equal-sized jobs have identical dispatch geometry; use Z to select
+        // the job without padding workgroups for differently sized textures.
+        // Check expanded Scale2x destinations, not just source texel counts.
+        const auto end_of = [&](const Decode &job)
+        {
+            const auto flags = g_arena[setup_offset + job.setup * kSetupWords + 24];
+            return std::uint64_t(job.offset) + std::uint64_t(job.words) *
+                   ((flags & kUpscaledDecode) ? 4u : 1u);
+        };
+        if (g_batch_decodes && d.words && end_of(d) <= kDecodedWords)
+        {
+            auto end = end_of(d);
+            for (; count < 64 && first + count < decodes.size(); ++count)
+            {
+                const auto &next = decodes[first + count];
+                if (next.words != d.words || next.offset < end || end_of(next) > kDecodedWords)
+                {
+                    break;
+                }
+                end = end_of(next);
+            }
+        }
+        if (count > 1)
+        {
+            const auto jobs = static_cast<std::uint32_t>(g_arena.size());
+            auto *records = g_arena.grow(count * 3);
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                const auto &job = decodes[first + i];
+                records[i * 3] = setup_offset + job.setup * kSetupWords;
+                records[i * 3 + 1] = job.offset;
+                records[i * 3 + 2] = job.words;
+            }
+            const auto groups = (d.words + 63) / 64;
+            g_commands.push_back({kDecode, std::min(groups, 1024u), (groups + 1023) / 1024,
+                                  push_params({jobs, 0, d.words, 1}), static_cast<std::uint32_t>(count)});
+            g_batched_decode_jobs += count - 1;
+        }
+        else
+#endif
+        {
+            dispatch_linear(kDecode, d.words, push_params({setup_offset + d.setup * kSetupWords, d.offset, d.words}));
+        }
+        first += count;
+    }
+}
 
 bool plan_texture_upscale(Batch& b, std::uint32_t* w, std::uint32_t setup)
 {
@@ -753,7 +815,7 @@ void flush_batch() {
     plan_decodes(prims);
     const std::uint32_t prim_offset = arena_append(b.prims.data(), b.prims.size() * 4);
     const std::uint32_t setup_offset = arena_append(b.setups.data(), b.setups.size() * 4);
-    for (const Decode &d : g_decodes) dispatch_linear(kDecode, d.words, push_params({setup_offset + d.setup * kSetupWords, d.offset, d.words}));
+    queue_texture_decodes(g_decodes, setup_offset);
     std::uint32_t total = 0;
     for (std::uint32_t t : g_touched) total += g_tile_count[t];
     const std::uint32_t tiles = static_cast<std::uint32_t>(g_touched.size());
@@ -2109,8 +2171,8 @@ bool test_decode_coalescing()
         setup[15] = 3 | (3 << 8);
     }
 
-    const bool saved = g_coalesce_decodes;
-    std::array<Uint32, 128> reference{}, combined{};
+    const bool saved = g_coalesce_decodes, saved_batch = g_batch_decodes;
+    std::array<Uint32, 128> reference{}, combined{}, batched{};
     bool ok = true;
     for (Uint32 enabled = 0; enabled < 2; ++enabled)
     {
@@ -2127,12 +2189,25 @@ bool test_decode_coalescing()
         ok = ok && g_compute_passes - passes == (enabled ? 2 : 3) &&
              g_coalesced_dispatches - merged == enabled;
     }
+    // Exercise the production batching path with an overlapping third job.
+    // It must retain the original order and emit two physical dispatches.
+    g_batch_decodes = true;
+    g_coalesce_decodes = false;
+    const auto passes = g_compute_passes, jobs = g_batched_decode_jobs;
+    const auto dispatches = g_dispatches[kDecode];
+    const auto offset = arena_append(setups.data(), sizeof setups);
+    queue_texture_decodes({{0, 0, 64}, {0, 64, 64}, {1, 32, 64}}, offset);
+    submit();
+    read_back(g_decoded, sizeof batched, batched.data());
+    ok = ok && g_compute_passes - passes == 2 && g_batched_decode_jobs - jobs == 1 &&
+         g_dispatches[kDecode] - dispatches == 2;
     g_coalesce_decodes = saved;
+    g_batch_decodes = saved_batch;
 
     for (Uint32 i = 0; i < reference.size(); ++i)
     {
         const Uint32 expected = i >= 32 && i < 96 ? second : first;
-        ok = ok && reference[i] == expected && combined[i] == expected;
+        ok = ok && reference[i] == expected && combined[i] == expected && batched[i] == expected;
     }
     return ok;
 }
@@ -2179,13 +2254,26 @@ bool test_scale2x_decode()
     std::array<Uint32, 2 * doubled * doubled> actual{};
     read_back(g_decoded, sizeof actual, actual.data());
     const bool separate = g_compute_passes - passes == 2 && g_coalesced_dispatches == merged;
+    const bool saved_batch = g_batch_decodes;
+    g_batch_decodes = true;
+    const auto batch_passes = g_compute_passes, batch_jobs = g_batched_decode_jobs;
+    const auto batch_dispatches = g_dispatches[kDecode];
+    const auto batch_offset = arena_append(setup.data(), sizeof setup);
+    queue_texture_decodes({{0, 0, size * size}, {0, doubled * doubled, size * size}}, batch_offset);
+    submit();
+    std::array<Uint32, 2 * doubled * doubled> batched{};
+    read_back(g_decoded, sizeof batched, batched.data());
+    const bool batch_ok = actual == batched && g_compute_passes - batch_passes == 1 &&
+                          g_batched_decode_jobs - batch_jobs == 1 &&
+                          g_dispatches[kDecode] - batch_dispatches == 1;
+    g_batch_decodes = saved_batch;
     g_texture_upscale = saved_upscale;
     g_coalesce_decodes = saved_coalesce;
     const auto pixel = [&](int x, int y)
     {
         return source[std::clamp(y, 0, int(size) - 1) * size + std::clamp(x, 0, int(size) - 1)];
     };
-    bool changed = false, ok = separate;
+    bool changed = false, ok = separate && batch_ok;
     for (int y = 0; y < int(size); ++y)
     {
         for (int x = 0; x < int(size); ++x)

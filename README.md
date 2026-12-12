@@ -160,6 +160,19 @@ progressive, NTSC and PAL height calculations. `PS2_REQUIRE_SDL_GPU=1`
 rejects failed requested SDL_GPU initialization instead of silently falling
 back to software GS.
 
+### SDL_GPU decode batching (P1)
+
+Consecutive equal-sized texture decode jobs with disjoint decoded-arena
+destinations (including expanded Scale2x ranges) share one physical compute
+dispatch, using the Z workgroup dimension to index compact job records.
+The group is bounded to 64 jobs; differing sizes or overlapping ranges
+end the group. Legacy WebGPU retains its original dispatch path.
+Set `PS2_SDL_GPU_BATCH_DECODES=0` to compare against individual dispatches;
+`PS2_SDL_GPU_PROFILE=1` prints the number of dispatches avoided. Tests
+compare batched and individual output, including overlapping destinations
+and Scale2x. This reduces host calls, not texel arithmetic; retail
+performance gains must be measured.
+
 ### Shared texture enhancements
 
 `PS2_TEXTURE_UPSCALE=2` enables GPU Scale2x on eligible textures (default 0).

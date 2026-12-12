@@ -159,6 +159,8 @@ void release_sdl_gpu()
         std::fprintf(stderr, "[sdl-gpu] compute: %llu passes, %llu coalesced dispatches\n",
                      static_cast<unsigned long long>(g_compute_passes),
                      static_cast<unsigned long long>(g_coalesced_dispatches));
+        std::fprintf(stderr, "[sdl-gpu] batched texture decodes: %llu dispatches avoided\n",
+                     static_cast<unsigned long long>(g_batched_decode_jobs));
         std::fprintf(stderr, "[sdl-gpu] command data: %llu growths, %u bytes capacity, %llu uniform payload bytes\n",
                      static_cast<unsigned long long>(g_data_growths), g_data_size,
                      static_cast<unsigned long long>(g_uniform_bytes));
@@ -517,6 +519,8 @@ bool init_sdl_gpu(Mode mode)
     }
     const char *profile = std::getenv("PS2_SDL_GPU_PROFILE");
     g_host_profile = profile && std::atoi(profile) != 0;
+    const char *batch = std::getenv("PS2_SDL_GPU_BATCH_DECODES");
+    g_batch_decodes = !batch || std::atoi(batch) != 0;
     const char *coalesce = std::getenv("PS2_SDL_GPU_COALESCE_DECODES");
     g_coalesce_decodes = coalesce && std::atoi(coalesce) != 0;
     std::atexit(shutdown_sdl_gpu);
@@ -602,7 +606,7 @@ void encode_compute(SDL_GPUCommandBuffer *cmd)
         // SDL does not guarantee ordered overlapping writes within a pass.
         // Only monotonically increasing, disjoint decode ranges can share one.
         const Uint64 end = static_cast<Uint64>(params[1]) + params[2];
-        const bool decode = g_coalesce_decodes && !g_texture_upscale && c.pipeline == kDecode &&
+        const bool decode = g_coalesce_decodes && !g_texture_upscale && c.pipeline == kDecode && !params[3] &&
                             params[2] && end <= kDecodedWords;
         if (pass && (!decode || params[1] < decode_end))
         {
@@ -623,7 +627,7 @@ void encode_compute(SDL_GPUCommandBuffer *cmd)
         }
         SDL_PushGPUComputeUniformData(cmd, 0, params.data(), sizeof params);
         g_uniform_bytes += sizeof params;
-        SDL_DispatchGPUCompute(pass, c.x, c.y, 1);
+        SDL_DispatchGPUCompute(pass, c.x, c.y, c.z);
         ++g_dispatches[c.pipeline];
         decode_end = end;
         if (!decode || (i + 1) % max_dispatches == 0 || i + 1 == g_commands.size())

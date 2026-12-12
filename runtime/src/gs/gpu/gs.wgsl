@@ -1138,15 +1138,24 @@ fn decode_source(s: Setup, xi: i32, yi: i32) -> u32 {
 @compute @workgroup_size(64)
 fn decode(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x + gid.y * 64u * 1024u;
-    if (i >= prm(2u)) {
+    var setup = prm(0u);
+    var dst = prm(1u);
+    var words = prm(2u);
+    if (prm(3u) != 0u) {
+        let job = setup + gid.z * 3u;
+        setup = data[job];
+        dst = data[job + 1u];
+        words = data[job + 2u];
+    }
+    if (i >= words) {
         return;
     }
-    let s = load_setup(prm(0u));
+    let s = load_setup(setup);
     let x = i & ((1u << s.tw) - 1u);
     let y = i >> s.tw;
     let center = convert(s, load_at(addr(s.tf, x, y), 0u));
     if ((s.dec & UPSCALED_DECODE) == 0u) {
-        decoded[prm(1u) + i] = center;
+        decoded[dst + i] = center;
         return;
     }
     let north = decode_source(s, i32(x), i32(y) - 1);
@@ -1155,7 +1164,7 @@ fn decode(@builtin(global_invocation_id) gid: vec3<u32>) {
     let south = decode_source(s, i32(x), i32(y) + 1);
     let edge = north != south && west != east;
     let width = 2u << s.tw;
-    let out = prm(1u) + (y * 2u) * width + x * 2u;
+    let out = dst + (y * 2u) * width + x * 2u;
     decoded[out] = select(center, west, edge && west == north);
     decoded[out + 1u] = select(center, east, edge && north == east);
     decoded[out + width] = select(center, west, edge && west == south);
