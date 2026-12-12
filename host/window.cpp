@@ -334,9 +334,14 @@ void show_speed() {
     const double cpu = process_cpu_seconds(), gpu = ps2::gpu_busy_ms(), emu = emu_idle(), vu = ps2::vu_thread_idle_ms(), gs = ps2::thread_waited_ms(2);
     const std::uint64_t interpreted = ps2::vu1_interpreted_calls();
     char title[256];
+    char gpu_usage[32] = "n/a";
+    if (gpu > 0.0 && gpu >= gpu_start)
+    {
+        std::snprintf(gpu_usage, sizeof gpu_usage, "%.0f%%", (gpu - gpu_start) / (seconds * 10.0));
+    }
     const double queued = g_audio ? SDL_GetAudioStreamQueued(g_audio) / static_cast<double>(kAudioBytesPerMs) : 0.0;
-    std::snprintf(title, sizeof title, "ps2-web-recomp  %.1f fps  CPU %.0f%%  GPU %.0f%%  idle emu %.0f%% vu %.0f%% gs %.0f%%  RAM %.0f MB  audio %.0f ms",
-                  static_cast<double>(frames) / seconds, (cpu - cpu_start) / seconds * 100.0, (gpu - gpu_start) / (seconds * 10.0),
+    std::snprintf(title, sizeof title, "ps2-web-recomp  %.1f fps  CPU %.0f%%  GPU %s  idle emu %.0f%% vu %.0f%% gs %.0f%%  RAM %.0f MB  audio %.0f ms",
+                  static_cast<double>(frames) / seconds, (cpu - cpu_start) / seconds * 100.0, gpu_usage,
                   (emu - emu_start) / (seconds * 10.0), (vu - vu_start) / (seconds * 10.0), (gs - gs_start) / (seconds * 10.0), resident_mb(), queued);
     if (interpreted > interpreted_start) {
         const std::size_t used = std::strlen(title);

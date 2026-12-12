@@ -105,7 +105,7 @@ cmake --build build/sdl-gpu-mygame --target ps2run sdl_gpu_test
 ctest --test-dir build/sdl-gpu-mygame -R '^sdl_gpu' -V
 ```
 
-The tests check display pixels after a synthetic VRAM upload and exercise swapchain presentation, resizing and field blending. They skip if video or the WebGPU driver is unavailable. Look for `[gpu] SDL_GPU WebGPU compute` at startup. A missing driver selects software rendering. On supported windows, `[gpu] SDL_GPU direct swapchain presentation` confirms that frames stay on the GPU. If SDL cannot claim the window, the runner uses synchronous readback. Set `PS2_SDL_RENDERER=1` to force that fallback. GPU timestamps are unavailable with this backend. The browser continues to use Emscripten WebGPU.
+The tests check display pixels after a synthetic VRAM upload and exercise swapchain presentation, resizing and field blending. They skip if video or the WebGPU driver is unavailable. Look for `[gpu] SDL_GPU WebGPU compute` at startup. A missing driver selects software rendering. On supported windows, `[gpu] SDL_GPU direct swapchain presentation` confirms that frames stay on the GPU. If SDL cannot claim the window, the runner uses synchronous readback. Set `PS2_SDL_RENDERER=1` to force that fallback. SDL_GPU lacks timestamp queries, so the window shows `GPU n/a`. Set `PS2_SDL_GPU_PROFILE=1` to log host time for uploads, synchronous readbacks, swapchain acquisition and presentation submission at shutdown. The report includes call counts, total, mean and peak milliseconds, and transfer volumes. These timings include CPU work and waiting. They cannot measure GPU utilization. The browser continues to use Emscripten WebGPU.
 
 ## Saves
 

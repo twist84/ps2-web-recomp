@@ -7,6 +7,50 @@ SDL_GPUBuffer *g_clut = nullptr, *g_scratch = nullptr, *g_decoded = nullptr;
 SDL_GPUComputePipeline *g_pipelines[kPipelines] = {};
 Uint32 g_data_size = 0;
 
+// SDL_GPU exposes fences but no timestamp queries. Time host calls only.
+struct s_host_metric
+{
+    Uint64 calls = 0;
+    Uint64 elapsed_ns = 0;
+    Uint64 peak_ns = 0;
+    Uint64 bytes = 0;
+
+    void record(Uint64 start, Uint32 size = 0)
+    {
+        if (start)
+        {
+            const Uint64 elapsed = SDL_GetTicksNS() - start;
+            ++calls;
+            elapsed_ns += elapsed;
+            peak_ns = std::max(peak_ns, elapsed);
+            bytes += size;
+        }
+    }
+
+    void print(const char *name) const
+    {
+        if (calls)
+        {
+            std::fprintf(stderr, "[sdl-gpu] host %s: %llu calls, %.3f ms total, %.3f ms mean, %.3f ms peak",
+                         name, static_cast<unsigned long long>(calls), elapsed_ns / 1e6,
+                         elapsed_ns / (1e6 * calls), peak_ns / 1e6);
+            if (bytes)
+            {
+                std::fprintf(stderr, ", %.2f MiB", bytes / 1048576.0);
+            }
+            std::fputc('\n', stderr);
+        }
+    }
+};
+
+bool g_host_profile = false;
+s_host_metric g_upload_time, g_readback_time, g_acquire_time, g_present_time;
+
+Uint64 host_start()
+{
+    return g_host_profile ? SDL_GetTicksNS() : 0;
+}
+
 void release_sdl_gpu()
 {
     if (g_window)
@@ -31,6 +75,10 @@ void release_sdl_gpu()
         }
     }
     SDL_DestroyGPUDevice(g_device);
+    g_upload_time.print("upload");
+    g_readback_time.print("readback");
+    g_acquire_time.print("swapchain acquire");
+    g_present_time.print("present submit");
     g_device = nullptr;
 }
 
@@ -62,6 +110,7 @@ void transfer(SDL_GPUBuffer *buffer, Uint32 offset, Uint32 bytes, const void *sr
     {
         return;
     }
+    const Uint64 start = host_start();
     SDL_GPUTransferBufferCreateInfo info{};
     info.size = bytes;
     info.usage = src ? SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD : SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
@@ -99,6 +148,7 @@ void transfer(SDL_GPUBuffer *buffer, Uint32 offset, Uint32 bytes, const void *sr
         SDL_UnmapGPUTransferBuffer(g_device, staging);
     }
     SDL_ReleaseGPUTransferBuffer(g_device, staging);
+    (src ? g_upload_time : g_readback_time).record(start, bytes);
 }
 
 void write_buffer(SDL_GPUBuffer *buffer, Uint32 offset, const void *src, Uint32 bytes)
@@ -168,6 +218,8 @@ bool init_sdl_gpu(Mode mode)
         release_sdl_gpu();
         return false;
     }
+    const char *profile = std::getenv("PS2_SDL_GPU_PROFILE");
+    g_host_profile = profile && std::atoi(profile) != 0;
     std::atexit(shutdown_sdl_gpu);
     write_buffer(g_tables, 0, tables.data(), tables.size() * 4);
     g_cache_copy.assign(kCacheWords, 0);
@@ -310,7 +362,10 @@ bool present_sdl(const DisplaySource &src)
     check_gpu(cmd != nullptr);
     SDL_GPUTexture *texture = nullptr;
     Uint32 width = 0, height = 0;
-    if (!SDL_WaitAndAcquireGPUSwapchainTexture(cmd, g_window, &texture, &width, &height))
+    const Uint64 acquire_start = host_start();
+    const bool acquired = SDL_WaitAndAcquireGPUSwapchainTexture(cmd, g_window, &texture, &width, &height);
+    g_acquire_time.record(acquire_start);
+    if (!acquired)
     {
         std::fprintf(stderr, "[gpu] SDL swapchain acquisition failed: %s\n", SDL_GetError());
         SDL_CancelGPUCommandBuffer(cmd);
@@ -345,6 +400,8 @@ bool present_sdl(const DisplaySource &src)
     SDL_PushGPUFragmentUniformData(cmd, 0, blit.data(), sizeof blit);
     SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
     SDL_EndGPURenderPass(pass);
+    const Uint64 submit_start = host_start();
     check_gpu(SDL_SubmitGPUCommandBuffer(cmd));
+    g_present_time.record(submit_start);
     return true;
 }
