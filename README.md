@@ -111,7 +111,7 @@ cmake --build build/sdl-gpu-mygame --target ps2run sdl_gpu_test
 ctest --test-dir build/sdl-gpu-mygame -R '^sdl_gpu' -V
 ```
 
-The native offscreen tests check partial VRAM downloads, display pixels, pillarboxing and field blending at 1×, 2× and 3×. They use SDL’s dummy video driver and still require the WebGPU driver. The separate `sdl_gpu_present` test opens a window and exercises swapchain presentation and resizing. Tests skip when video or the driver is unavailable. Set `PS2_REQUIRE_SDL_GPU=1` to treat those skips as failures.
+The native offscreen tests check partial VRAM downloads, display pixels, pillarboxing and field blending at 1×, 2× and 3×. They use SDL’s dummy video driver and still require the WebGPU driver. The separate `sdl_gpu_present` test opens a window and requires actual submitted frames after resizing, fullscreen transitions and hide/show recovery. The native SDL window fixture uses dummy audio to check the production queue and overload guard, and virtual controllers to check guest button press/release and hotplug port reassignment. Tests skip when video or the driver is unavailable. Set `PS2_REQUIRE_SDL_GPU=1` to treat those skips as failures.
 
 Look for `[gpu] SDL_GPU WebGPU compute` at startup. A missing driver selects software rendering. On supported windows, `[gpu] SDL_GPU direct swapchain presentation` confirms that frames stay on the GPU. If SDL cannot claim the window, the runner uses asynchronous display readback with three reusable staging slots, presenting the newest completed frame without waiting for an unfinished one. Set `PS2_SDL_RENDERER=1` to force that fallback. For repeated VRAM range reads, SDL_GPU submits the copy immediately and waits when the renderer consumes the snapshot. A replacement request, reset or state restore discards any pending snapshot.
 
@@ -125,7 +125,7 @@ Set `PS2_SDL_GPU_COALESCE_DECODES=1` to experiment with sharing a compute pass b
 
 The swapchain prefers mailbox, then immediate, then VSync, matching the direct WebGPU backend. Override this with `PS2_SDL_GPU_PRESENT_MODE=vsync`, `immediate` or `mailbox`; unsupported explicit modes fall back to VSync. Acquisition remains bounded by SDL's default two frames in flight. The selected mode is printed at startup.
 
-SDL_GPU lacks timestamp queries, so the window shows `GPU n/a`. Set `PS2_SDL_GPU_PROFILE=1` to log host time for staging upload batches, readback completion (fence wait, mapping and copy), swapchain acquisition and presentation submission at shutdown. The report includes call counts, total, mean and peak milliseconds, and transfer volumes, plus counts of retained staging allocations, reuse, transient allocations, compute passes, coalesced dispatches, command-data growths and capacity, uniform payload bytes, readback submissions, readbacks fused with compute, submitted and skipped presentations and acquisition failures. These timings include CPU work and waiting. They cannot measure GPU utilization. The default browser build continues to use direct Emscripten WebGPU.
+SDL_GPU lacks timestamp queries, so the window shows `GPU n/a`. The pinned SDL WebGPU driver leaves both compute and render pass timestamp writes unset. True GPU utilization requires an SDL query API or a maintained backend extension with asynchronous result collection; fence elapsed time is not GPU execution time. Set `PS2_SDL_GPU_PROFILE=1` (browser: `?PS2_SDL_GPU_PROFILE=1`) to display cumulative host API time as an interval average in ms per frame and to log host time for staging upload batches, readback completion (fence wait, mapping and copy), swapchain acquisition and presentation submission at shutdown. The report includes call counts, total, mean and peak milliseconds, and transfer volumes, plus counts of retained staging allocations, reuse, transient allocations, compute passes, coalesced dispatches, command-data growths and capacity, uniform payload bytes, readback submissions, readbacks fused with compute, submitted and skipped presentations and acquisition failures. The live counter sums those four existing timing categories, not all render-thread work. It adds no GPU commands, fences or waits and is disabled unless profiling is requested. These timings include CPU work and waiting. They cannot measure GPU utilization. The default browser build continues to use direct Emscripten WebGPU.
 
 ### Experimental browser SDL_GPU
 
@@ -148,12 +148,18 @@ WebGPU presentation; SDL itself supplies the Emdawnwebgpu port dependency.
 A dedicated SDL canvas sits behind the original input canvas. The shell still
 handles input, audio, saves, fullscreen and multiplayer, and queues physical
 pixel-size changes for the render loop. Direct presentation enables the shared
-video effects; `?copy` forces the existing 2D fallback and `?nosurface` retains
+video effects. Native direct presentation supports edge antialiasing via
+`PS2_EDGE_AA=1`. The browser menu exposes interlaced field blending and live
+Smooth edges. SDL_GPU attempts direct presentation in Firefox by default;
+legacy WebGPU retains its previous Firefox copy policy unless `?direct` is
+specified. The selected SDL adapter and driver information are printed when
+available. `?copy` forces the existing 2D fallback and `?nosurface` retains
 headless rendering. If SDL cannot claim the canvas at startup, the original
 canvas remains available for copy mode. Browser acquisition is nonblocking
 and VSync-only; GPU timing is unavailable. Use `PS2_WEB_GS_BACKEND=wgpu` to
-switch back. Browser compilation, real presentation and fallback still need
-qualification.
+switch back. Linux native and Chromium synthetic qualification are covered by
+CI; Windows retail startup and Firefox direct presentation were exercised in
+the separate launcher testing branch. Physical device coverage remains open.
 
 ## Saves
 

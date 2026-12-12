@@ -2180,6 +2180,15 @@ bool present(const DisplaySource &src)
     return g_window && present_sdl(src);
 }
 double busy_ms() { return 0; }
+double host_api_ms()
+{
+    if (!g_device || !g_host_profile)
+    {
+        return -1.0;
+    }
+    return (g_upload_time.elapsed_ns + g_readback_time.elapsed_ns +
+            g_acquire_time.elapsed_ns + g_present_time.elapsed_ns) / 1e6;
+}
 bool display_async(const DisplaySource &src, std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height)
 {
     s_display_readback *newest = nullptr;

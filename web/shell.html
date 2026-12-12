@@ -136,6 +136,10 @@
     <option value="2">1280×1024</option>
     <option value="3">1920×1536</option>
   </select>
+  <select id="deinterlace" class="host-only" aria-label="Deinterlacing" title="Blend successive interlaced fields, reloads to apply">
+    <option value="blend">Deinterlace: blend</option>
+    <option value="off">Deinterlace: off</option>
+  </select>
   <select id="aspect" class="host-only" aria-label="Aspect ratio" title="Screen shape the game is told about, the page reloads to apply it">
     <option value="4:3">4:3</option>
     <option value="16:9">16:9</option>
@@ -271,6 +275,7 @@ document.addEventListener('pointerdown', (e) => {
 });
 const canvas = document.getElementById('canvas');
 const params = new URLSearchParams(location.search);
+const sdlGpuBuild = '@PS2_WEB_SDL_GPU_JS@' === 'true';
 const guestRoom = params.get('join');
 if (guestRoom) document.body.classList.add('guest');
 
@@ -357,6 +362,32 @@ scaleSelect.addEventListener('change', () => {
   url.searchParams.delete('PS2_SCALE');
   location.href = url.href;
 });
+
+// Startup-only renderer options use URL overrides first, then saved values.
+function rendererSelect(id, parameter, values, fallback, fromUrl, toUrl) {
+  const select = document.getElementById(id);
+  const storage = 'ps2web-' + id;
+  let value = fromUrl();
+  if (value === null) {
+    try { value = localStorage.getItem(storage); } catch (e) {}
+  }
+  value = values.includes(value) ? value : fallback;
+  select.value = value;
+  select.addEventListener('change', () => {
+    try { localStorage.setItem(storage, select.value); } catch (e) {}
+    const url = new URL(location.href);
+    if (toUrl) toUrl(url.searchParams, select.value);
+    else url.searchParams.set(parameter, select.value);
+    location.href = url.href;
+  });
+  return value;
+}
+const deinterlace = rendererSelect('deinterlace', 'deinterlace', ['blend', 'off'], 'blend',
+  () => params.has('PS2_NO_DEINTERLACE') ? 'off' : params.get('deinterlace'),
+  (query, value) => {
+    query.delete('PS2_NO_DEINTERLACE');
+    query.set('deinterlace', value);
+  });
 
 const aspectSelect = document.getElementById('aspect');
 let aspect = params.get('aspect');
@@ -1065,16 +1096,32 @@ async function chooseGpu() {
     return 'WebGPU has no adapter, software renderer';
   }
   if (adapter.info.isFallbackAdapter || adapter.info.architecture === 'swiftshader') Module.gpuHelp = webgpuHelp(true);
-  if (navigator.userAgent.includes('Firefox/')) {
+  console.log('[gpu check] browser adapter probe:', {
+    vendor: adapter.info.vendor, architecture: adapter.info.architecture,
+    device: adapter.info.device, description: adapter.info.description,
+    fallback: adapter.info.isFallbackAdapter
+  });
+  if (Module.presentCopy) return 'Frame copy requested';
+  // SDL_GPU direct presentation has been exercised in Firefox. Keep the
+  // legacy backend's original compatibility policy and the explicit copy mode.
+  if (!sdlGpuBuild && navigator.userAgent.includes('Firefox/') && !params.has('direct')) {
     Module.presentCopy = true;
     return 'Firefox, frames copied to the page';
   }
+  const probe = async (power) => {
+    try {
+      return await canPresent(power);
+    } catch (error) {
+      console.warn('[gpu check] ' + power + ': ' + error);
+      return null;
+    }
+  };
   const forced = params.get('gpu');
   if (forced !== 'low') {
-    const name = await canPresent('high-performance');
+    const name = await probe('high-performance');
     if (name) return 'GPU ' + name;
   }
-  const name = await canPresent('low-power');
+  const name = await probe('low-power');
   if (name) {
     Module.ENV.PS2_GPU_LOW_POWER = '1';
     return 'GPU ' + name;
@@ -1085,6 +1132,7 @@ async function chooseGpu() {
 
 let frames = 0, last = performance.now(), lastGpu = 0, lastEmuIdle = 0, lastRenderIdle = 0, lastVuIdle = 0, lastInterpreted = 0;
 let shown = 0, fresh = false;
+let lastGpuHost = -1;
 const countShown = () => {
   if (fresh) ++shown;
   fresh = false;
@@ -1117,6 +1165,12 @@ var Module = {
     statePending = null;
     if (success) resolve();
     else reject(new Error(loading ? 'Quick load failed. Reload the player to continue safely.' : 'Could not capture the game. Your previous quick save is unchanged.'));
+  },
+  reportGraphics: (gpu, direct, copy) => {
+    Module.gpuInfo = (gpu ? 'SDL_GPU WebGPU compute' : 'Software GS') +
+      (direct ? ', direct canvas' : copy ? ', 2D canvas copy' : ', no presentation');
+    statusEl.textContent = 'Running, ' + Module.gpuInfo;
+    console.log('[graphics] ' + Module.gpuInfo);
   },
   refreshVideoControls: () => {
     const available = Module.videoEffectsAvailable ?? (!!navigator.gpu && !Module.gpuHelp && !Module.presentCopy && !Module.noSurface);
@@ -1153,6 +1207,8 @@ var Module = {
     }
     for (const [key, value] of params) if (key.startsWith('PS2_')) Module.ENV[key] = value;
     Module.ENV.PS2_SCALE = scale;
+    if (deinterlace === 'off') Module.ENV.PS2_NO_DEINTERLACE = '1';
+    else delete Module.ENV.PS2_NO_DEINTERLACE;
     Module.addRunDependency('disc');
     Promise.all([fetch(Module.discUrl, { method: 'HEAD' }), chooseGpu().catch((e) => 'GPU check failed: ' + e)]).then(([r, gpu]) => {
       Module.discSize = Number(r.headers.get('content-length')) || 0;
@@ -1175,6 +1231,10 @@ var Module = {
     const now = performance.now();
     if (now - last >= 1000) {
       const gpu = Module._ps2web_gpu_ms();
+      const gpuHost = Module.gpuTimingAvailable === false ? Module._ps2web_gpu_host_ms() : -1;
+      const hostStats = lastGpuHost >= 0 && gpuHost >= lastGpuHost ?
+        '   GPU host ' + ((gpuHost - lastGpuHost) / frames).toFixed(2) + ' ms/frame' : '';
+      lastGpuHost = gpuHost;
       const memory = (Module.HEAPU8.length / 1048576).toFixed(0);
       const emuIdle = Module._ps2web_idle_ms(0), renderIdle = Module._ps2web_idle_ms(1), vuIdle = Module._ps2web_idle_ms(2), span = now - last;
       const interpreted = Module._ps2web_vu_interpreted();
@@ -1182,7 +1242,7 @@ var Module = {
                             '   idle emu ' + ((emuIdle - lastEmuIdle) / span * 100).toFixed(0) + '% vu ' + ((vuIdle - lastVuIdle) / span * 100).toFixed(0) +
                             '% gs ' + ((renderIdle - lastRenderIdle) / span * 100).toFixed(0) +
                             '%   heap ' + memory + ' MB   audio ' + Module.audioQueuedMs().toFixed(0) + ' ms' +
-                            (interpreted > lastInterpreted ? '   vu1 interpreted ' + Math.round((interpreted - lastInterpreted) * 1000 / span) + '/s' : '');
+                            (interpreted > lastInterpreted ? '   vu1 interpreted ' + Math.round((interpreted - lastInterpreted) * 1000 / span) + '/s' : '') + hostStats;
       if (statsLog) console.log('[stats] ' + statsEl.textContent.replace(/\s+/g, ' '));
       lastInterpreted = interpreted;
       lastEmuIdle = emuIdle;

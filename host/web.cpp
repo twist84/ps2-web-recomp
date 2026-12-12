@@ -476,6 +476,14 @@ extern "C" EMSCRIPTEN_KEEPALIVE void ps2web_stream(int on) { g_streaming.store(o
 extern "C" EMSCRIPTEN_KEEPALIVE void ps2web_video_options(int flags) { ps2::set_video_options(static_cast<std::uint32_t>(flags)); }
 
 extern "C" EMSCRIPTEN_KEEPALIVE double ps2web_gpu_ms() { return ps2::gpu_busy_ms(); }
+extern "C" EMSCRIPTEN_KEEPALIVE double ps2web_gpu_host_ms()
+{
+#ifdef PS2_SDL_GPU
+    return ps2::gs::gpu::host_api_ms();
+#else
+    return -1.0;
+#endif
+}
 extern "C" EMSCRIPTEN_KEEPALIVE double ps2web_frames() { return static_cast<double>(ps2::frames_run()); }
 extern "C" EMSCRIPTEN_KEEPALIVE double ps2web_primitives() { return static_cast<double>(ps2::primitives_drawn()); }
 extern "C" EMSCRIPTEN_KEEPALIVE void *ps2web_audio_ring() { return &g_audio; }
@@ -567,7 +575,11 @@ int main(int argc, char **argv) {
         if (Module.refreshVideoControls) Module.refreshVideoControls();
     }, surface);
 #ifdef PS2_SDL_GPU
-    EM_ASM({ Module.gpuTimingAvailable = false; });
+    const bool gpu_compute = ps2::gs::gpu::mode() != ps2::gs::gpu::Mode::off;
+    EM_ASM({
+        Module.gpuTimingAvailable = false;
+        if (Module.reportGraphics) Module.reportGraphics(!!$0, !!$1, !!$2);
+    }, gpu_compute, surface, copy);
     std::fprintf(stderr, "[web] SDL_GPU build: %s\n", surface ? "presenting through SDL_GPU WebGPU" :
                  copy ? "presenting through a 2D canvas copy" : "not presenting");
 #else

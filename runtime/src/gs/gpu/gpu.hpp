@@ -29,6 +29,9 @@ struct SurfaceTarget {
 bool attach_sdl_window(SDL_Window *window);
 void shutdown_sdl_gpu();
 void discard_download();
+// Cumulative measured host API wall time, or -1 when profiling is disabled.
+// Read on the render owner; does not query the GPU or wait for a fence.
+double host_api_ms();
 #ifdef PS2_SDL_GPU_TEST
 bool test_present_mode_policy();
 const char *test_present_mode_name();

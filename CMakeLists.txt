@@ -170,6 +170,7 @@ if(PS2_BUILD_TESTS AND NOT EMSCRIPTEN)
             set_tests_properties(sdl_gpu_${scale}x PROPERTIES TIMEOUT 45 SKIP_RETURN_CODE 77
                 ENVIRONMENT "SDL_VIDEO_DRIVER=dummy;PS2_GS=gpu;PS2_SCALE=${scale}")
         endforeach()
+        set_property(TEST sdl_gpu_1x APPEND PROPERTY ENVIRONMENT "PS2_SDL_GPU_PROFILE=1")
         add_test(NAME sdl_gpu_present COMMAND sdl_gpu_test --present)
         set_tests_properties(sdl_gpu_present PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
             ENVIRONMENT "PS2_GS=gpu;PS2_SCALE=1;PS2_SDL_GPU_PRESENT_MODE=auto")
@@ -181,6 +182,7 @@ if(PS2_BUILD_TESTS AND NOT EMSCRIPTEN)
     endif()
     if(TARGET SDL3::SDL3)
         add_executable(sdl3_window_test tests/sdl3_window_test.cpp host/window.cpp)
+        target_compile_definitions(sdl3_window_test PRIVATE PS2_SDL3_WINDOW_TEST)
         target_include_directories(sdl3_window_test PRIVATE host)
         target_link_libraries(sdl3_window_test PRIVATE ps2runtime SDL3::SDL3)
         add_test(NAME sdl3_window COMMAND sdl3_window_test)
@@ -221,11 +223,18 @@ if(PS2_GENERATED)
             target_link_options(ps2web PRIVATE "SHELL:--preload-file \"${PS2_WEB_PATCHES}@/game/patches.txt\"")
         endif()
         target_link_libraries(ps2web PRIVATE ps2game ps2runtime)
+        if(PS2_SDL_GPU)
+            set(PS2_WEB_SDL_GPU_JS true)
+        else()
+            set(PS2_WEB_SDL_GPU_JS false)
+        endif()
+        set(PS2_WEB_SHELL "${CMAKE_CURRENT_BINARY_DIR}/ps2web-shell.html")
+        configure_file(web/shell.html "${PS2_WEB_SHELL}" @ONLY)
         target_link_options(ps2web PRIVATE --profiling-funcs -sJSPI -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=268435456 -sPTHREAD_POOL_SIZE=2 -sALLOW_TABLE_GROWTH=1 -lidbfs.js -sSTACK_SIZE=16777216 -sENVIRONMENT=web
-            -sEXPORTED_FUNCTIONS=_main,_ps2web_pad,_ps2web_pad_connected,_ps2web_resize,_ps2web_gpu_ms,_ps2web_frames,_ps2web_primitives,_ps2web_audio_ring,_ps2web_audio_queued_ms,_ps2web_idle_ms,_ps2web_vu_interpreted,_ps2web_quick_state,_ps2web_video_options,_ps2web_stream
+            -sEXPORTED_FUNCTIONS=_main,_ps2web_pad,_ps2web_pad_connected,_ps2web_resize,_ps2web_gpu_ms,_ps2web_gpu_host_ms,_ps2web_frames,_ps2web_primitives,_ps2web_audio_ring,_ps2web_audio_queued_ms,_ps2web_idle_ms,_ps2web_vu_interpreted,_ps2web_quick_state,_ps2web_video_options,_ps2web_stream
             -sEXPORTED_RUNTIME_METHODS=callMain,addRunDependency,removeRunDependency,HEAPU8,ENV
-            --shell-file ${CMAKE_SOURCE_DIR}/web/shell.html --preload-file ${PS2_WEB_ELF}@/game/core.elf)
-        set_target_properties(ps2web PROPERTIES SUFFIX ".html" LINK_DEPENDS ${CMAKE_SOURCE_DIR}/web/shell.html)
+            --shell-file "${PS2_WEB_SHELL}" --preload-file ${PS2_WEB_ELF}@/game/core.elf)
+        set_target_properties(ps2web PROPERTIES SUFFIX ".html" LINK_DEPENDS "${PS2_WEB_SHELL};${PS2_WEB_ELF};${PS2_WEB_PATCHES};${PS2_WEB_BOOT_FILE}")
         return()
     endif()
 

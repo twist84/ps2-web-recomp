@@ -1,6 +1,7 @@
 #include "window.hpp"
 
 #include "ps2/system.hpp"
+#include "ps2/video.hpp"
 #ifdef PS2_SDL_GPU
 #include "../runtime/src/gs/gpu/gpu.hpp"
 #endif
@@ -70,7 +71,7 @@ SDL_MetalView g_metal_view = nullptr;
 SDL_Gamepad *g_pads[2] = {};
 std::uint32_t g_tex_w = 0, g_tex_h = 0;
 std::uint64_t g_last = 0;
-bool g_audio_stalled = false;
+std::atomic<bool> g_audio_stalled{false};
 std::vector<std::uint32_t> g_pixels;
 bool g_gpu_present = false;
 
@@ -351,12 +352,18 @@ void show_speed() {
     static std::uint64_t start = 0, frames = 0;
     static double cpu_start = 0.0, gpu_start = 0.0, emu_start = 0.0, vu_start = 0.0, gs_start = 0.0;
     static std::uint64_t interpreted_start = 0;
+#ifdef PS2_SDL_GPU
+    static double host_start_ms = -1.0;
+#endif
     const auto emu_idle = [] { return ps2::thread_waited_ms(0) + g_paced_ms.load(); };
     const std::uint64_t now = SDL_GetPerformanceCounter();
     if (!start) {
         start = now;
         cpu_start = process_cpu_seconds();
         gpu_start = ps2::gpu_busy_ms();
+#ifdef PS2_SDL_GPU
+        host_start_ms = ps2::gs::gpu::host_api_ms();
+#endif
         emu_start = emu_idle();
         vu_start = ps2::vu_thread_idle_ms();
         gs_start = ps2::thread_waited_ms(2);
@@ -367,7 +374,7 @@ void show_speed() {
     if (seconds < 1.0) return;
     const double cpu = process_cpu_seconds(), gpu = ps2::gpu_busy_ms(), emu = emu_idle(), vu = ps2::vu_thread_idle_ms(), gs = ps2::thread_waited_ms(2);
     const std::uint64_t interpreted = ps2::vu1_interpreted_calls();
-    char title[256];
+    char title[320];
     char gpu_usage[32] = "n/a";
     if (gpu > 0.0 && gpu >= gpu_start)
     {
@@ -381,6 +388,16 @@ void show_speed() {
         const std::size_t used = std::strlen(title);
         std::snprintf(title + used, sizeof title - used, "  vu1 interpreted %.0f/s", static_cast<double>(interpreted - interpreted_start) / seconds);
     }
+#ifdef PS2_SDL_GPU
+    const double host_ms = ps2::gs::gpu::host_api_ms();
+    if (host_start_ms >= 0.0 && host_ms >= host_start_ms)
+    {
+        const std::size_t used = std::strlen(title);
+        std::snprintf(title + used, sizeof title - used, "  GPU host %.2f ms/frame",
+                      (host_ms - host_start_ms) / static_cast<double>(frames));
+    }
+    host_start_ms = host_ms;
+#endif
     SDL_SetWindowTitle(g_window, title);
     start = now;
     frames = 0;
@@ -404,6 +421,29 @@ void queue_audio(const std::int16_t *samples, std::size_t frames) {
     if (queued < 0 || queued > (g_audio_stalled ? 80 : 500) * kAudioBytesPerMs) { return; }
     SDL_PutAudioStreamData(g_audio, samples, static_cast<int>(frames * 4));
 }
+
+#ifdef PS2_SDL3_WINDOW_TEST
+bool test_audio_queue_impl()
+{
+    // The dummy device is paused to make the queue assertions deterministic.
+    if (!g_audio || !SDL_PauseAudioStreamDevice(g_audio) || !SDL_ClearAudioStream(g_audio))
+    {
+        return false;
+    }
+    const std::int16_t samples[96 * 2] = {};
+    queue_audio(samples, 96);
+    bool ok = SDL_GetAudioStreamQueued(g_audio) == sizeof(samples);
+    // Verify the production queue's overload guard, without waiting for playback.
+    std::vector<std::int16_t> backlog(501 * 48 * 2);
+    ok = ok && SDL_PutAudioStreamData(g_audio, backlog.data(), static_cast<int>(backlog.size() * sizeof(std::int16_t)));
+    const int queued = SDL_GetAudioStreamQueued(g_audio);
+    queue_audio(samples, 96);
+    ok = ok && queued > 500 * kAudioBytesPerMs && SDL_GetAudioStreamQueued(g_audio) == queued;
+    const bool cleared = SDL_ClearAudioStream(g_audio);
+    const bool resumed = SDL_ResumeAudioStreamDevice(g_audio);
+    return ok && cleared && resumed;
+}
+#endif
 
 void close_window()
 {
@@ -434,6 +474,13 @@ void close_window()
 }
 
 }
+
+#ifdef PS2_SDL3_WINDOW_TEST
+bool test_window_audio_queue()
+{
+    return test_audio_queue_impl();
+}
+#endif
 
 bool open_window(bool fullscreen)
 {
@@ -477,6 +524,18 @@ bool open_window(bool fullscreen)
 int run_window(const std::function<int()> &emulate) {
     ps2::init_graphics();
     g_gpu_present = attach_gpu();
+    if (const char *aa = std::getenv("PS2_EDGE_AA"); aa && std::atoi(aa) != 0)
+    {
+        if (g_gpu_present)
+        {
+            ps2::set_video_options(ps2::video_options() | 1u);
+            std::fprintf(stderr, "[window] Edge antialiasing enabled\n");
+        }
+        else
+        {
+            std::fprintf(stderr, "[window] Edge antialiasing requires direct GPU presentation\n");
+        }
+    }
     std::fprintf(stderr, "[window] %s\n", g_gpu_present ? "presenting through WebGPU" : "presenting through SDL");
     if (!g_gpu_present && !create_renderer()) { close_window(); return 1; }
     const bool threads = !std::getenv("PS2_ONE_THREAD") && !std::getenv("PS2_TIME") && ps2::g_options.frames_dir.empty();

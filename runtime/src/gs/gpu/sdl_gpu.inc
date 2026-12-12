@@ -471,12 +471,34 @@ bool create_pipelines()
 
 bool init_sdl_gpu(Mode mode)
 {
-    g_device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_WGSL, false, "webgpu");
+    if (!(SDL_WasInit(SDL_INIT_VIDEO) & SDL_INIT_VIDEO) && !SDL_InitSubSystem(SDL_INIT_VIDEO))
+    {
+        std::fprintf(stderr, "[gpu] SDL video initialization failed: %s\n", SDL_GetError());
+        return false;
+    }
+    const auto properties = SDL_CreateProperties();
+    if (!properties)
+    {
+        return false;
+    }
+    SDL_SetBooleanProperty(properties, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_WGSL_BOOLEAN, true);
+    SDL_SetBooleanProperty(properties, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, false);
+    SDL_SetBooleanProperty(properties, SDL_PROP_GPU_DEVICE_CREATE_PREFERLOWPOWER_BOOLEAN,
+                           std::getenv("PS2_GPU_LOW_POWER") != nullptr);
+    SDL_SetStringProperty(properties, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, "webgpu");
+    g_device = SDL_CreateGPUDeviceWithProperties(properties);
+    SDL_DestroyProperties(properties);
     if (!g_device)
     {
         std::fprintf(stderr, "[gpu] SDL WebGPU driver unavailable: %s\n", SDL_GetError());
         return false;
     }
+    const auto info = SDL_GetGPUDeviceProperties(g_device);
+    const char *driver = SDL_GetGPUDeviceDriver(g_device);
+    std::fprintf(stderr, "[gpu] SDL_GPU driver: %s; adapter: %s; driver info: %s\n",
+                 driver ? driver : "unknown",
+                 SDL_GetStringProperty(info, SDL_PROP_GPU_DEVICE_NAME_STRING, "unreported"),
+                 SDL_GetStringProperty(info, SDL_PROP_GPU_DEVICE_DRIVER_INFO_STRING, "unreported"));
     std::vector<std::uint32_t> tables;
     swizzle_tables(tables);
     g_data_size = kInitialDataSize;
@@ -719,10 +741,12 @@ SDL_GPUPresentMode select_present_mode(const char *setting, TryMode try_mode)
 
 bool claim_window(SDL_Window *window)
 {
+    std::fprintf(stderr, "[gpu] Claiming SDL_GPU window...\n");
     if (!SDL_ClaimWindowForGPUDevice(g_device, window))
     {
         return false;
     }
+    std::fprintf(stderr, "[gpu] SDL_GPU window claimed\n");
 #ifdef __EMSCRIPTEN__
     // Browser compositors own presentation timing. Do not request native modes.
     const char *setting = "vsync";
@@ -760,6 +784,7 @@ bool claim_window(SDL_Window *window)
         SDL_ReleaseWindowFromGPUDevice(g_device, window);
         return SDL_SetError("Unable to restore SDL_GPU VSync swapchain");
     }
+    std::fprintf(stderr, "[gpu] Creating SDL_GPU swapchain blit pipeline...\n");
     g_blit = create_blit_pipeline(SDL_GetGPUSwapchainTextureFormat(g_device, window));
     if (!g_blit)
     {

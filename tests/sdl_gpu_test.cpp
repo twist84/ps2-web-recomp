@@ -1,4 +1,5 @@
 #include "gs/gpu/gpu.hpp"
+#include "ps2/video.hpp"
 #include <SDL3/SDL.h>
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
@@ -191,6 +192,15 @@ static int run_tests(int argc)
         return 1;
     }
 
+    const char *profile = std::getenv("PS2_SDL_GPU_PROFILE");
+    const bool profiling = profile && std::atoi(profile) != 0;
+    const double host_before = gpu::host_api_ms();
+    if ((profiling && host_before < 0.0) || (!profiling && host_before != -1.0))
+    {
+        std::fprintf(stderr, "SDL_GPU host profiling availability mismatch\n");
+        return 1;
+    }
+
     if (!gpu::test_upload_staging_reuse())
     {
         std::fprintf(stderr, "SDL_GPU upload staging reuse or snapshot preservation failed\n");
@@ -215,6 +225,13 @@ static int run_tests(int argc)
     if (!gpu::test_compact_uniforms_and_data_growth())
     {
         std::fprintf(stderr, "SDL_GPU compact uniform or command-data growth failed\n");
+        return 1;
+    }
+    const double host_after = gpu::host_api_ms();
+    if ((profiling && (host_after < host_before || host_after <= 0.0)) ||
+        (!profiling && host_after != -1.0))
+    {
+        std::fprintf(stderr, "SDL_GPU host timing accumulation mismatch\n");
         return 1;
     }
     const char *setting = std::getenv("PS2_SCALE");
@@ -294,6 +311,24 @@ static int run_tests(int argc)
     {
         return 1;
     }
+    // The display-only AA flag must not change a uniform progressive image.
+    // Exercise the real blit shader with both flag values at each scale.
+    std::fill(vram.begin(), vram.end(), color);
+    gpu::write_state(vram, 1, {});
+    src.fbp = 0;
+    src.halved = false;
+    std::vector<std::uint32_t> aa_off, aa_on;
+    ps2::set_video_options(0);
+    const bool plain = gpu::test_blit(src, height, aa_off);
+    ps2::set_video_options(1);
+    const bool smooth = gpu::test_blit(src, height, aa_on);
+    ps2::set_video_options(0);
+    if (!plain || !smooth || aa_off != aa_on ||
+        std::none_of(aa_on.begin(), aa_on.end(), [=](auto pixel) { return pixel == (0xff000000u | color); }))
+    {
+        std::fprintf(stderr, "SDL_GPU antialiasing flat-image parity failed\n");
+        return 1;
+    }
 #ifndef __EMSCRIPTEN__
     if (argc > 1)
     {
@@ -315,11 +350,39 @@ static int run_tests(int argc)
                 std::fprintf(stderr, "Unexpected SDL_GPU presentation mode\n");
                 ok = false;
             }
-            ok = ok && gpu::present({0, 1, 0, 0, 0, 13, 9, false}) && SDL_SetWindowSize(window, 480, 270);
-            SDL_PumpEvents();
-            for (int i = 0; ok && i < 2; ++i)
+            const gpu::DisplaySource progressive{0, 1, 0, 0, 0, 13, 9, false};
+            const auto present_frame = [&]
+            {
+                SDL_PumpEvents();
+                const auto before = gpu::test_presented_frames();
+                if (!gpu::present(progressive)) { return false; }
+                gpu::wait_idle();
+                return gpu::test_presented_frames() > before;
+            };
+            ok = ok && present_frame() && SDL_SetWindowSize(window, 480, 270) &&
+                 SDL_SyncWindow(window);
+            int actual_w = 0, actual_h = 0;
+            ok = ok && SDL_GetWindowSize(window, &actual_w, &actual_h) &&
+                 actual_w == 480 && actual_h == 270 && present_frame();
+            // Exercise transitions only once, in the default presentation policy.
+            if (ok && (!requested || std::strcmp(requested, "auto") == 0))
+            {
+                ok = SDL_SetWindowFullscreen(window, true) && SDL_SyncWindow(window) &&
+                     (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) && present_frame() &&
+                     SDL_SetWindowFullscreen(window, false) && SDL_SyncWindow(window) &&
+                     !(SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) && present_frame();
+                if (ok)
+                {
+                    const auto before = gpu::test_presented_frames();
+                    ok = SDL_HideWindow(window) && SDL_SyncWindow(window) &&
+                         gpu::present(progressive) && gpu::test_presented_frames() == before &&
+                         SDL_ShowWindow(window) && SDL_SyncWindow(window) && present_frame();
+                }
+            }
+            if (ok)
             {
                 ok = gpu::present({0, 1, 0, 0, 0, 13, 18, true});
+                gpu::wait_idle();
             }
         }
         gpu::shutdown_sdl_gpu();
