@@ -208,11 +208,6 @@ static int run_tests(int argc)
         return 1;
     }
 
-    if (!gpu::test_pre_dispatch_reordering())
-    {
-        std::fprintf(stderr, "SDL_GPU upload/CLUT reordering parity failed\n");
-        return 1;
-    }
     if (!gpu::test_upload_group_planner())
     {
         std::fprintf(stderr, "GPU upload group planner regression failed\n");
@@ -231,6 +226,11 @@ static int run_tests(int argc)
     }
     if (!check_texture_uploads() || !check_deferred_downloads())
     {
+        return 1;
+    }
+    if (!gpu::test_pre_dispatch_reordering())
+    {
+        std::fprintf(stderr, "SDL_GPU upload/CLUT reordering parity failed\n");
         return 1;
     }
     if (!gpu::test_fused_readbacks())
