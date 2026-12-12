@@ -27,7 +27,7 @@ int usage() {
                  "              [--disc image.iso] [--memcard card.ps2] [--pal | --ntsc] [--trace-syscalls] [--trace-io] [--trace-threads]\n"
                  "              [--trace-iop] [--trace-iop-hle] [--frames-dir dir] [--frame-every n]\n"
                  "              [--press frame:button[+button][:frames]]... [--window] [--fullscreen]\n"
-                 "              [--save-state frame:file] [--load-state file] [--widescreen] [--patches file]\n"
+                 "              [--save-state frame:file] [--load-state file] [--widescreen] [--aspect 4:3|16:9|21:9|32:9] [--patches file]\n"
                  "with --load-state, the frames of --frames, --press, --axis and --save-state count on from the snapshot's\n");
     return 2;
 }
@@ -48,7 +48,16 @@ std::filesystem::path learn_in_game_folder() {
     const std::filesystem::path entries = game / "entries.txt";
     if (ps2::g_options.disc_path.empty() || !std::filesystem::exists(entries)) return {};
     ps2::g_options.interpret = true;
-    if (std::filesystem::is_directory(game / "vu1")) ps2::g_options.vu_record_dir = (game / "vu1").string();
+    std::error_code error;
+    std::filesystem::create_directories(game / "vu1", error);
+    if (!error)
+    {
+        ps2::g_options.vu_record_dir = (game / "vu1").string();
+    }
+    else
+    {
+        std::fprintf(stderr, "[learn] Cannot create VU1 capture directory: %s\n", error.message().c_str());
+    }
     std::ifstream file(entries);
     for (std::string token; file >> token;) g_known_entries.insert(token);
     ps2::g_options.on_miss = [entries](const std::string &token) {
@@ -79,6 +88,13 @@ int main(int argc, char **argv) {
         else if (a == "--misses" && i + 1 < argc) ps2::g_options.misses_path = argv[++i];
         else if (a == "--trace-syscalls") ps2::g_options.trace_syscalls = true;
         else if (a == "--widescreen") ps2::g_options.widescreen = true;
+        else if (a == "--aspect" && i + 1 < argc)
+        {
+            const std::string ratio = argv[++i];
+            if (ratio != "4:3" && ratio != "16:9" && ratio != "21:9" && ratio != "32:9") return usage();
+            ps2::g_options.widescreen = ratio != "4:3";
+            ps2::g_options.wide_units = ratio == "32:9" ? 32 : ratio == "21:9" ? 21 : 16;
+        }
         else if (a == "--patches" && i + 1 < argc) {
             if (!ps2::load_patches(argv[++i])) return usage();
         }
@@ -156,8 +172,12 @@ int main(int argc, char **argv) {
             const int result = emulate();
             const std::size_t new_programs = program_count(ps2::g_options.vu_record_dir) - programs;
             if (g_new_entries || new_programs)
-                std::fprintf(stderr, "[learn] %zu entry points and %zu VU1 programs this build lacks were written to %s, port.sh translates them on its next run\n",
+                std::fprintf(stderr, "[learn] %zu entry points and %zu VU1 programs this build lacks were written to %s\n",
                              g_new_entries, new_programs, game.string().c_str());
+            if (new_programs)
+            {
+                std::fprintf(stderr, "[learn] The next ps2ctl run %s will compile new VU1 programs.\n", game.filename().string().c_str());
+            }
             return result;
         });
     }

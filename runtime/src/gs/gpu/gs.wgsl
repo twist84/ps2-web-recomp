@@ -459,6 +459,7 @@ const F_FBA: u32 = 4096u;
 const F_TCC: u32 = 8192u;
 const F_BILINEAR: u32 = 16384u;
 const F_AEM: u32 = 32768u;
+const F_SPRITE_CLAMP: u32 = 65536u;
 
 fn load_setup(at: u32) -> Setup {
     var s: Setup;
@@ -570,6 +571,25 @@ fn fetch(s: Setup, xi: i32, yi: i32, k: u32) -> u32 {
     return convert(s, load_texel(addr(s.tf, x, y), k));
 }
 
+const UPSCALED_DECODE: u32 = 0x80000000u;
+
+fn upscaled_wrap(v: i32, size: u32, m: u32, mn: u32, mx: u32) -> u32 {
+    switch m {
+        case 0u { return u32(v) & (size - 1u); }
+        case 1u { return u32(clamp(v, 0, i32(size) - 1)); }
+        case 2u { return u32(clamp(v, i32(mn * 2u), i32((mx + 1u) * 2u) - 1)); }
+        default { return (u32(v) & (mn * 2u + 1u)) | (mx * 2u); }
+    }
+}
+
+fn upscaled_fetch(s: Setup, xi: i32, yi: i32) -> u32 {
+    let width = 2u << s.tw;
+    let height = 2u << s.th;
+    let x = upscaled_wrap(xi, width, mode(s, 24u, 2u), s.minu, s.maxu);
+    let y = upscaled_wrap(yi, height, mode(s, 26u, 2u), s.minv, s.maxv);
+    return decoded[(s.dec & ~UPSCALED_DECODE) + y * width + x];
+}
+
 fn convert(s: Setup, raw: u32) -> u32 {
     switch s.tpsm {
         case 0x00u, 0x30u {
@@ -606,6 +626,20 @@ fn convert(s: Setup, raw: u32) -> u32 {
 }
 
 fn sample(s: Setup, uin: f32, vin: f32, k: u32) -> u32 {
+    if (s.dec != 0xFFFFFFFFu && (s.dec & UPSCALED_DECODE) != 0u) {
+        let su = uin * 2.0;
+        let sv = vin * 2.0;
+        if (!has(s, F_BILINEAR)) {
+            return upscaled_fetch(s, i32(floor(su)), i32(floor(sv)));
+        }
+        let u = su - 0.5;
+        let v = sv - 0.5;
+        let x0 = i32(floor(u));
+        let y0 = i32(floor(v));
+        return blend4(upscaled_fetch(s, x0, y0), upscaled_fetch(s, x0 + 1, y0),
+            upscaled_fetch(s, x0, y0 + 1), upscaled_fetch(s, x0 + 1, y0 + 1),
+            u - f32(x0), v - f32(y0));
+    }
     if (!has(s, F_BILINEAR)) {
         return fetch(s, i32(floor(uin)), i32(floor(vin)), k);
     }
@@ -953,6 +987,17 @@ fn edge_in(w: f32, inclusive: u32) -> bool {
     return w > 0.0 || (w == 0.0 && inclusive != 0u);
 }
 
+// Keep the filter footprint inside one sprite's atlas rectangle. Coordinates
+// are in source texels, even when the decoded texture is doubled.
+fn sprite_axis(value: f32, a: f32, b: f32, size: f32) -> f32 {
+    let lo = min(a, b);
+    let hi = max(a, b);
+    if (lo < 0.0 || hi > size || hi - lo < 1.0) {
+        return value;
+    }
+    return clamp(value, floor(lo) + 0.5, ceil(hi) - 0.5);
+}
+
 fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
     let kind = data[p + 1u];
     var at: Attr;
@@ -1007,8 +1052,11 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
             if (point && abs(dv) >= abs(dy) * 0.999) {
                 uy = f32(y);
             }
-            let cx = f32(x);
-            let cy = f32(y);
+            // Use the same sample position for textured sprite coverage
+            // and interpolation. Keep whole-pixel coverage for untextured
+            // sprites and axes snapped above for framebuffer copies.
+            let cx = select(f32(x), ux, has(s, F_TME));
+            let cy = select(f32(y), uy, has(s, F_TME));
             if (SCALE > 1u && (cx < min(x0, x0 + dx) || cx >= max(x0, x0 + dx) || cy < min(y0, y0 + dy) || cy >= max(y0, y0 + dy))) {
                 return;
             }
@@ -1022,6 +1070,15 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
             }
             let c = vertex_attr(p, 1u);
             at = Attr(c.x, c.y, c.z, c.w, a.x + (b.x - a.x) * tx, a.y + (b.y - a.y) * ty, b.z, b.w, data[p + 24u]);
+            if (has(s, F_SPRITE_CLAMP)) {
+                let size = vec2<f32>(f32(1u << s.tw), f32(1u << s.th));
+                let q = select(b.z, 1.0, b.z == 0.0);
+                let units = select(vec2<f32>(q) / size, vec2<f32>(16.0), has(s, F_FST));
+                let start = a.xy / units;
+                let end = b.xy / units;
+                at.s = sprite_axis(at.s / units.x, start.x, end.x, size.x) * units.x;
+                at.t = sprite_axis(at.t / units.y, start.y, end.y, size.y) * units.y;
+            }
         }
         case 2u {
             let x0 = fat(p + 4u);
@@ -1074,6 +1131,10 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
     plot(s, x, y, k, at);
 }
 
+fn decode_source(s: Setup, xi: i32, yi: i32) -> u32 {
+    return convert(s, load_at(addr(s.tf, texel_x(s, xi), texel_y(s, yi)), 0u));
+}
+
 @compute @workgroup_size(64)
 fn decode(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x + gid.y * 64u * 1024u;
@@ -1083,7 +1144,22 @@ fn decode(@builtin(global_invocation_id) gid: vec3<u32>) {
     let s = load_setup(prm(0u));
     let x = i & ((1u << s.tw) - 1u);
     let y = i >> s.tw;
-    decoded[prm(1u) + i] = convert(s, load_at(addr(s.tf, x, y), 0u));
+    let center = convert(s, load_at(addr(s.tf, x, y), 0u));
+    if ((s.dec & UPSCALED_DECODE) == 0u) {
+        decoded[prm(1u) + i] = center;
+        return;
+    }
+    let north = decode_source(s, i32(x), i32(y) - 1);
+    let west = decode_source(s, i32(x) - 1, i32(y));
+    let east = decode_source(s, i32(x) + 1, i32(y));
+    let south = decode_source(s, i32(x), i32(y) + 1);
+    let edge = north != south && west != east;
+    let width = 2u << s.tw;
+    let out = prm(1u) + (y * 2u) * width + x * 2u;
+    decoded[out] = select(center, west, edge && west == north);
+    decoded[out + 1u] = select(center, east, edge && north == east);
+    decoded[out + width] = select(center, west, edge && west == south);
+    decoded[out + width + 1u] = select(center, east, edge && south == east);
 }
 
 @compute @workgroup_size(64)

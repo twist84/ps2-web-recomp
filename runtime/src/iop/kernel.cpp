@@ -431,7 +431,8 @@ std::uint32_t alloc(std::uint32_t size, int mode, std::uint32_t at) {
         if (start + size <= kRamSize) chosen = start;
     }
     if (!chosen) {
-        std::fprintf(stderr, "[iop] out of memory allocating 0x%X\n", size);
+        std::fprintf(stderr, "[iop] out of memory allocating 0x%X (free 0x%X, largest block 0x%X)\n",
+                     size, free_total(), free_max());
         return 0;
     }
     g_used[chosen] = size;
@@ -740,8 +741,16 @@ bool start_module(int id, const std::string &args, std::function<void(int, int)>
     Thread *t = thread(tid);
     t->on_exit = [id, tid, argv_at, done]() {
         const std::uint32_t result = thread(tid)->context.r[2];
-        if (done) done(id, static_cast<int>(result));
+        // The loader owns this one-shot thread. Both exit paths have already
+        // marked it dormant and moved this callback off the thread object.
+        // Release its 16 KiB stack before the next module can start.
+        if (g_current == tid)
+        {
+            g_current = 0;
+        }
+        delete_thread(tid);
         free(argv_at);
+        if (done) done(id, static_cast<int>(result));
         if (g_trace_modules) std::fprintf(stderr, "[iop] module %d started, result %d\n", id, static_cast<std::int32_t>(result));
         if ((result & 3u) == 1u) {
             const Module &m = g_modules[id];

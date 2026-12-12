@@ -4,6 +4,19 @@ project(ps2-web-recomp CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+function(ps2_apply_warnings target)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /W4)
+    else()
+        target_compile_options(${target} PRIVATE -Wall -Wextra)
+    endif()
+endfunction()
+
+find_package(Threads REQUIRED)
+if(NOT EMSCRIPTEN)
+    find_package(SDL2 QUIET)
+endif()
+
 set(PS2_GENERATED "" CACHE PATH "Folder with the C++ generated for a game")
 
 if(EMSCRIPTEN)
@@ -12,6 +25,29 @@ if(EMSCRIPTEN)
 endif()
 
 if(NOT EMSCRIPTEN)
+    add_executable(ps2ctl host/cli.cpp host/capture_view.cpp host/code_windows.cpp host/core_elf.cpp host/disc_image.cpp host/patches.cpp host/regression.cpp host/web_server.cpp)
+    target_compile_features(ps2ctl PRIVATE cxx_std_23)
+    file(TO_CMAKE_PATH "${CMAKE_SOURCE_DIR}" PS2_SOURCE_DIR_NORMALIZED)
+    target_compile_definitions(ps2ctl PRIVATE "PS2_SOURCE_DIR=\"${PS2_SOURCE_DIR_NORMALIZED}\"")
+    target_link_libraries(ps2ctl PRIVATE Threads::Threads)
+    if(MSVC)
+        target_compile_options(ps2ctl PRIVATE /W4 /WX /permissive-)
+    else()
+        target_compile_options(ps2ctl PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    if(WIN32)
+        target_link_libraries(ps2ctl PRIVATE ws2_32)
+    endif()
+    if(WIN32 AND MSVC)
+        add_executable(ps2launcher WIN32 host/launcher.cpp host/patches.cpp)
+        add_dependencies(ps2launcher ps2ctl)
+        target_compile_definitions(ps2launcher PRIVATE UNICODE _UNICODE
+            "PS2_SOURCE_DIR=\"${PS2_SOURCE_DIR_NORMALIZED}\""
+            "PS2_CMAKE_PATH=\"${CMAKE_COMMAND}\""
+            "PS2_BUILD_TOOL=\"${CMAKE_MAKE_PROGRAM}\"")
+        target_link_libraries(ps2launcher PRIVATE user32 gdi32 comdlg32 shell32 ole32 uuid)
+    endif()
+
     add_executable(eerecomp
         recomp/main.cpp
         recomp/r5900.cpp
@@ -19,13 +55,15 @@ if(NOT EMSCRIPTEN)
         recomp/analysis.cpp
         recomp/codegen.cpp
         recomp/snr2.cpp)
-    target_compile_options(eerecomp PRIVATE -Wall -Wextra)
+    ps2_apply_warnings(eerecomp)
 
     add_executable(eetemplates recomp/templates.cpp)
-    target_compile_options(eetemplates PRIVATE -Wall -Wextra)
+    ps2_apply_warnings(eetemplates)
 
     find_package(ZLIB)
     if(ZLIB_FOUND)
+        target_link_libraries(ps2ctl PRIVATE ZLIB::ZLIB)
+        target_compile_definitions(ps2ctl PRIVATE PS2CTL_HAS_ZLIB)
         add_executable(mgs_stages recomp/mgs_stages.cpp)
         target_link_libraries(mgs_stages PRIVATE ZLIB::ZLIB)
     endif()
@@ -34,7 +72,7 @@ if(NOT EMSCRIPTEN)
     target_include_directories(vujit_dump PRIVATE runtime/include runtime/src)
     add_executable(vurecomp recomp/vurecomp.cpp)
     target_include_directories(vurecomp PRIVATE runtime/include)
-    target_compile_options(vurecomp PRIVATE -Wall -Wextra)
+    ps2_apply_warnings(vurecomp)
 endif()
 
 add_library(ps2runtime STATIC
@@ -69,10 +107,13 @@ add_library(ps2runtime STATIC
     runtime/src/iop/cdvdfsv.cpp)
 target_include_directories(ps2runtime PUBLIC runtime/include)
 target_include_directories(ps2runtime PRIVATE recomp)
-target_compile_options(ps2runtime PRIVATE -Wall -Wextra)
+ps2_apply_warnings(ps2runtime)
 
 set(PS2_WGPU_DIR "${CMAKE_SOURCE_DIR}/third_party/wgpu-native" CACHE PATH "wgpu-native release folder")
-if(EMSCRIPTEN OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
+if(EMSCRIPTEN OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a" OR
+   EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.dll.a" OR
+   EXISTS "${PS2_WGPU_DIR}/lib/wgpu_native.dll.lib" OR
+   EXISTS "${PS2_WGPU_DIR}/lib/wgpu_native.lib")
     set(PS2_GS_WGSL "${CMAKE_BINARY_DIR}/gs_wgsl.cpp")
     add_custom_command(OUTPUT "${PS2_GS_WGSL}"
         COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/runtime/src/gs/gpu/gs.wgsl -DOUT=${PS2_GS_WGSL} -DNAME=kGsShader -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
@@ -88,7 +129,24 @@ if(EMSCRIPTEN OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
         target_link_options(ps2runtime PUBLIC --use-port=emdawnwebgpu)
     else()
         target_include_directories(ps2runtime PRIVATE "${PS2_WGPU_DIR}/include")
-        target_link_libraries(ps2runtime PUBLIC "${PS2_WGPU_DIR}/lib/libwgpu_native.a" dl pthread m)
+        if(WIN32)
+            if(EXISTS "${PS2_WGPU_DIR}/lib/wgpu_native.dll.lib")
+                set(PS2_WGPU_IMPORT_LIB "${PS2_WGPU_DIR}/lib/wgpu_native.dll.lib")
+            elseif(EXISTS "${PS2_WGPU_DIR}/lib/wgpu_native.lib")
+                set(PS2_WGPU_IMPORT_LIB "${PS2_WGPU_DIR}/lib/wgpu_native.lib")
+            elseif(EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.dll.a")
+                set(PS2_WGPU_IMPORT_LIB "${PS2_WGPU_DIR}/lib/libwgpu_native.dll.a")
+            else()
+                message(FATAL_ERROR "No Windows wgpu-native import library found in ${PS2_WGPU_DIR}/lib")
+            endif()
+            set(PS2_WGPU_DLL "${PS2_WGPU_DIR}/lib/wgpu_native.dll")
+            if(NOT EXISTS "${PS2_WGPU_DLL}")
+                message(FATAL_ERROR "Missing ${PS2_WGPU_DLL}")
+            endif()
+            target_link_libraries(ps2runtime PUBLIC "${PS2_WGPU_IMPORT_LIB}")
+        else()
+            target_link_libraries(ps2runtime PUBLIC "${PS2_WGPU_DIR}/lib/libwgpu_native.a" dl pthread m)
+        endif()
         if(APPLE)
             target_link_libraries(ps2runtime PUBLIC "-framework Metal" "-framework QuartzCore" "-framework Foundation" "-framework CoreFoundation" "-framework IOKit" "-framework IOSurface" objc)
         endif()
@@ -136,20 +194,49 @@ if(PS2_GENERATED)
             -sEXPORTED_FUNCTIONS=_main,_ps2web_pad,_ps2web_pad_connected,_ps2web_resize,_ps2web_gpu_ms,_ps2web_frames,_ps2web_primitives,_ps2web_audio_ring,_ps2web_audio_queued_ms,_ps2web_idle_ms,_ps2web_vu_interpreted,_ps2web_quick_state,_ps2web_video_options,_ps2web_stream
             -sEXPORTED_RUNTIME_METHODS=callMain,addRunDependency,removeRunDependency,HEAPU8,ENV
             --shell-file ${CMAKE_SOURCE_DIR}/web/shell.html --preload-file ${PS2_WEB_ELF}@/game/core.elf)
-        set_target_properties(ps2web PROPERTIES SUFFIX ".html" LINK_DEPENDS ${CMAKE_SOURCE_DIR}/web/shell.html)
+        set_target_properties(ps2web PROPERTIES SUFFIX ".html" LINK_DEPENDS "${CMAKE_SOURCE_DIR}/web/shell.html;${PS2_WEB_ELF};${PS2_WEB_PATCHES};${PS2_WEB_BOOT_FILE}")
         return()
     endif()
 
     add_executable(ps2run host/main.cpp)
+    if(WIN32 AND DEFINED PS2_WGPU_DLL)
+        add_custom_command(TARGET ps2run POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${PS2_WGPU_DLL}" "$<TARGET_FILE_DIR:ps2run>"
+            VERBATIM)
+    endif()
+    if(WIN32)
+        target_link_libraries(ps2run PRIVATE psapi)
+    endif()
     target_link_libraries(ps2run PRIVATE ps2game ps2runtime)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
         target_sources(ps2run PRIVATE host/profile.cpp)
         target_compile_definitions(ps2run PRIVATE PS2_PROFILE)
     endif()
-    find_package(SDL2 QUIET)
     if(SDL2_FOUND AND NOT EMSCRIPTEN)
         target_sources(ps2run PRIVATE host/window.cpp)
         target_compile_definitions(ps2run PRIVATE PS2_WINDOW)
         target_link_libraries(ps2run PRIVATE SDL2::SDL2)
+        if(WIN32)
+            get_target_property(PS2_SDL2_DLL SDL2::SDL2 IMPORTED_LOCATION_RELEASE)
+            if(NOT PS2_SDL2_DLL)
+                get_target_property(PS2_SDL2_DLL SDL2::SDL2 IMPORTED_LOCATION)
+            endif()
+            if(NOT PS2_SDL2_DLL)
+                get_filename_component(PS2_SDL2_PACKAGE_ROOT "${SDL2_DIR}/.." ABSOLUTE)
+                find_file(PS2_SDL2_DLL NAMES SDL2.dll
+                    PATHS "${PS2_SDL2_PACKAGE_ROOT}/lib/x64" "${PS2_SDL2_PACKAGE_ROOT}/x64"
+                    NO_DEFAULT_PATH)
+            endif()
+            if(PS2_SDL2_DLL AND EXISTS "${PS2_SDL2_DLL}")
+                add_custom_command(TARGET ps2run POST_BUILD
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${PS2_SDL2_DLL}" "$<TARGET_FILE_DIR:ps2run>"
+                    VERBATIM)
+            endif()
+        endif()
+    endif()
+    if(SDL2_FOUND)
+        set(PS2_SDL2_ENABLED ON CACHE BOOL "Whether native SDL2 window support is available" FORCE)
+    else()
+        set(PS2_SDL2_ENABLED OFF CACHE BOOL "Whether native SDL2 window support is available" FORCE)
     endif()
 endif()

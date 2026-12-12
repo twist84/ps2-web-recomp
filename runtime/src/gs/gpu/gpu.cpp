@@ -2,6 +2,15 @@
 #include "ps2/system.hpp"
 #include "ps2/video.hpp"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <webgpu/webgpu.h>
 #ifndef __EMSCRIPTEN__
 #include <webgpu/wgpu.h>
@@ -39,6 +48,8 @@ constexpr std::uint32_t kPrimWords = 28;
 constexpr std::uint32_t kSetupWords = 25;
 constexpr std::uint32_t kDecodedWords = 4u << 20;
 constexpr std::uint32_t kDecodePrims = 64;
+constexpr std::uint32_t kUpscaledDecode = 0x80000000u;
+constexpr std::uint32_t kUpscaleSourceWords = 65536u;
 
 Mode g_mode = Mode::off;
 std::uint64_t g_dispatches[kPipelines] = {}, g_submits = 0;
@@ -69,6 +80,8 @@ WGPUBuffer g_vram = nullptr, g_tables = nullptr, g_params = nullptr, g_data = nu
 std::uint32_t g_decoded_used = 0;
 bool g_rendered[512] = {};
 bool g_decode = true;
+bool g_texture_upscale = false;
+bool g_sprite_clamp = false;
 std::uint64_t g_params_size = 0, g_data_size = 0;
 WGPUBindGroupLayout g_layout = nullptr;
 WGPUPipelineLayout g_pipeline_layout = nullptr;
@@ -450,11 +463,13 @@ Range pages(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, int x0, int y
 }
 
 void mark_rendered(const Range &r) {
-    for (std::uint64_t at = r.lo; at < r.hi; at += 8192) g_rendered[(at >> 13) & 511u] = true;
+    const auto start = g_texture_upscale ? r.lo & ~8191ull : r.lo;
+    for (std::uint64_t at = start; at < r.hi; at += 8192) g_rendered[(at >> 13) & 511u] = true;
 }
 
 bool rendered(const Range &r) {
-    for (std::uint64_t at = r.lo; at < r.hi; at += 8192)
+    const auto start = g_texture_upscale ? r.lo & ~8191ull : r.lo;
+    for (std::uint64_t at = start; at < r.hi; at += 8192)
         if (g_rendered[(at >> 13) & 511u]) return true;
     return false;
 }
@@ -464,18 +479,105 @@ struct Decode {
 };
 std::vector<Decode> g_decodes;
 
+bool plan_texture_upscale(Batch& b, std::uint32_t* w, std::uint32_t setup)
+{
+    if (!g_texture_upscale || w[13] == 0u)
+    {
+        return false;
+    }
+    switch (w[14])
+    {
+    case PSMCT32: case PSMCT24: case PSMCT16: case PSMCT16S:
+    case PSMT8: case PSMT4:
+        break;
+    default:
+        return false;
+    }
+    const auto tw = w[15] & 0xffu, th = w[15] >> 8u;
+    const auto width = 1u << tw, height = 1u << th;
+    const auto words = width * height;
+    if (words > kUpscaleSourceWords)
+    {
+        return false;
+    }
+    const auto valid_axis = [](std::uint32_t mode, std::uint32_t region, std::uint32_t size)
+    {
+        const auto lo = region & 0x3ffu, hi = region >> 16u;
+        return mode < 2u || (mode == 2u && lo <= hi && hi < size);
+    };
+    if (!valid_axis((w[7] >> 24u) & 3u, w[18], width) ||
+        !valid_axis((w[7] >> 26u) & 3u, w[19], height))
+    {
+        return false;
+    }
+    // Do not reconstruct render targets, depth textures, or any
+    // texture that might alias this batch's destination. Refuse
+    // wrapped VRAM ranges rather than assuming disjointness.
+    const auto tex = pages(w[12], w[13], w[14], 0, 0,
+        static_cast<int>(width) - 1, static_cast<int>(height) - 1);
+    const auto fb = pages(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy);
+    const auto z = pages(b.zbp, b.fbw, b.zpsm, b.minx, b.miny, b.maxx, b.maxy);
+    if (tex.hi > kMemorySize || fb.hi > kMemorySize ||
+        tex.overlaps(fb.lo, fb.hi) ||
+        (b.zwrite && (z.hi > kMemorySize || tex.overlaps(z.lo, z.hi))) ||
+        rendered(tex))
+    {
+        return false;
+    }
+    // Reuse identical decoded images only when palette, alpha and
+    // wrapping are identical. Clamp boundaries affect Scale2x edges.
+    constexpr int keys[] = {12, 13, 14, 15, 16, 17, 18, 19, 20, 22};
+    for (const auto& d : g_decodes)
+    {
+        const auto* other = b.setups.data() + d.setup * kSetupWords;
+        if ((other[24] & kUpscaledDecode) == 0u)
+        {
+            continue;
+        }
+        bool same = (other[0] & 32768u) == (w[0] & 32768u) &&
+            (other[7] & 0x0f000000u) == (w[7] & 0x0f000000u);
+        for (const auto key : keys)
+        {
+            same = same && other[key] == w[key];
+        }
+        if (same)
+        {
+            w[24] = other[24];
+            return true;
+        }
+    }
+    // Reconstruct four output texels per source texel on the GPU.
+    // Share the existing fixed per-submit decode arena; never grow it.
+    if (g_decoded_used + words * 4u > kDecodedWords)
+    {
+        return false;
+    }
+    w[24] = g_decoded_used | kUpscaledDecode;
+    g_decodes.push_back({setup, g_decoded_used, words});
+    g_decoded_used += words * 4u;
+    return true;
+}
+
 void plan_decodes(std::uint32_t prims) {
     Batch &b = g_batch;
     g_decodes.clear();
-    if (!g_decode || prims <= kDecodePrims) return;
+    if (!g_decode || (prims <= kDecodePrims && !g_texture_upscale)) return;
     const std::uint32_t setups = static_cast<std::uint32_t>(b.setups.size() / kSetupWords);
     static const int kKey[] = {12, 13, 14, 15, 16, 17, 20, 22};
     for (std::uint32_t i = 0; i < setups; ++i) {
         std::uint32_t *w = b.setups.data() + i * kSetupWords;
         if (!(w[0] & 2u)) continue;
+        if (plan_texture_upscale(b, w, i) || prims <= kDecodePrims)
+        {
+            continue;
+        }
         bool shared = false;
         for (const Decode &d : g_decodes) {
             const std::uint32_t *o = b.setups.data() + d.setup * kSetupWords;
+            if ((o[24] & kUpscaledDecode) != 0u)
+            {
+                continue;
+            }
             bool same = (o[0] & 32768u) == (w[0] & 32768u);
             for (int k : kKey) same = same && o[k] == w[k];
             if (same) {
@@ -758,6 +860,10 @@ void finish_image_if_done() {
     im.active = false;
     im.pending.clear();
     const std::uint32_t psm = im.dpsm;
+    if (g_texture_upscale && (im.dbp & 31u) != 0u)
+    {
+        return;
+    }
     if (psm != PSMCT32 && psm != PSMCT16 && psm != PSMCT16S && psm != PSMT8 && psm != PSMT4 && psm != PSMZ32 && psm != PSMZ16 && psm != PSMZ16S) return;
     std::uint32_t pw, ph;
     page_size(psm, pw, ph);
@@ -973,7 +1079,7 @@ void submit(WGPUTextureView present_view = nullptr) {
         rd.colorAttachments = &color;
         WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rd);
         const float w = static_cast<float>(g_surface_width), h = static_cast<float>(g_surface_height);
-        const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
+        const float aspect = g_options.display_aspect();
         const float vw = std::min(w, h * aspect), vh = vw / aspect;
         wgpuRenderPassEncoderSetViewport(rp, (w - vw) * 0.5f, (h - vh) * 0.5f, vw, vh, 0.0f, 1.0f);
         wgpuRenderPassEncoderSetPipeline(rp, g_blit);
@@ -1051,6 +1157,10 @@ std::uint32_t make_setup(const State &st, std::uint64_t attr, std::uint32_t *w) 
     if ((c.tex0 >> 34) & 1u) flags |= 8192u;
     if ((c.tex1 >> 5) & 1u) flags |= 16384u;
     if ((st.texa >> 15) & 1u) flags |= 32768u;
+    if (g_sprite_clamp && (attr & 7u) == 6u && (flags & 2u))
+    {
+        flags |= 65536u;
+    }
     const std::uint32_t zpsm = 0x30u | (static_cast<std::uint32_t>(c.zbuf >> 24) & 0xFu);
     w[0] = flags;
     w[1] = (static_cast<std::uint32_t>(c.frame) & 0x1FFu) * 32u;
@@ -1241,6 +1351,21 @@ bool init(Mode m) {
         }
     }
     if (const char *scale = std::getenv("PS2_SCALE")) g_scale = std::clamp<std::uint32_t>(static_cast<std::uint32_t>(std::atoi(scale)), 1u, 3u);
+    g_texture_upscale = false;
+    if (const char *upscale = std::getenv("PS2_TEXTURE_UPSCALE")) {
+        g_texture_upscale = std::strcmp(upscale, "2") == 0;
+        if (!g_texture_upscale && std::strcmp(upscale, "0") != 0) {
+            std::fprintf(stderr, "[gpu] invalid PS2_TEXTURE_UPSCALE (expected 0 or 2)\n");
+            return false;
+        }
+    }
+    std::fprintf(stderr, "[gpu] texture upscale=%u (Scale2x)\n", g_texture_upscale ? 2u : 0u);
+    const char* sprite_clamp = std::getenv("PS2_SPRITE_CLAMP");
+    g_sprite_clamp = sprite_clamp && std::strcmp(sprite_clamp, "1") == 0;
+    if (g_sprite_clamp)
+    {
+        std::fprintf(stderr, "[gpu] sprite UV clamp enabled at %ux\n", g_scale);
+    }
     g_copy_words = (1u << 20) * g_scale * g_scale;
     g_tiles_per_row = (2048 * static_cast<int>(g_scale) + 15) / 16;
     g_tile_count.assign(static_cast<std::size_t>(g_tiles_per_row) * g_tiles_per_row, 0);
@@ -1374,9 +1499,14 @@ void draw(const State &st, const Vertex *v, int count) {
     }
     case 6: {
         const float x0 = sx(v[0]), y0 = sy(v[0]), x1 = sx(v[1]), y1 = sy(v[1]);
-        minx = std::max(scax0, static_cast<int>(std::ceil(std::min(x0, x1))));
+        // At higher scales, textured sprites can cover a leading fractional
+        // pixel. Bin conservatively and let the shader clip each sample.
+        const bool fractional = g_scale > 1u && (flags & 2u);
+        minx = std::max(scax0, fractional ? first(std::min(x0, x1)) :
+            static_cast<int>(std::ceil(std::min(x0, x1))));
         maxx = std::min(scax1, static_cast<int>(std::ceil(std::max(x0, x1))) - 1);
-        miny = std::max(scay0, static_cast<int>(std::ceil(std::min(y0, y1))));
+        miny = std::max(scay0, fractional ? first(std::min(y0, y1)) :
+            static_cast<int>(std::ceil(std::min(y0, y1))));
         maxy = std::min(scay1, static_cast<int>(std::ceil(std::max(y0, y1))) - 1);
         rec[1] = 1;
         rec[4] = f2u(x0);
@@ -1666,7 +1796,7 @@ void write_state(const std::vector<std::uint32_t> &vram, std::uint32_t scale, co
     wait_idle();
     const std::size_t words = kMemorySize / 4;
     const std::uint32_t from = scale * scale, to = g_scale * g_scale;
-    std::fill(std::begin(g_rendered), std::end(g_rendered), from == to && to > 1);
+    std::fill(std::begin(g_rendered), std::end(g_rendered), g_texture_upscale || (from == to && to > 1));
     if (from == to && vram.size() == words * to) {
         wgpuQueueWriteBuffer(g_queue, g_vram, 0, vram.data(), vram.size() * 4);
     } else {
@@ -1709,6 +1839,9 @@ bool attach_surface(const SurfaceTarget &target) {
     WGPUSurfaceSourceXlibWindow xlib = WGPU_SURFACE_SOURCE_XLIB_WINDOW_INIT;
     WGPUSurfaceSourceWaylandSurface wayland = WGPU_SURFACE_SOURCE_WAYLAND_SURFACE_INIT;
     WGPUSurfaceSourceMetalLayer metal = WGPU_SURFACE_SOURCE_METAL_LAYER_INIT;
+#ifdef _WIN32
+    WGPUSurfaceSourceWindowsHWND win32 = WGPU_SURFACE_SOURCE_WINDOWS_HWND_INIT;
+#endif
     if (target.kind == SurfaceTarget::Metal) {
         metal.layer = target.surface;
         sd.nextInChain = &metal.chain;
@@ -1720,6 +1853,12 @@ bool attach_surface(const SurfaceTarget &target) {
         wayland.display = target.display;
         wayland.surface = target.surface;
         sd.nextInChain = &wayland.chain;
+#ifdef _WIN32
+    } else if (target.kind == SurfaceTarget::Win32) {
+        win32.hinstance = target.display;
+        win32.hwnd = reinterpret_cast<HWND>(target.window);
+        sd.nextInChain = &win32.chain;
+#endif
     } else {
         return false;
     }
@@ -1817,7 +1956,7 @@ bool present(const DisplaySource &src) {
     const std::uint32_t param = push_params({src.fbp, src.fbw, src.psm, src.dbx, src.dby, src.width, src.height, src.halved ? 1u : 0u, current});
     g_commands.push_back({kDisplay, (src.width * g_scale + 7) / 8, (src.height * g_scale + 7) / 8, param});
     const float sw = static_cast<float>(g_surface_width), sh = static_cast<float>(g_surface_height);
-    const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
+    const float aspect = g_options.display_aspect();
     const float vw = std::min(sw, sh * aspect), vh = vw / aspect;
     const std::uint32_t blit[8] = {src.width * g_scale, src.height * g_scale, current, previous, blend ? 1u : 0u, static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), ps2::video_options()};
     wgpuQueueWriteBuffer(g_queue, g_blit_params, 0, blit, sizeof blit);
