@@ -127,6 +127,28 @@ The swapchain prefers mailbox, then immediate, then VSync, matching the direct W
 
 SDL_GPU lacks timestamp queries, so the window shows `GPU n/a`. The pinned SDL WebGPU driver leaves both compute and render pass timestamp writes unset. True GPU utilization requires an SDL query API or a maintained backend extension with asynchronous result collection; fence elapsed time is not GPU execution time. Set `PS2_SDL_GPU_PROFILE=1` (browser: `?PS2_SDL_GPU_PROFILE=1`) to display cumulative host API time as an interval average in ms per frame and to log host time for staging upload batches, readback completion (fence wait, mapping and copy), swapchain acquisition and presentation submission at shutdown. The report includes call counts, total, mean and peak milliseconds, and transfer volumes, plus counts of retained staging allocations, reuse, transient allocations, compute passes, coalesced dispatches, command-data growths and capacity, uniform payload bytes, readback submissions, readbacks fused with compute, submitted and skipped presentations and acquisition failures. The live counter sums those four existing timing categories, not all render-thread work. It adds no GPU commands, fences or waits and is disabled unless profiling is requested. These timings include CPU work and waiting. They cannot measure GPU utilization. The default browser build continues to use direct Emscripten WebGPU.
 
+### Windows SDL_GPU dependency setup
+
+From an x64 Visual Studio developer command prompt with Git, CMake, Ninja
+and clang-cl available, run the standalone setup (no launcher required):
+
+```cmd
+cmake -DPS2_ROOT="%CD%" -P cmake/setup_sdl_webgpu.cmake
+```
+
+This builds pinned SDL and Dawn support into `build/sdl3-webgpu`, applies
+the two pinned Windows source fixes (clang-cl descriptor and surface output),
+and stages the shader compiler DLLs. The printed SDL3 and Dawn package
+directories are also recorded in `build/sdl3-native-dir.txt` and
+`build/dawn-dir.txt`. Use these paths as `-DSDL3_DIR=...` and
+`-DDawn_DIR=...` when configuring with clang-cl, `-DPS2_SDL_GPU=ON`
+and `-DPS2_NATIVE_WGPU=OFF`. CMake copies the compiler DLLs beside the
+runner and SDL fixtures. Override the DLL directory with
+`-DPS2_DAWN_RUNTIME_DIR=...` for externally supplied packages.
+The setup accepts `PS2_CLANG_CL` and `PS2_SDL_WORK_DIR` overrides.
+Only a successful package install writes the pinned surface-fix receipt.
+Windows standalone build/runtime qualification remains pending.
+
 ### Experimental browser SDL_GPU
 
 SDL's WebGPU driver also supports Emscripten. Build the pinned SDL source with
