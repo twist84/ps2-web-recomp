@@ -723,7 +723,12 @@ bool claim_window(SDL_Window *window)
     {
         return false;
     }
+#ifdef __EMSCRIPTEN__
+    // Browser compositors own presentation timing. Do not request native modes.
+    const char *setting = "vsync";
+#else
     const char *setting = std::getenv("PS2_SDL_GPU_PRESENT_MODE");
+#endif
     if (setting && std::strcmp(setting, "auto") != 0 && std::strcmp(setting, "vsync") != 0 &&
         std::strcmp(setting, "mailbox") != 0 && std::strcmp(setting, "immediate") != 0)
     {
@@ -792,7 +797,7 @@ void encode_blit(SDL_GPUCommandBuffer *cmd, SDL_GPUGraphicsPipeline *pipeline,
 
 bool present_sdl(const DisplaySource &src)
 {
-    if ((SDL_GetWindowFlags(g_window) & SDL_WINDOW_MINIMIZED) ||
+    if ((SDL_GetWindowFlags(g_window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN)) ||
         static_cast<Uint64>(src.width) * src.height * g_scale * g_scale > g_copy_words + 2 * g_field_words)
     {
         ++g_skipped_frames;
@@ -808,7 +813,12 @@ bool present_sdl(const DisplaySource &src)
     const Uint64 acquire_start = host_start();
     // Keep the driver's bounded in-flight queue even in immediate mode.
     // The emulation thread already paces audio/system time independently.
+#ifdef __EMSCRIPTEN__
+    // Avoid a blocking acquire on a hidden/throttled browser tab.
+    const bool acquired = SDL_AcquireGPUSwapchainTexture(cmd, g_window, &texture, &width, &height);
+#else
     const bool acquired = SDL_WaitAndAcquireGPUSwapchainTexture(cmd, g_window, &texture, &width, &height);
+#endif
     g_acquire_time.record(acquire_start);
     if (!acquired)
     {

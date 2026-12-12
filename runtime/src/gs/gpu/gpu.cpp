@@ -1955,6 +1955,11 @@ bool test_upload_staging_reuse()
            g_upload_transients == transients + 1;
 }
 
+std::uint64_t test_presented_frames()
+{
+    return g_presented_frames;
+}
+
 bool test_decode_coalescing()
 {
     // Two solid PSMCT32 pages; the third decode overlaps both previous

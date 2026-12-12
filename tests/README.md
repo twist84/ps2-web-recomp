@@ -43,6 +43,13 @@ a failure, not a skip. Success prints "SDL_GPU browser offscreen regressions
 passed". This exercises the same synthetic compute and transfer fixtures as
 the native test, at the default 1× scale, without claiming the canvas.
 
+Build `sdl_gpu_web_present_test` in the same configuration and open its HTML
+page to exercise SDL's actual browser swapchain. It requires two successful
+present submissions (before and after a 320×240 to 480×270 resize), checks
+pixel dimensions and logs "SDL_GPU browser presentation and resize passed".
+This does not replace visual comparison of the full game shell, fullscreen,
+copy fallback, streaming and video effects.
+
 ## Native SDL_GPU tests
 
 Build `sdl_gpu_test` with `PS2_BUILD_TESTS=ON` and `PS2_SDL_GPU=ON` using SDL

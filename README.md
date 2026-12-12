@@ -127,7 +127,7 @@ The swapchain prefers mailbox, then immediate, then VSync, matching the direct W
 
 SDL_GPU lacks timestamp queries, so the window shows `GPU n/a`. Set `PS2_SDL_GPU_PROFILE=1` to log host time for staging upload batches, readback completion (fence wait, mapping and copy), swapchain acquisition and presentation submission at shutdown. The report includes call counts, total, mean and peak milliseconds, and transfer volumes, plus counts of retained staging allocations, reuse, transient allocations, compute passes, coalesced dispatches, command-data growths and capacity, uniform payload bytes, readback submissions, readbacks fused with compute, submitted and skipped presentations and acquisition failures. These timings include CPU work and waiting. They cannot measure GPU utilization. The default browser build continues to use direct Emscripten WebGPU.
 
-### Experimental browser SDL_GPU compute
+### Experimental browser SDL_GPU
 
 SDL's WebGPU driver also supports Emscripten. Build the pinned SDL source with
 the **same Emscripten SDK** as the game, using a separate wasm installation:
@@ -143,13 +143,17 @@ PS2_WEB_GS_BACKEND=sdl PS2_WEB_SDL3_DIR="$PWD/build/sdl-wasm-install/lib/cmake/S
   scripts/build_web.sh mygame
 ```
 
-This build links SDL3 for all GS compute, transfers and synchronization; SDL
-itself supplies the Emdawnwebgpu port dependency. It retains the existing
-JavaScript canvas-copy, input, audio, saves and multiplayer interfaces.
-The experimental browser path does not yet claim a direct SDL swapchain;
-video effects that require direct presentation stay disabled, and GPU timing
-is reported as unavailable. Use `PS2_WEB_GS_BACKEND=wgpu` to switch back.
-The browser SDL_GPU build and runtime have not yet been qualified.
+This build links SDL3 for GS compute, transfers, synchronization and direct
+WebGPU presentation; SDL itself supplies the Emdawnwebgpu port dependency.
+A dedicated SDL canvas sits behind the original input canvas. The shell still
+handles input, audio, saves, fullscreen and multiplayer, and queues physical
+pixel-size changes for the render loop. Direct presentation enables the shared
+video effects; `?copy` forces the existing 2D fallback and `?nosurface` retains
+headless rendering. If SDL cannot claim the canvas at startup, the original
+canvas remains available for copy mode. Browser acquisition is nonblocking
+and VSync-only; GPU timing is unavailable. Use `PS2_WEB_GS_BACKEND=wgpu` to
+switch back. Browser compilation, real presentation and fallback still need
+qualification.
 
 ## Saves
 

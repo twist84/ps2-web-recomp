@@ -170,7 +170,7 @@ int main(int argc, char **)
         std::fprintf(stderr, "SDL_GPU presentation mode selection failed\n");
         return 1;
     }
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) && !defined(PS2_SDL_GPU_WEB_PRESENT_TEST)
     // Compute-only browser fixture: do not claim or resize the shell canvas.
     if (!SDL_Init(0))
 #else
@@ -334,7 +334,49 @@ int main(int argc, char **)
 #else
     (void)argc;
     std::fprintf(stderr, "SDL_GPU browser offscreen regressions passed\n");
+#ifdef PS2_SDL_GPU_WEB_PRESENT_TEST
+    auto *window = SDL_CreateWindow("SDL_GPU browser presentation", 320, 240, 0);
+    if (!window || !SDL_SetWindowSize(window, 320, 240) || !gpu::attach_sdl_window(window))
+    {
+        std::fprintf(stderr, "SDL_GPU browser canvas claim failed: %s\n", SDL_GetError());
+        return 1;
+    }
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        const int w = pass ? 480 : 320, h = pass ? 270 : 240;
+        if (!SDL_SetWindowSize(window, w, h))
+        {
+            return 1;
+        }
+        SDL_PumpEvents();
+        int actual_w = 0, actual_h = 0;
+        if (!SDL_GetWindowSizeInPixels(window, &actual_w, &actual_h) ||
+            actual_w != w || actual_h != h)
+        {
+            return 1;
+        }
+        const auto before = gpu::test_presented_frames();
+        for (int attempt = 0; attempt < 30 && gpu::test_presented_frames() == before; ++attempt)
+        {
+            if (!gpu::present({0, 1, 0, 0, 0, 13, 9, false}))
+            {
+                return 1;
+            }
+            gpu::wait_idle();
+            SDL_Delay(16);
+        }
+        if (gpu::test_presented_frames() == before)
+        {
+            std::fprintf(stderr, "SDL_GPU browser did not submit a frame\n");
+            return 1;
+        }
+    }
     gpu::shutdown_sdl_gpu();
+    SDL_DestroyWindow(window);
+    std::fprintf(stderr, "SDL_GPU browser presentation and resize passed\n");
+#else
+    gpu::shutdown_sdl_gpu();
+#endif
 #endif
     return 0;
 }
