@@ -453,7 +453,14 @@ void init() {
 #endif
 }
 
+namespace
+{
+std::vector<std::uint32_t> g_previous_copy;
+std::uint32_t g_previous_width = 0;
+}
+
 void render_reset() {
+    g_previous_copy.clear();
 #ifdef PS2_SDL_GPU
     gpu::discard_download();
 #endif
@@ -1212,7 +1219,7 @@ bool display(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uint32
 bool copy_frame(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height) { return copy_frame(display_regs(), rgba, width, height); }
 
 bool copy_frame(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height) {
-    static std::vector<std::uint32_t> previous;
+    auto &previous = g_previous_copy;
     bool got = false;
 #ifdef PS2_GPU
     if (gpu_on() && !cpu_raster()) {
@@ -1229,7 +1236,8 @@ bool copy_frame(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uin
 #endif
         got = display(r, rgba, width, height);
     if (!got) return false;
-    if (previous.size() != rgba.size()) {
+    if (width != g_previous_width || previous.size() != rgba.size()) {
+        g_previous_width = width;
         previous = rgba;
         return true;
     }
@@ -1365,6 +1373,10 @@ std::string g_state_error;
 
 void render_state(ps2::state::Stream &s) {
     flush_and_wait();
+    if (s.loading())
+    {
+        g_previous_copy.clear();
+    }
     s.pod(g_state);
     ++g_setup_generation;
     s.pod(g_pmode);
