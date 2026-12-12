@@ -17,7 +17,9 @@
 #include <stdexcept>
 #include <string>
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -31,6 +33,35 @@ std::uint32_t g_setup_generation = 0;
 void serve_state(const void *payload);
 
 namespace {
+
+std::optional<std::string> environment_value(const char *name)
+{
+#ifdef _MSC_VER
+    char *value = nullptr;
+    if (_dupenv_s(&value, nullptr, name) != 0 || !value)
+    {
+        return std::nullopt;
+    }
+    const std::unique_ptr<char, decltype(&std::free)> owned(value, &std::free);
+    return std::string(owned.get());
+#else
+    if (const char *value = std::getenv(name))
+    {
+        return std::string(value);
+    }
+    return std::nullopt;
+#endif
+}
+
+std::FILE *open_output(const char *path, const char *mode)
+{
+#ifdef _MSC_VER
+    std::FILE *file = nullptr;
+    return ::fopen_s(&file, path, mode) == 0 ? file : nullptr;
+#else
+    return std::fopen(path, mode);
+#endif
+}
 
 alignas(64) std::uint8_t g_memory[kMemorySize];
 
@@ -49,7 +80,7 @@ constexpr bool cpu_raster() { return true; }
 #endif
 
 bool trace_display() {
-    static const bool enabled = std::getenv("PS2_TRACE_DISPLAY") != nullptr;
+    static const bool enabled = environment_value("PS2_TRACE_DISPLAY").has_value();
     return enabled;
 }
 std::uint64_t g_writes[128];
@@ -439,12 +470,12 @@ void init() {
     build_tables();
     built = true;
 #ifdef PS2_GPU
-    const char *backend = std::getenv("PS2_GS");
-    const gpu::Mode wanted = !backend || std::strcmp(backend, "gpu") == 0 ? gpu::Mode::primary : std::strcmp(backend, "both") == 0 ? gpu::Mode::mirror : gpu::Mode::off;
+    const auto backend = environment_value("PS2_GS");
+    const gpu::Mode wanted = !backend || backend == "gpu" ? gpu::Mode::primary : backend == "both" ? gpu::Mode::mirror : gpu::Mode::off;
     if (wanted != gpu::Mode::off && !gpu::init(wanted)) {
         std::fprintf(stderr, "[gs] WebGPU unavailable, using the software renderer\n");
 #ifdef PS2_SDL_GPU
-        if (const char *required = std::getenv("PS2_REQUIRE_SDL_GPU"); required && std::atoi(required)) {
+        if (const auto required = environment_value("PS2_REQUIRE_SDL_GPU"); required && std::atoi(required->c_str())) {
             std::fprintf(stderr, "[gs] Required SDL_GPU initialization failed\n");
             std::abort();
         }
@@ -522,12 +553,12 @@ bool active() {
     static bool parsed = false;
     if (!parsed) {
         parsed = true;
-        const char *spec = std::getenv("PS2_CAPTURE");
+        const auto spec = environment_value("PS2_CAPTURE");
         if (!spec) {
             g_done = true;
             return false;
         }
-        const std::string text = spec;
+        const auto &text = *spec;
         const auto first = text.find(','), second = text.find(',', first + 1);
         if (first == std::string::npos) {
             g_done = true;
@@ -536,13 +567,13 @@ bool active() {
         g_from = std::strtoull(text.c_str(), nullptr, 10);
         g_dir = text.substr(first + 1, second == std::string::npos ? std::string::npos : second - first - 1);
         if (second != std::string::npos) g_frames = std::max<std::uint64_t>(1, std::strtoull(text.c_str() + second + 1, nullptr, 10));
-        g_every = std::getenv("PS2_CAPTURE_EVERY") != nullptr;
+        g_every = environment_value("PS2_CAPTURE_EVERY").has_value();
     }
     if (g_done) return false;
     const std::uint64_t frame = frame_count();
     if (frame < g_from || frame >= g_from + g_frames) return false;
     if (!g_log) {
-        g_log = std::fopen((g_dir + "/draws.tsv").c_str(), "w");
+        g_log = open_output((g_dir + "/draws.tsv").c_str(), "w");
         if (!g_log) {
             g_done = true;
             return false;
@@ -561,7 +592,7 @@ void dump_target(std::uint64_t frame, int rows, const char *why) {
     const std::uint32_t w = std::min<std::uint32_t>(fbw * 64u, 2048u), h = static_cast<std::uint32_t>(std::min(rows, 2048));
     char name[96];
     std::snprintf(name, sizeof name, "%06llu_fbp%03X_psm%02X.ppm", static_cast<unsigned long long>(g_images++), fbp, psm);
-    if (std::FILE *f = std::fopen((g_dir + "/" + name).c_str(), "wb")) {
+    if (std::FILE *f = open_output((g_dir + "/" + name).c_str(), "wb")) {
         std::fprintf(f, "P6\n%u %u\n255\n", w, h);
         std::vector<std::uint8_t> row(w * 3);
         for (std::uint32_t y = 0; y < h; ++y) {
@@ -584,7 +615,7 @@ void dump_texture(const State &s, std::uint64_t tex0) {
     const bool eight = psm == PSMT8 || psm == PSMT8H, four = psm == PSMT4 || psm == PSMT4HL || psm == PSMT4HH;
     char name[96];
     std::snprintf(name, sizeof name, "tex_%06llu_%04X_psm%02X.ppm", static_cast<unsigned long long>(g_images++), tbp, psm);
-    std::FILE *f = std::fopen((g_dir + "/" + name).c_str(), "wb");
+    std::FILE *f = open_output((g_dir + "/" + name).c_str(), "wb");
     if (!f) return;
     std::fprintf(f, "P6\n%u %u\n255\n", w, h);
     for (std::uint32_t y = 0; y < h; ++y)
@@ -645,7 +676,7 @@ void prim(const State &s, int needed) {
         b.first = g_primitives;
         b.x0 = b.y0 = b.u0 = b.v0 = 1e30f;
         b.x1 = b.y1 = b.u1 = b.v1 = -1e30f;
-        static const bool textures = std::getenv("PS2_CAPTURE_TEXTURES") != nullptr;
+        static const bool textures = environment_value("PS2_CAPTURE_TEXTURES").has_value();
         if (textures && (prim & 0x10u)) dump_texture(s, x.tex0);
     }
     ++b.count;
@@ -760,9 +791,9 @@ void write(std::uint32_t reg, std::uint64_t value) {
     ++g_writes[reg & 127u];
     constexpr std::uint64_t kVertexRegs = (1ull << 0x01) | (1ull << 0x02) | (1ull << 0x03) | (1ull << 0x04) | (1ull << 0x05) | (1ull << 0x0A) | (1ull << 0x0C) | (1ull << 0x0D);
     if (reg >= 64 || !((kVertexRegs >> reg) & 1u)) ++g_setup_generation;
-    static const char *seq = std::getenv("PS2_TRACE_GSSEQ");
+    static const auto seq = environment_value("PS2_TRACE_GSSEQ");
     if (seq) {
-        static std::uint64_t n = 0, start = std::strtoull(seq, nullptr, 10);
+        static std::uint64_t n = 0, start = std::strtoull(seq->c_str(), nullptr, 10);
         if (++n >= start && n < start + 100000) std::fprintf(stderr, "[gs] w %02X %016llX\n", reg, static_cast<unsigned long long>(value));
     }
     switch (reg) {
@@ -879,9 +910,9 @@ void signal(std::uint32_t reg, std::uint64_t value) {
 
 void write_packed(std::uint32_t reg, const Reg128 &q) {
     State &s = g_state;
-    static const char *const seq = std::getenv("PS2_TRACE_GSSEQ");
+    static const auto seq = environment_value("PS2_TRACE_GSSEQ");
     if (seq) [[unlikely]] {
-        static std::uint64_t n = 0, start = std::strtoull(seq, nullptr, 10);
+        static std::uint64_t n = 0, start = std::strtoull(seq->c_str(), nullptr, 10);
         if (++n >= start && n < start + 100000) std::fprintf(stderr, "[gs] w %02X %016llX\n", reg, static_cast<unsigned long long>(q.d[0]));
     }
     switch (reg) {
@@ -1182,10 +1213,10 @@ bool display(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uint32
     if (!width || !height || width > 2048 || height > 2048) return false;
     const bool halved = (r.smode2 & 3u) == 3u;
 #ifdef PS2_GPU
+    static const auto compare = environment_value("PS2_GS_COMPARE");
     if (gpu_on()) {
         const gpu::DisplaySource src{fbp * 32, fbw, psm, dbx, dby, width, height, halved};
         if (!cpu_raster()) return gpu::display(src, rgba, width, height);
-        static const bool compare = std::getenv("PS2_GS_COMPARE") != nullptr;
         std::uint32_t gw = 0, gh = 0;
         if (compare) g_gpu_frame.clear(), gpu::display(src, g_gpu_frame, gw, gh);
     }
@@ -1210,7 +1241,7 @@ bool display(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uint32
             worst = std::max(worst, delta);
         }
         std::fprintf(stderr, "[gs] gpu differs in %zu of %zu pixels (max %d)\n", differ, rgba.size(), worst);
-        if (std::strcmp(std::getenv("PS2_GS_COMPARE"), "show") == 0) rgba.swap(g_gpu_frame);
+        if (compare == "show") rgba.swap(g_gpu_frame);
     }
 #endif
     return true;
@@ -1241,7 +1272,7 @@ bool copy_frame(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uin
         previous = rgba;
         return true;
     }
-    static const bool weave_off = std::getenv("PS2_NO_DEINTERLACE") != nullptr;
+    static const bool weave_off = environment_value("PS2_NO_DEINTERLACE").has_value();
     const bool blend = (r.smode2 & 3u) == 3u && !weave_off;
     for (std::size_t i = 0; i < rgba.size(); ++i) {
         const std::uint32_t c = rgba[i];
@@ -1338,8 +1369,14 @@ void dump_region(const char *spec) {
 #endif
     unsigned bp = 0, bw = 0, psm = 0, w = 0, h = 0;
     char path[256] = {};
-    if (std::sscanf(spec, "%x,%u,%u,%u,%u,%255s", &bp, &bw, &psm, &w, &h, path) != 6) return;
-    std::FILE *f = std::fopen(path, "wb");
+    constexpr auto format = "%x,%u,%u,%u,%u,%255s";
+#ifdef _MSC_VER
+    const int fields = ::sscanf_s(spec, format, &bp, &bw, &psm, &w, &h, path, static_cast<unsigned>(sizeof path));
+#else
+    const int fields = std::sscanf(spec, format, &bp, &bw, &psm, &w, &h, path);
+#endif
+    if (fields != 6) { return; }
+    std::FILE *f = open_output(path, "wb");
     if (!f) return;
     std::fprintf(f, "P6\n%u %u\n255\n", w, h);
     for (unsigned y = 0; y < h; ++y)
@@ -1352,7 +1389,7 @@ void dump_region(const char *spec) {
 }
 
 void stats() {
-    if (const char *spec = std::getenv("PS2_DUMP_VRAM")) dump_region(spec);
+    if (const auto spec = environment_value("PS2_DUMP_VRAM")) dump_region(spec->c_str());
 #ifdef PS2_GPU
     gpu::stats();
 #endif
