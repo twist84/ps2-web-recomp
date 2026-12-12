@@ -315,14 +315,11 @@ SDL_GPUShader *create_blit_shader(SDL_GPUShaderStage stage)
     return SDL_CreateGPUShader(g_device, &info);
 }
 
-bool claim_window(SDL_Window *window)
+SDL_GPUGraphicsPipeline *create_blit_pipeline(SDL_GPUTextureFormat format)
 {
-    if (!SDL_ClaimWindowForGPUDevice(g_device, window))
-    {
-        return false;
-    }
+    SDL_GPUGraphicsPipeline *pipeline = nullptr;
     SDL_GPUColorTargetDescription target{};
-    target.format = SDL_GetGPUSwapchainTextureFormat(g_device, window);
+    target.format = format;
     SDL_GPUGraphicsPipelineCreateInfo info{};
     info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
     info.target_info.num_color_targets = 1;
@@ -333,11 +330,21 @@ bool claim_window(SDL_Window *window)
         info.fragment_shader = create_blit_shader(SDL_GPU_SHADERSTAGE_FRAGMENT);
         if (info.fragment_shader)
         {
-            g_blit = SDL_CreateGPUGraphicsPipeline(g_device, &info);
+            pipeline = SDL_CreateGPUGraphicsPipeline(g_device, &info);
             SDL_ReleaseGPUShader(g_device, info.fragment_shader);
         }
         SDL_ReleaseGPUShader(g_device, info.vertex_shader);
     }
+    return pipeline;
+}
+
+bool claim_window(SDL_Window *window)
+{
+    if (!SDL_ClaimWindowForGPUDevice(g_device, window))
+    {
+        return false;
+    }
+    g_blit = create_blit_pipeline(SDL_GetGPUSwapchainTextureFormat(g_device, window));
     if (!g_blit)
     {
         SDL_ReleaseWindowFromGPUDevice(g_device, window);
@@ -346,6 +353,30 @@ bool claim_window(SDL_Window *window)
     g_window = window;
     std::fprintf(stderr, "[gpu] SDL_GPU direct swapchain presentation\n");
     return true;
+}
+
+void encode_blit(SDL_GPUCommandBuffer *cmd, SDL_GPUGraphicsPipeline *pipeline,
+                 SDL_GPUTexture *texture, Uint32 width, Uint32 height, const DisplaySource &src)
+{
+    const auto blit = queue_display(src, width, height);
+    encode_compute(cmd);
+    SDL_GPUColorTargetInfo target{};
+    target.texture = texture;
+    target.clear_color.a = 1.0f;
+    target.load_op = SDL_GPU_LOADOP_CLEAR;
+    target.store_op = SDL_GPU_STOREOP_STORE;
+    auto *pass = SDL_BeginGPURenderPass(cmd, &target, 1, nullptr);
+    check_gpu(pass != nullptr);
+    const float w = static_cast<float>(width), h = static_cast<float>(height);
+    const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
+    const float vw = std::min(w, h * aspect), vh = vw / aspect;
+    const SDL_GPUViewport viewport{(w - vw) * 0.5f, (h - vh) * 0.5f, vw, vh, 0.0f, 1.0f};
+    SDL_SetGPUViewport(pass, &viewport);
+    SDL_BindGPUGraphicsPipeline(pass, pipeline);
+    SDL_BindGPUFragmentStorageBuffers(pass, 0, &g_scratch, 1);
+    SDL_PushGPUFragmentUniformData(cmd, 0, blit.data(), sizeof blit);
+    SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
+    SDL_EndGPURenderPass(pass);
 }
 
 bool present_sdl(const DisplaySource &src)
@@ -381,25 +412,7 @@ bool present_sdl(const DisplaySource &src)
         return true;
     }
 
-    const auto blit = queue_display(src, width, height);
-    encode_compute(cmd);
-    SDL_GPUColorTargetInfo target{};
-    target.texture = texture;
-    target.clear_color.a = 1.0f;
-    target.load_op = SDL_GPU_LOADOP_CLEAR;
-    target.store_op = SDL_GPU_STOREOP_STORE;
-    auto *pass = SDL_BeginGPURenderPass(cmd, &target, 1, nullptr);
-    check_gpu(pass != nullptr);
-    const float w = static_cast<float>(width), h = static_cast<float>(height);
-    const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
-    const float vw = std::min(w, h * aspect), vh = vw / aspect;
-    const SDL_GPUViewport viewport{(w - vw) * 0.5f, (h - vh) * 0.5f, vw, vh, 0.0f, 1.0f};
-    SDL_SetGPUViewport(pass, &viewport);
-    SDL_BindGPUGraphicsPipeline(pass, g_blit);
-    SDL_BindGPUFragmentStorageBuffers(pass, 0, &g_scratch, 1);
-    SDL_PushGPUFragmentUniformData(cmd, 0, blit.data(), sizeof blit);
-    SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
-    SDL_EndGPURenderPass(pass);
+    encode_blit(cmd, g_blit, texture, width, height, src);
     const Uint64 submit_start = host_start();
     check_gpu(SDL_SubmitGPUCommandBuffer(cmd));
     g_present_time.record(submit_start);

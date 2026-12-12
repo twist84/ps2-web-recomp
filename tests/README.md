@@ -15,6 +15,25 @@ Each script accepts `--recompiler /path/to/eerecomp` to check another build.
 The fallthrough test also uses `clang++` or `g++` from `PATH` to check that the
 generated C++ compiles.
 
+## Native SDL_GPU tests
+
+Build `sdl_gpu_test` with `PS2_BUILD_TESTS=ON` and `PS2_SDL_GPU=ON` using SDL
+with its Dawn driver enabled. To require native WebGPU without a desktop,
+run the offscreen tests with both field blending settings.
+
+```sh
+export PS2_REQUIRE_SDL_GPU=1
+unset PS2_NO_DEINTERLACE
+ctest --test-dir build/sdl-gpu-mygame -R '^sdl_gpu_[123]x$' --output-on-failure
+PS2_NO_DEINTERLACE=1 ctest --test-dir build/sdl-gpu-mygame -R '^sdl_gpu_[123]x$' --output-on-failure
+```
+
+These tests use the same graphics pipeline and render commands as the window
+path, with a 64-pixel-wide RGBA target for aligned readback. They check both
+fields, the viewport borders and a partial VRAM download with guard words.
+On a desktop, run `ctest --test-dir build/sdl-gpu-mygame -R '^sdl_gpu_present$' -V`
+to exercise the actual window swapchain.
+
 ## Optional offscreen SDL_GPU shader test
 
 After building the SDL_GPU configuration described in the main README, run

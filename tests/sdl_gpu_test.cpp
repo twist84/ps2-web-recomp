@@ -4,19 +4,25 @@
 #include <cstdlib>
 #include <cstdio>
 
+int unavailable()
+{
+    const char *required = std::getenv("PS2_REQUIRE_SDL_GPU");
+    return required && std::atoi(required) ? 1 : 77;
+}
+
 int main(int argc, char **)
 {
     namespace gpu = ps2::gs::gpu;
     if (!SDL_Init(SDL_INIT_VIDEO))
     {
         std::fprintf(stderr, "%s\n", SDL_GetError());
-        return 77;
+        return unavailable();
     }
     std::atexit(SDL_Quit);
     if (!SDL_GPUSupportsShaderFormats(SDL_GPU_SHADERFORMAT_WGSL, "webgpu"))
     {
         std::fprintf(stderr, "SDL WebGPU unavailable: %s\n", SDL_GetError());
-        return 77;
+        return unavailable();
     }
     ps2::gs::init();
     if (gpu::mode() != gpu::Mode::primary)
@@ -24,19 +30,68 @@ int main(int argc, char **)
         return 1;
     }
 
+    const char *setting = std::getenv("PS2_SCALE");
+    const unsigned scale = setting ? std::clamp(std::atoi(setting), 1, 3) : 1;
     constexpr std::uint32_t color = 0x00345678;
     std::vector<std::uint32_t> vram(ps2::gs::kMemorySize / 4, color);
     vram[0] = 0x00123456;
+    // Place the second field on another GS page and mark a separate transfer range.
+    std::fill_n(vram.begin() + 2048, 2048, 0x00224466u);
+    for (unsigned i = 0; i < 64; ++i)
+    {
+        vram[4096 + i] = 0x10203040u + i;
+    }
     gpu::write_state(vram, 1, {});
+    std::vector<std::uint32_t> copy(4096 + 65, 0xfeedfaceu);
+    gpu::download(reinterpret_cast<std::uint8_t *>(copy.data()), 4096 * 4, 64 * 4);
+    if (copy[4095] != 0xfeedfaceu || copy.back() != 0xfeedfaceu ||
+        !std::equal(copy.begin() + 4096, copy.end() - 1, vram.begin() + 4096))
+    {
+        std::fprintf(stderr, "Partial VRAM download mismatch at %ux\n", scale);
+        return 1;
+    }
     std::vector<std::uint32_t> pixels;
     std::uint32_t width = 0, height = 0;
-    if (!gpu::display({0, 1, 0, 0, 0, 13, 9, false}, pixels, width, height) ||
-        width != 13 || height != 9 || pixels.size() != 117 ||
-        pixels.front() != 0xff123456 ||
-        !std::all_of(pixels.begin() + 1, pixels.end(), [](auto pixel) { return pixel == (0xff000000 | color); }))
+    gpu::DisplaySource src{0, 1, 0, 0, 0, 16, 12, false};
+    if (!gpu::display(src, pixels, width, height) || width != 16 * scale || height != 12 * scale)
     {
-        std::fprintf(stderr, "SDL WebGPU display readback mismatch\n");
+        std::fprintf(stderr, "SDL WebGPU display dimensions mismatch\n");
         return 1;
+    }
+    for (unsigned pass = 0; pass < 3; ++pass)
+    {
+        src.halved = pass != 0;
+        src.fbp = pass == 2 ? 32 : 0;
+        if (pass && !gpu::test_blit(src, height, pixels))
+        {
+            std::fprintf(stderr, "SDL WebGPU texture readback failed\n");
+            return 1;
+        }
+        const unsigned stride = pass ? 64 : width;
+        const unsigned left = (stride - width) / 2;
+        for (unsigned y = 0; y < height; ++y)
+        {
+            for (unsigned x = 0; x < stride; ++x)
+            {
+                std::uint32_t expected = 0xff000000;
+                if (x >= left && x < left + width)
+                {
+                    const bool corner = x - left < scale && y < (pass ? 2 : 1) * scale;
+                    expected |= corner ? vram[0] : color;
+                    if (pass == 2)
+                    {
+                        expected = std::getenv("PS2_NO_DEINTERLACE") ? 0xff224466u :
+                                   (corner ? 0xff1a3c5eu : 0xff2b4d6fu);
+                    }
+                }
+                if (pixels.at(y * stride + x) != expected)
+                {
+                    std::fprintf(stderr, "SDL WebGPU pass %u mismatch at (%u, %u): %08x vs %08x\n",
+                                 pass, x, y, pixels[y * stride + x], expected);
+                    return 1;
+                }
+            }
+        }
     }
     if (argc > 1)
     {
@@ -44,7 +99,7 @@ int main(int argc, char **)
         if (!window)
         {
             std::fprintf(stderr, "%s\n", SDL_GetError());
-            return 77;
+            return unavailable();
         }
         bool ok = gpu::attach_sdl_window(window) && gpu::has_surface();
         if (ok)

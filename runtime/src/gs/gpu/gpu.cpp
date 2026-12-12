@@ -1778,6 +1778,54 @@ void stats() {
 }
 
 #ifdef PS2_SDL_GPU
+#ifdef PS2_SDL_GPU_TEST
+// A 64-pixel RGBA row meets WebGPU's 256-byte texture-copy alignment.
+bool test_blit(const DisplaySource &src, Uint32 height, std::vector<Uint32> &pixels)
+{
+    SDL_GPUTextureCreateInfo info{};
+    info.type = SDL_GPU_TEXTURETYPE_2D;
+    info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+    info.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+    info.width = 64;
+    info.height = height;
+    info.layer_count_or_depth = 1;
+    info.num_levels = 1;
+    auto *texture = SDL_CreateGPUTexture(g_device, &info);
+    auto *pipeline = create_blit_pipeline(info.format);
+    SDL_GPUTransferBufferCreateInfo staging{};
+    staging.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+    staging.size = 256 * height;
+    auto *buffer = SDL_CreateGPUTransferBuffer(g_device, &staging);
+    check_gpu(texture && pipeline && buffer);
+    auto *cmd = SDL_AcquireGPUCommandBuffer(g_device);
+    check_gpu(cmd != nullptr);
+    encode_blit(cmd, pipeline, texture, info.width, height, src);
+    auto *copy = SDL_BeginGPUCopyPass(cmd);
+    check_gpu(copy != nullptr);
+    SDL_GPUTextureRegion region{};
+    region.texture = texture;
+    region.w = info.width;
+    region.h = height;
+    region.d = 1;
+    SDL_GPUTextureTransferInfo dst{buffer, 0, info.width, height};
+    SDL_DownloadFromGPUTexture(copy, &region, &dst);
+    SDL_EndGPUCopyPass(copy);
+    auto *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+    check_gpu(fence && SDL_WaitForGPUFences(g_device, true, &fence, 1));
+    SDL_ReleaseGPUFence(g_device, fence);
+    const auto *data = static_cast<const Uint32 *>(SDL_MapGPUTransferBuffer(g_device, buffer, false));
+    if (data)
+    {
+        pixels.assign(data, data + info.width * height);
+        SDL_UnmapGPUTransferBuffer(g_device, buffer);
+    }
+    SDL_ReleaseGPUTransferBuffer(g_device, buffer);
+    SDL_ReleaseGPUGraphicsPipeline(g_device, pipeline);
+    SDL_ReleaseGPUTexture(g_device, texture);
+    return data != nullptr;
+}
+#endif
+
 bool attach_sdl_window(SDL_Window *window)
 {
     if (g_mode != Mode::primary || !window || g_window)
