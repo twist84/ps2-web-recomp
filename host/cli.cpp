@@ -11,6 +11,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <ctime>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -39,6 +40,8 @@
 #include <fcntl.h>
 #include <unistd.h>
 #endif
+
+#include "game_files.hpp"
 
 namespace
 {
@@ -76,6 +79,8 @@ void print_usage()
         "  serve <name> [port] [--host ADDRESS] [--game DIR] [--record DIR]\n"
         "  serve --build DIR --disc IMAGE [port] [--host ADDRESS] [--game DIR] [--record DIR]\n"
         "  run <name> [--no-build] [runtime-options]  Update VU1 programs and play\n"
+        "  backup <name>                              Create and verify a game ZIP\n"
+        "  delete <name> --yes                        Permanently remove a game and its builds\n"
         "  doctor                                     Check local build tools\n"
         "  setup [--native-only] [--llvm ROOT]         Prepare the toolchain\n"
         "  disc <info|list|extract|modules|iso> ...   Inspect and extract disc images\n"
@@ -1070,11 +1075,98 @@ int regression_command(int argc, char** argv)
     return 0;
 }
 
+std::optional<fs::path> seven_zip()
+{
+    auto archiver = find_program("7z");
+    if (!archiver) { archiver = find_program("7zz"); }
+    if (!archiver) { archiver = find_program("7za"); }
+    return archiver;
+}
+
+void backup_game(const std::string& id)
+{
+    const auto data = game_files::data_directory(g_root, id);
+    const auto generated = g_root / "generated" / id;
+    const auto backups = g_root / "backups";
+    game_files::require_plain(backups);
+    game_files::require_plain(generated.parent_path());
+    game_files::require_plain(generated);
+    game_files::check_tree(data);
+    std::vector<std::string> inputs{(fs::path("games") / id).string()};
+    if (fs::exists(generated))
+    {
+        game_files::check_tree(generated);
+        inputs.push_back((fs::path("generated") / id).string());
+    }
+    else
+    {
+        std::cout << "No generated folder found. Backing up game data only.\n";
+    }
+
+    const auto tool = seven_zip();
+    if (!tool && (!find_program("zip") || !find_program("unzip")))
+    {
+        throw std::runtime_error("Install 7-Zip and add it to PATH to back up games.");
+    }
+    fs::create_directories(backups);
+    const auto now = std::chrono::system_clock::now();
+    const auto time = std::chrono::system_clock::to_time_t(now);
+    std::tm local{};
+#ifdef _WIN32
+    localtime_s(&local, &time);
+#else
+    localtime_r(&time, &local);
+#endif
+    char stamp[32]{};
+    std::strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &local);
+    const auto base = id + "-" + stamp;
+    auto filename = base + ".zip";
+    for (unsigned i = 1; fs::exists(backups / filename); ++i)
+    {
+        filename = base + "-" + std::to_string(i) + ".zip";
+    }
+    const auto staging = backups / (filename + ".partial");
+    if (!fs::create_directory(staging))
+    {
+        throw std::runtime_error("Backup already in progress or staging directory exists");
+    }
+    const auto archive = staging / filename;
+    try
+    {
+        std::cout << "Backing up " << id << " to " << filename << '\n' << std::flush;
+        std::vector<std::string> args = tool ?
+            std::vector<std::string>{tool->string(), "a", "-tzip", "-mx=1", "-bsp1", "-spf2", "-sse", archive.string()} :
+            std::vector<std::string>{"zip", "-1", "-r", archive.string()};
+        args.insert(args.end(), inputs.begin(), inputs.end());
+        if (run_process(args) != 0)
+        {
+            throw std::runtime_error("Could not create the backup");
+        }
+        std::cout << "Verifying backup...\n" << std::flush;
+        const std::vector<std::string> verify = tool ?
+            std::vector<std::string>{tool->string(), "t", archive.string()} :
+            std::vector<std::string>{"unzip", "-tq", archive.string()};
+        if (run_process(verify) != 0 || fs::exists(backups / filename))
+        {
+            throw std::runtime_error("Verification failed or destination already exists");
+        }
+        fs::rename(archive, backups / filename);
+    }
+    catch (...)
+    {
+        std::error_code ec;
+        fs::remove(archive, ec);
+        fs::remove(staging, ec);
+        throw;
+    }
+    std::error_code ec;
+    fs::remove(staging, ec);
+    std::cout << "Backup saved: " << (backups / filename).string() << '\n';
+}
+
 fs::path archived_disc_image(const fs::path& source, const fs::path& destination)
 {
-    std::optional<fs::path> archiver = find_program("7z");
-    if (!archiver) archiver = find_program("7zz");
-    if (!archiver) archiver = find_program("7za");
+    const auto archiver = seven_zip();
     if (!archiver)
         throw std::runtime_error("ZIP/7z input needs 7-Zip (7z/7zz) on PATH");
     const std::string output_option = "-o" + destination.string();
@@ -3028,6 +3120,33 @@ int main_impl(int argc, char** argv)
     }
     const std::string_view command(argv[1]);
     if (command == "games" || command == "list") return list_games();
+    if (command == "backup" || command == "delete")
+    {
+        const bool erase = command == "delete";
+        if (erase ? (argc != 4 || std::string_view(argv[3]) != "--yes") : argc != 3)
+        {
+            std::cerr << "Usage: ps2ctl backup <name> | ps2ctl delete <name> --yes\n";
+            return 2;
+        }
+        try
+        {
+            if (erase)
+            {
+                game_files::erase(g_root, argv[2]);
+                std::cout << "Deleted " << argv[2] << '\n';
+            }
+            else
+            {
+                backup_game(argv[2]);
+            }
+            return 0;
+        }
+        catch (const std::exception& ex)
+        {
+            std::cerr << command << " failed: " << ex.what() << '\n';
+            return 1;
+        }
+    }
     if (command == "doctor") return doctor();
     if (command == "port") return port_game(argc, argv);
     if (command == "build")

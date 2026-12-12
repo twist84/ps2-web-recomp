@@ -7,6 +7,7 @@
 #include <shobjidl.h>
 
 #include "game_move.hpp"
+#include "game_files.hpp"
 #include "launcher_output.hpp"
 #include "patches.hpp"
 
@@ -40,7 +41,7 @@ enum e_id
     llvm_path, llvm_pick, install, install_web,
     render_scale, texture_scale, sprite_clamp, defaults, save_options, save_play,
     new_name, confirm_name, cancel_name,
-    log_view, log_open, stop, last, rename_game, move_game
+    log_view, log_open, stop, last, rename_game, move_game, backup_game, delete_game
 };
 
 HWND window_handle;
@@ -50,7 +51,7 @@ HBRUSH field_brush;
 e_page page = library;
 fs::path cli, log_path;
 std::wstring selected, status = L"Ready", compiled;
-std::wstring active_patch;
+std::wstring active_patch, active_command;
 strings queue_next;
 HANDLE process_handle = nullptr;
 bool moving = false, serving = false, failed = false;
@@ -603,9 +604,12 @@ void start(const strings& args)
         return error(L"Could not start the output reader.");
     }
     process_handle = pi.hProcess;
+    active_command = command;
     serving = command == L"serve";
     failed = false;
     status = serving ? L"Browser server" : command == L"run" ? L"Native session    /    " + selected :
+             command == L"backup" ? L"Backing up " + selected :
+             command == L"delete" ? L"Deleting " + selected :
              command == L"port" ? L"Importing " + args[1] :
              command == L"setup" ? L"Preparing tools" : L"Building " + selected;
     set(log_view, L"");
@@ -651,6 +655,21 @@ void poll()
         return;
     }
     status = L"Ready";
+    if (active_command == L"backup")
+    {
+        status = L"Verified backup saved in backups";
+    }
+    else if (active_command == L"delete")
+    {
+        status = L"Deleted " + selected;
+        std::error_code ec;
+        std::string last_game;
+        if (std::getline(std::ifstream(recent), last_game) && fs::path(last_game).wstring() == selected)
+        {
+            fs::remove(recent, ec);
+        }
+        selected.clear();
+    }
     load_library();
     if (page == patch_page) show_patches();
 }
@@ -869,6 +888,30 @@ void action(int id)
     case confirm_name:
         save_name();
         break;
+    case backup_game:
+        start({L"backup", selected});
+        break;
+    case delete_game:
+    {
+        try
+        {
+            const auto data = game_files::data_directory(root, fs::path(selected).string());
+            const auto prompt = L"Permanently delete " + selected + L"?\n\n" +
+                data.wstring() + L"\n\nThis removes the imported disc, memory cards, patches, recordings, "
+                L"generated code and this game's builds. Existing backups are kept.\n\n"
+                L"This cannot be undone. Close any other programs using the game first.";
+            if (MessageBoxW(window_handle, prompt.c_str(), L"Delete game", MB_YESNO | MB_DEFBUTTON2 |
+                            MB_ICONWARNING) == IDYES)
+            {
+                start({L"delete", selected, L"--yes"});
+            }
+        }
+        catch (const std::exception& ex)
+        {
+            error(from_utf8(ex.what()));
+        }
+        break;
+    }
     case move_game:
         choose_destination();
         break;
@@ -1045,6 +1088,9 @@ void game_menu(LPARAM coordinates)
     AppendMenuW(menu, MF_STRING, folder, L"Open game fol&der");
     AppendMenuW(menu, MF_STRING, rename_game, L"&Rename...\tF2");
     AppendMenuW(menu, MF_STRING, move_game, L"&Move...");
+    AppendMenuW(menu, MF_STRING, backup_game, L"Bac&k up game");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, delete_game, L"&Delete game...");
     SetMenuDefaultItem(menu, play, FALSE);
     const int command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
                                       point.x, point.y, 0, window_handle, nullptr);

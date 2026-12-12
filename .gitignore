@@ -1,4 +1,5 @@
 /games/
+/backups/
 *.iso
 *.chd
 *.cso
