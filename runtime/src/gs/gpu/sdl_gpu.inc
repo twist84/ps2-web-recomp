@@ -8,6 +8,12 @@ SDL_GPUBuffer *g_clut = nullptr, *g_scratch = nullptr, *g_decoded = nullptr;
 SDL_GPUComputePipeline *g_pipelines[kPipelines] = {};
 Uint32 g_data_size = 0;
 
+// Retain ordinary GS uploads, but do not pin save-state-sized allocations.
+constexpr Uint32 kRetainedUploadLimit = 4u << 20;
+SDL_GPUTransferBuffer *g_upload_staging = nullptr;
+Uint32 g_upload_capacity = 0;
+Uint64 g_upload_allocations = 0, g_upload_reuses = 0, g_upload_transients = 0;
+
 // SDL_GPU exposes fences but no timestamp queries. Time host calls only.
 struct s_host_metric
 {
@@ -105,6 +111,12 @@ void release_sdl_gpu()
     discard_display_readbacks();
     release_readback(g_sync_readback);
     release_readback(g_vram_readback);
+    if (g_upload_staging)
+    {
+        SDL_ReleaseGPUTransferBuffer(g_device, g_upload_staging);
+        g_upload_staging = nullptr;
+        g_upload_capacity = 0;
+    }
     if (g_window)
     {
         SDL_ReleaseGPUGraphicsPipeline(g_device, g_blit);
@@ -133,6 +145,10 @@ void release_sdl_gpu()
     g_present_time.print("present submit");
     if (g_host_profile)
     {
+        std::fprintf(stderr, "[sdl-gpu] upload staging: %llu retained allocations, %llu reuses, %llu transient allocations\n",
+                     static_cast<unsigned long long>(g_upload_allocations),
+                     static_cast<unsigned long long>(g_upload_reuses),
+                     static_cast<unsigned long long>(g_upload_transients));
         std::fprintf(stderr, "[sdl-gpu] presentation: %llu submitted, %llu skipped, %llu acquisition failures\n",
                      static_cast<unsigned long long>(g_presented_frames),
                      static_cast<unsigned long long>(g_skipped_frames),
@@ -174,6 +190,47 @@ std::vector<s_upload> g_pending_uploads;
 Uint64 g_upload_batches = 0;
 #endif
 
+SDL_GPUTransferBuffer *create_upload_staging(Uint32 bytes)
+{
+    SDL_GPUTransferBufferCreateInfo info{};
+    info.size = bytes;
+    info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    auto *buffer = SDL_CreateGPUTransferBuffer(g_device, &info);
+    check_gpu(buffer != nullptr);
+    return buffer;
+}
+
+SDL_GPUTransferBuffer *acquire_upload_staging(Uint32 bytes)
+{
+    if (bytes > kRetainedUploadLimit)
+    {
+        ++g_upload_transients;
+        return create_upload_staging(bytes);
+    }
+
+    if (g_upload_capacity < bytes)
+    {
+        // Geometric growth prevents a succession of near-identical allocations.
+        Uint32 capacity = std::max(g_upload_capacity, 64u << 10);
+        for (; capacity < bytes; capacity *= 2)
+        {
+        }
+        auto *replacement = create_upload_staging(capacity);
+        if (g_upload_staging)
+        {
+            SDL_ReleaseGPUTransferBuffer(g_device, g_upload_staging);
+        }
+        g_upload_staging = replacement;
+        g_upload_capacity = capacity;
+        ++g_upload_allocations;
+    }
+    else
+    {
+        ++g_upload_reuses;
+    }
+    return g_upload_staging;
+}
+
 void encode_uploads(SDL_GPUCommandBuffer *cmd, const s_upload *uploads, std::size_t count)
 {
     if (!count)
@@ -187,12 +244,11 @@ void encode_uploads(SDL_GPUCommandBuffer *cmd, const s_upload *uploads, std::siz
         total += uploads[i].region.size;
     }
     check_gpu(total <= UINT32_MAX);
-    SDL_GPUTransferBufferCreateInfo info{};
-    info.size = static_cast<Uint32>(total);
-    info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-    auto *staging = SDL_CreateGPUTransferBuffer(g_device, &info);
-    check_gpu(staging != nullptr);
-    auto *mapped = static_cast<Uint8 *>(SDL_MapGPUTransferBuffer(g_device, staging, false));
+    const auto bytes = static_cast<Uint32>(total);
+    auto *staging = acquire_upload_staging(bytes);
+    // SDL cycles the transfer backing when prior commands still reference it.
+    // Never cycle the destination: its untouched GS contents must survive.
+    auto *mapped = static_cast<Uint8 *>(SDL_MapGPUTransferBuffer(g_device, staging, staging == g_upload_staging));
     check_gpu(mapped != nullptr);
     for (std::size_t i = 0; i < count; ++i)
     {
@@ -209,8 +265,11 @@ void encode_uploads(SDL_GPUCommandBuffer *cmd, const s_upload *uploads, std::siz
         location.offset += uploads[i].region.size;
     }
     SDL_EndGPUCopyPass(copy);
-    SDL_ReleaseGPUTransferBuffer(g_device, staging);
-    g_upload_time.record(start, info.size);
+    if (staging != g_upload_staging)
+    {
+        SDL_ReleaseGPUTransferBuffer(g_device, staging);
+    }
+    g_upload_time.record(start, bytes);
 #ifdef PS2_SDL_GPU_TEST
     ++g_upload_batches;
 #endif

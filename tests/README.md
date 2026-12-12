@@ -39,6 +39,12 @@ resized frame dimensions and pixels, and invalidation after restoring VRAM.
 The SDL renderer fallback uses three fence-backed staging slots without
 waiting for unfinished frames.
 
+The staging reuse regression submits two writes to the same scratch range,
+with separate pending snapshots, then verifies both results and staging reuse.
+It also checks geometric growth and a one-off upload larger than 4 MiB without
+increasing the retained capacity. Counts measure application transfer-buffer
+handles, not internal SDL backing allocations.
+
 The upload regression rotates 16 textures across three passes. It starts
 the empty cache 64 KiB from its end to exercise wrapping, checks every
 destination word, and requires all 16 textures to remain cached after

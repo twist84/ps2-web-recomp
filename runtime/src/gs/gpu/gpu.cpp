@@ -1862,6 +1862,67 @@ std::uint64_t test_upload_batches()
     return g_upload_batches;
 }
 
+bool test_upload_staging_reuse()
+{
+    // Exercise repeated uploads to the same address with a snapshot between
+    // them. Each snapshot must retain its own contents, even before a wait.
+    constexpr Uint32 words = 64;
+    std::array<Uint32, words> first{}, second{}, first_copy{}, second_copy{};
+    first.fill(0x12345678u);
+    second.fill(0xabcdef01u);
+    const auto allocations = g_upload_allocations;
+    const auto reuses = g_upload_reuses;
+    s_readback first_request, second_request;
+
+    write_buffer(g_scratch, 0, first.data(), sizeof first);
+    auto *cmd = SDL_AcquireGPUCommandBuffer(g_device);
+    check_gpu(cmd != nullptr);
+    start_readback(first_request, cmd, g_scratch, 0, sizeof first, first_copy.data(), 0);
+    write_buffer(g_scratch, 0, second.data(), sizeof second);
+    cmd = SDL_AcquireGPUCommandBuffer(g_device);
+    check_gpu(cmd != nullptr);
+    start_readback(second_request, cmd, g_scratch, 0, sizeof second, second_copy.data(), 0);
+    complete_readback(first_request);
+    complete_readback(second_request);
+    release_readback(first_request);
+    release_readback(second_request);
+
+    if (first_copy != first || second_copy != second ||
+        g_upload_allocations != allocations || g_upload_reuses != reuses + 2)
+    {
+        return false;
+    }
+
+    // Force geometric growth (unless already at the limit) and then verify
+    // a larger one-off upload does not replace or resize the retained buffer.
+    if (g_upload_capacity < kRetainedUploadLimit)
+    {
+        const auto previous_capacity = g_upload_capacity;
+        std::vector<Uint32> grown(previous_capacity / 4 + 1, 0x31415926u);
+        write_buffer(g_scratch, 0, grown.data(), grown.size() * 4);
+        Uint32 tail = 0;
+        read_back(g_scratch, sizeof tail, &tail, (grown.size() - 1) * 4);
+        if (tail != grown.back() || g_upload_capacity != previous_capacity * 2 ||
+            g_upload_allocations != allocations + 1)
+        {
+            return false;
+        }
+    }
+
+    const auto retained = g_upload_staging;
+    const auto capacity = g_upload_capacity;
+    const auto transients = g_upload_transients;
+    std::vector<Uint32> large(kRetainedUploadLimit / 4 + 1, 0x76543210u);
+    large.back() = 0x2468ace0u;
+    write_buffer(g_scratch, 0, large.data(), large.size() * 4);
+    Uint32 head = 0, tail = 0;
+    read_back(g_scratch, sizeof head, &head);
+    read_back(g_scratch, sizeof tail, &tail, (large.size() - 1) * 4);
+    return head == large.front() && tail == large.back() &&
+           g_upload_staging == retained && g_upload_capacity == capacity &&
+           g_upload_transients == transients + 1;
+}
+
 // A 64-pixel RGBA row meets WebGPU's 256-byte texture-copy alignment.
 bool test_blit(const DisplaySource &src, Uint32 height, std::vector<Uint32> &pixels)
 {

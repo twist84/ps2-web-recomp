@@ -35,6 +35,7 @@ const char *test_present_mode_name();
 void test_start_cache_near_wrap();
 std::uint32_t test_cache_entries();
 std::uint64_t test_upload_batches();
+bool test_upload_staging_reuse();
 bool test_blit(const DisplaySource &src, std::uint32_t height, std::vector<std::uint32_t> &pixels);
 #endif
 #endif
