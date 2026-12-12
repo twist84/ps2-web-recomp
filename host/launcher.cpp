@@ -7,6 +7,7 @@
 #include <shobjidl.h>
 
 #include "game_move.hpp"
+#include "launcher_output.hpp"
 #include "patches.hpp"
 
 #include <algorithm>
@@ -51,7 +52,7 @@ fs::path cli, log_path;
 std::wstring selected, status = L"Ready", compiled;
 std::wstring active_patch;
 strings queue_next;
-HANDLE process_handle = nullptr, log_handle = INVALID_HANDLE_VALUE;
+HANDLE process_handle = nullptr;
 bool moving = false, serving = false, failed = false;
 int dpi = 96;
 int px(int value) { return MulDiv(value, dpi, 96); }
@@ -330,28 +331,97 @@ std::wstring quote(const std::wstring& arg)
     return result + L'"';
 }
 
-void read_log()
+std::wstring from_utf8(const std::string& text);
+c_launcher_output activity;
+std::future<bool> reader;
+
+bool stream_output(HANDLE pipe_handle, HANDLE file_handle, HANDLE child_handle)
 {
-    if (log_handle == INVALID_HANDLE_VALUE) return;
-    LARGE_INTEGER size{}, offset{};
-    if (!GetFileSizeEx(log_handle, &size)) return;
-    offset.QuadPart = std::max<LONGLONG>(0, size.QuadPart - 24000);
-    SetFilePointerEx(log_handle, offset, nullptr, FILE_BEGIN);
-    std::array<char, 24000> bytes{};
-    DWORD length = 0;
-    if (!ReadFile(log_handle, bytes.data(), static_cast<DWORD>(bytes.size()), &length, nullptr)) return;
-    std::wstring text(length, 0);
-    if (length)
+    std::array<char, 16384> bytes{};
+    bool ok = true;
+    // A descendant can inherit the writer. Drain available bytes after
+    // ps2ctl exits without waiting indefinitely for that descendant.
+    bool exited = false;
+    for (;;)
     {
-        text.resize(MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(length),
-                                      text.data(), static_cast<int>(length)));
+        DWORD available{};
+        if (!PeekNamedPipe(pipe_handle, nullptr, 0, nullptr, &available, nullptr))
+        {
+            ok = ok && GetLastError() == ERROR_BROKEN_PIPE;
+            break;
+        }
+        if (!available)
+        {
+            if (exited)
+            {
+                break;
+            }
+            exited = WaitForSingleObject(child_handle, 12) == WAIT_OBJECT_0;
+            continue;
+        }
+        DWORD count{};
+        if (!ReadFile(pipe_handle, bytes.data(), std::min(available, static_cast<DWORD>(bytes.size())), &count, nullptr))
+        {
+            ok = false;
+            break;
+        }
+        DWORD written{};
+        if (ok && (!WriteFile(file_handle, bytes.data(), count, &written, nullptr) || written != count))
+        {
+            ok = false;
+        }
+        activity.append({bytes.data(), count});
     }
-    if (text != value(log_view))
+    CloseHandle(pipe_handle);
+    CloseHandle(file_handle);
+    return ok;
+}
+
+void append_log(bool finished)
+{
+    const auto text = from_utf8(activity.take(finished));
+    if (text.empty())
     {
-        set(log_view, text);
-        SendMessageW(controls[log_view], EM_SETSEL, text.size(), text.size());
-        SendMessageW(controls[log_view], EM_SCROLLCARET, 0, 0);
+        return;
     }
+    const HWND view_handle = controls[log_view];
+    const int length = GetWindowTextLengthW(view_handle);
+    DWORD start{}, end{};
+    SendMessageW(view_handle, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
+    SCROLLINFO scroll{sizeof(SCROLLINFO), SIF_ALL};
+    const bool follow = start == end && (!GetScrollInfo(view_handle, SB_VERT, &scroll) ||
+        scroll.nPos + static_cast<int>(scroll.nPage) >= scroll.nMax);
+    const auto first = SendMessageW(view_handle, EM_GETFIRSTVISIBLELINE, 0, 0);
+    SendMessageW(view_handle, WM_SETREDRAW, FALSE, 0);
+    int removed = 0;
+    LRESULT removed_lines = 0;
+    if (length + text.size() > 128000)
+    {
+        const auto line = SendMessageW(view_handle, EM_LINEFROMCHAR, length - 64000, 0);
+        removed_lines = line + 1;
+        removed = static_cast<int>(SendMessageW(view_handle, EM_LINEINDEX, line + 1, 0));
+        if (removed < 0)
+        {
+            removed = length;
+        }
+        SendMessageW(view_handle, EM_SETSEL, 0, removed);
+        SendMessageW(view_handle, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(L""));
+    }
+    SendMessageW(view_handle, EM_SETSEL, length - removed, length - removed);
+    SendMessageW(view_handle, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(text.c_str()));
+    if (follow)
+    {
+        SendMessageW(view_handle, EM_SCROLLCARET, 0, 0);
+    }
+    else
+    {
+        SendMessageW(view_handle, EM_SETSEL, std::max(0, static_cast<int>(start) - removed),
+                     std::max(0, static_cast<int>(end) - removed));
+        const auto current = SendMessageW(view_handle, EM_GETFIRSTVISIBLELINE, 0, 0);
+        SendMessageW(view_handle, EM_LINESCROLL, 0, std::max<LRESULT>(0, first - removed_lines) - current);
+    }
+    SendMessageW(view_handle, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(view_handle, nullptr, FALSE);
 }
 
 void error(const std::wstring& message)
@@ -482,9 +552,19 @@ void start(const strings& args)
     fs::create_directories(preferences, ec);
     log_path = preferences / (L"launcher-" + command + L".log");
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
-    HANDLE output = CreateFileW(log_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (output == INVALID_HANDLE_VALUE) return error(L"Could not open the activity log.");
+    HANDLE file_handle = CreateFileW(log_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file_handle == INVALID_HANDLE_VALUE) return error(L"Could not open the activity log.");
+    HANDLE pipe_handle{}, output{};
+    if (!CreatePipe(&pipe_handle, &output, &sa, 65536) ||
+        !SetHandleInformation(pipe_handle, HANDLE_FLAG_INHERIT, 0) ||
+        !SetTimer(window_handle, 1, 40, nullptr))
+    {
+        if (pipe_handle) { CloseHandle(pipe_handle); }
+        if (output) { CloseHandle(output); }
+        CloseHandle(file_handle);
+        return error(L"Could not start output streaming.");
+    }
     HANDLE input = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                &sa, OPEN_EXISTING, 0, nullptr);
     STARTUPINFOW si{};
@@ -501,18 +581,34 @@ void start(const strings& args)
     const auto code = GetLastError();
     CloseHandle(output);
     if (input != INVALID_HANDLE_VALUE) CloseHandle(input);
-    if (!ok) return error(L"Could not start ps2ctl.exe. Windows error " + std::to_wstring(code));
+    if (!ok)
+    {
+        KillTimer(window_handle, 1);
+        CloseHandle(pipe_handle);
+        CloseHandle(file_handle);
+        return error(L"Could not start ps2ctl.exe. Windows error " + std::to_wstring(code));
+    }
     CloseHandle(pi.hThread);
+    try
+    {
+        reader = std::async(std::launch::async, stream_output, pipe_handle, file_handle, pi.hProcess);
+    }
+    catch (const std::exception&)
+    {
+        KillTimer(window_handle, 1);
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pipe_handle);
+        CloseHandle(file_handle);
+        return error(L"Could not start the output reader.");
+    }
     process_handle = pi.hProcess;
-    log_handle = CreateFileW(log_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                             nullptr, OPEN_EXISTING, 0, nullptr);
     serving = command == L"serve";
     failed = false;
     status = serving ? L"Browser server" : command == L"run" ? L"Native session    /    " + selected :
              command == L"port" ? L"Importing " + args[1] :
              command == L"setup" ? L"Preparing tools" : L"Building " + selected;
     set(log_view, L"");
-    SetTimer(window_handle, 1, 350, nullptr);
     refresh();
 }
 
@@ -521,15 +617,20 @@ void show_patches();
 void poll()
 {
     if (!process_handle) return;
-    read_log();
-    if (WaitForSingleObject(process_handle, 0) != WAIT_OBJECT_0) return;
+    const bool finished = WaitForSingleObject(process_handle, 0) == WAIT_OBJECT_0 &&
+        reader.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+    append_log(finished);
+    if (!finished) { return; }
+    const bool logged = reader.get();
     KillTimer(window_handle, 1);
     DWORD exit_code = 1;
     GetExitCodeProcess(process_handle, &exit_code);
     CloseHandle(process_handle);
     process_handle = nullptr;
-    if (log_handle != INVALID_HANDLE_VALUE) CloseHandle(log_handle);
-    log_handle = INVALID_HANDLE_VALUE;
+    if (!logged)
+    {
+        MessageBoxW(window_handle, L"The activity log may be incomplete.", L"Output capture", MB_ICONWARNING);
+    }
     serving = false;
     if (exit_code)
     {
@@ -1018,6 +1119,7 @@ void initialize()
     button(install_web, L"Set up native + browser", 240, 296, 244, 50);
     control(log_view, L"EDIT", L"", ES_MULTILINE | ES_READONLY | WS_VSCROLL |
             ES_AUTOVSCROLL, 26, 449, 888, 150, mono);
+    SendMessageW(controls[log_view], EM_SETLIMITTEXT, 160000, 0);
     button(log_open, L"Open log", 796, 403, 118, 36);
     button(stop, L"Stop server", 650, 403, 136, 36);
     std::string line;
@@ -1100,8 +1202,8 @@ LRESULT CALLBACK window_proc(HWND handle, UINT message, WPARAM w, LPARAM l)
         DestroyWindow(handle);
         return 0;
     case WM_DESTROY:
-        if (process_handle) CloseHandle(process_handle);
-        if (log_handle != INVALID_HANDLE_VALUE) CloseHandle(log_handle);
+        if (reader.valid()) { reader.wait(); }
+        if (process_handle) { CloseHandle(process_handle); }
         for (HFONT f : {normal, bold, title, small_font, mono}) DeleteObject(f);
         DeleteObject(field_brush);
         PostQuitMessage(0);

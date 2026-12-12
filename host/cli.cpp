@@ -3195,5 +3195,12 @@ int main_impl(int argc, char** argv)
 
 int main(int argc, char** argv)
 {
+#ifdef _WIN32
+    if (GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) == FILE_TYPE_PIPE)
+    {
+        std::setvbuf(stdout, nullptr, _IONBF, 0);
+        std::cout << std::unitbuf;
+    }
+#endif
     return main_impl(argc, argv);
 }
