@@ -188,7 +188,7 @@ to be measured.
 
 ### Pinned SDL compute uniform batching (P3)
 
-Managed native and browser SDL packages apply `cmake/patch_sdl_uniforms.cmake`
+Managed native and browser SDL packages apply `cmake/sdl/patch_sdl_uniforms.cmake`
 to the pinned WebGPU driver. For the GS's complete 48-byte compute uniform
 records in slot zero, the driver packs 256-byte-aligned records into a
 geometrically growing CPU buffer and writes the occupied prefix once per
