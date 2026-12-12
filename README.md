@@ -127,6 +127,16 @@ The swapchain prefers mailbox, then immediate, then VSync, matching the direct W
 
 SDL_GPU lacks timestamp queries, so the window shows `GPU n/a`. The pinned SDL WebGPU driver leaves both compute and render pass timestamp writes unset. True GPU utilization requires an SDL query API or a maintained backend extension with asynchronous result collection; fence elapsed time is not GPU execution time. Set `PS2_SDL_GPU_PROFILE=1` (browser: `?PS2_SDL_GPU_PROFILE=1`) to display cumulative host API time as an interval average in ms per frame and to log host time for staging upload batches, readback completion (fence wait, mapping and copy), swapchain acquisition and presentation submission at shutdown. The report includes call counts, total, mean and peak milliseconds, and transfer volumes, plus counts of retained staging allocations, reuse, transient allocations, compute passes, coalesced dispatches, command-data growths and capacity, uniform payload bytes, readback submissions, readbacks fused with compute, submitted and skipped presentations and acquisition failures. The live counter sums those four existing timing categories, not all render-thread work. It adds no GPU commands, fences or waits and is disabled unless profiling is requested. These timings include CPU work and waiting. They cannot measure GPU utilization. The default browser build continues to use direct Emscripten WebGPU.
 
+### Shared runtime compatibility
+
+The standalone runtime includes CDVD standby completion callbacks and busy
+status, reclamation of the loader's one-shot IOP module-start stacks, SPU2
+ADPCM end/loop and mixer arithmetic corrections, and opt-in IOP/SIF tracing.
+VU1 generation retains existing table order and writes changed units only;
+malformed recordings are rejected. The synthetic native IOP fixture exercises
+standby completion and both module exit paths without game data. These
+changes do not require the launcher.
+
 ### Native aspect ratios and progressive scanout
 
 The shared GPU viewport and SDL fallback renderer respect the native aspect
