@@ -7,6 +7,9 @@ SDL_GPUBuffer *g_tables = nullptr, *g_data = nullptr, *g_vram = nullptr;
 SDL_GPUBuffer *g_clut = nullptr, *g_scratch = nullptr, *g_decoded = nullptr;
 SDL_GPUComputePipeline *g_pipelines[kPipelines] = {};
 Uint32 g_data_size = 0;
+Uint64 g_data_growths = 0;
+constexpr Uint32 kGeometricDataLimit = 64u << 20;
+constexpr Uint32 kInitialDataSize = 1u << 20;
 
 // Retain ordinary GS uploads, but do not pin save-state-sized allocations.
 constexpr Uint32 kRetainedUploadLimit = 4u << 20;
@@ -55,6 +58,7 @@ s_host_metric g_upload_time, g_readback_time, g_acquire_time, g_present_time;
 Uint64 g_presented_frames = 0, g_skipped_frames = 0, g_acquire_failures = 0;
 bool g_coalesce_decodes = false;
 Uint64 g_compute_passes = 0, g_coalesced_dispatches = 0;
+Uint64 g_uniform_bytes = 0;
 Uint64 g_readback_submits = 0, g_fused_readbacks = 0;
 
 Uint64 host_start()
@@ -155,6 +159,9 @@ void release_sdl_gpu()
         std::fprintf(stderr, "[sdl-gpu] compute: %llu passes, %llu coalesced dispatches\n",
                      static_cast<unsigned long long>(g_compute_passes),
                      static_cast<unsigned long long>(g_coalesced_dispatches));
+        std::fprintf(stderr, "[sdl-gpu] command data: %llu growths, %u bytes capacity, %llu uniform payload bytes\n",
+                     static_cast<unsigned long long>(g_data_growths), g_data_size,
+                     static_cast<unsigned long long>(g_uniform_bytes));
         std::fprintf(stderr, "[sdl-gpu] readbacks: %llu submissions, %llu fused with pending compute\n",
                      static_cast<unsigned long long>(g_readback_submits),
                      static_cast<unsigned long long>(g_fused_readbacks));
@@ -472,7 +479,7 @@ bool init_sdl_gpu(Mode mode)
     }
     std::vector<std::uint32_t> tables;
     swizzle_tables(tables);
-    g_data_size = 1u << 20;
+    g_data_size = kInitialDataSize;
     g_data = make_buffer(g_data_size);
     g_tables = make_buffer(tables.size() * 4);
     g_cache = make_buffer(kCacheWords * 4);
@@ -498,6 +505,38 @@ bool init_sdl_gpu(Mode mode)
     return true;
 }
 
+Uint32 next_data_capacity(Uint32 current, Uint32 required)
+{
+    if (required <= current)
+    {
+        return current;
+    }
+    // Avoid rounding exceptionally large uploads beyond device binding limits.
+    if (required > kGeometricDataLimit)
+    {
+        return required;
+    }
+    Uint32 capacity = std::max(current, kInitialDataSize);
+    for (; capacity < required; capacity *= 2)
+    {
+    }
+    return capacity;
+}
+
+void ensure_data_capacity(Uint32 required)
+{
+    if (required > g_data_size)
+    {
+        const Uint32 capacity = next_data_capacity(g_data_size, required);
+        auto *replacement = make_buffer(capacity);
+        check_gpu(replacement != nullptr);
+        SDL_ReleaseGPUBuffer(g_device, g_data);
+        g_data = replacement;
+        g_data_size = capacity;
+        ++g_data_growths;
+    }
+}
+
 void encode_compute(SDL_GPUCommandBuffer *cmd)
 {
     if (g_commands.empty())
@@ -506,13 +545,7 @@ void encode_compute(SDL_GPUCommandBuffer *cmd)
     }
     check_gpu(g_arena.size() <= UINT32_MAX / 4);
     const Uint32 bytes = g_arena.size() * 4;
-    if (bytes > g_data_size)
-    {
-        SDL_ReleaseGPUBuffer(g_device, g_data);
-        g_data_size = bytes;
-        g_data = make_buffer(bytes);
-        check_gpu(g_data != nullptr);
-    }
+    ensure_data_capacity(bytes);
     if (bytes)
     {
         g_pending_uploads.push_back({{g_data, 0, bytes}, g_arena.data()});
@@ -566,7 +599,8 @@ void encode_compute(SDL_GPUCommandBuffer *cmd)
         {
             ++g_coalesced_dispatches;
         }
-        SDL_PushGPUComputeUniformData(cmd, 0, params.data(), kParamStride);
+        SDL_PushGPUComputeUniformData(cmd, 0, params.data(), sizeof params);
+        g_uniform_bytes += sizeof params;
         SDL_DispatchGPUCompute(pass, c.x, c.y, 1);
         ++g_dispatches[c.pipeline];
         decode_end = end;

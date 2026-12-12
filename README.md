@@ -111,13 +111,15 @@ Look for `[gpu] SDL_GPU WebGPU compute` at startup. A missing driver selects sof
 
 Synchronous VRAM and display readbacks append their copies to pending GS compute instead of submitting an extra command buffer. Save-state capture copies VRAM and CLUT into one staging buffer and waits on one fence. The direct WebGPU and browser paths retain their existing submission logic.
 
+SDL_GPU compute uses 48-byte parameter records instead of 256-byte payloads. The driver's uniform slot alignment remains 256 bytes, so the 4,096-dispatch command-buffer limit is unchanged. The command-data buffer grows geometrically up to 64 MiB and exactly as required above that size; the growth policy avoids repeated allocations for small increases without rounding unusually large buffers past binding limits.
+
 Ordinary GS upload batches reuse a cycling SDL transfer buffer that grows geometrically up to 4 MiB. Larger uploads use temporary buffers, so restoring a save state does not permanently retain a large staging allocation. Destination buffers are never cycled, preserving untouched GS data.
 
 Set `PS2_SDL_GPU_COALESCE_DECODES=1` to experiment with sharing a compute pass between consecutive texture decodes into increasing, disjoint cache ranges. Overlapping decodes, other GS operations and command-buffer boundaries still terminate the pass. This optimisation is off by default until native parity and performance are verified.
 
 The swapchain prefers mailbox, then immediate, then VSync, matching the direct WebGPU backend. Override this with `PS2_SDL_GPU_PRESENT_MODE=vsync`, `immediate` or `mailbox`; unsupported explicit modes fall back to VSync. Acquisition remains bounded by SDL's default two frames in flight. The selected mode is printed at startup.
 
-SDL_GPU lacks timestamp queries, so the window shows `GPU n/a`. Set `PS2_SDL_GPU_PROFILE=1` to log host time for staging upload batches, readback completion (fence wait, mapping and copy), swapchain acquisition and presentation submission at shutdown. The report includes call counts, total, mean and peak milliseconds, and transfer volumes, plus counts of retained staging allocations, reuse, transient allocations, compute passes, coalesced dispatches, readback submissions, readbacks fused with compute, submitted and skipped presentations and acquisition failures. These timings include CPU work and waiting. They cannot measure GPU utilization. The browser continues to use Emscripten WebGPU.
+SDL_GPU lacks timestamp queries, so the window shows `GPU n/a`. Set `PS2_SDL_GPU_PROFILE=1` to log host time for staging upload batches, readback completion (fence wait, mapping and copy), swapchain acquisition and presentation submission at shutdown. The report includes call counts, total, mean and peak milliseconds, and transfer volumes, plus counts of retained staging allocations, reuse, transient allocations, compute passes, coalesced dispatches, command-data growths and capacity, uniform payload bytes, readback submissions, readbacks fused with compute, submitted and skipped presentations and acquisition failures. These timings include CPU work and waiting. They cannot measure GPU utilization. The browser continues to use Emscripten WebGPU.
 
 ## Saves
 

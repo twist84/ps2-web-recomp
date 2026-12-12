@@ -25,9 +25,9 @@ function buffer(size, usage = GPUBufferUsage.STORAGE)
     return device.createBuffer({ size, usage: usage | GPUBufferUsage.COPY_DST });
 }
 
-function uniform(words)
+function uniform(words, size = 256)
 {
-    const result = buffer(256, GPUBufferUsage.UNIFORM);
+    const result = buffer(size, GPUBufferUsage.UNIFORM);
     device.queue.writeBuffer(result, 0, new Uint32Array(words));
     return result;
 }
@@ -92,7 +92,7 @@ async function check_scale(scale)
         compute.setPipeline(pipelines.display);
         bind(compute, compute_layouts, [
             [tables, buffer(16), buffer(16)], [vram, buffer(16), scratch, buffer(16)],
-            [uniform([0, 1, 0, 0, 0, 13, 9, 0, base])]
+            [uniform([0, 1, 0, 0, 0, 13, 9, 0, base], 48)]
         ]);
         compute.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8));
         compute.end();

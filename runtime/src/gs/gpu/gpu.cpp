@@ -40,6 +40,13 @@ enum Pipeline { kUpload, kCopyRead, kCopyWrite, kLoadClut, kDisplay, kRaster, kR
 const char *const kEntryPoints[kPipelines] = {"upload", "copy_read", "copy_write", "load_clut", "display", "raster", "resolve", "snapshot", "decode"};
 
 constexpr std::uint32_t kParamStride = 256;
+#ifdef PS2_SDL_GPU
+// Match the three vec4<u32> values emitted by cmake/embed.cmake.
+// SDL still aligns each pushed uniform to a 256-byte driver slot.
+constexpr std::uint32_t kParamWords = 12;
+#else
+constexpr std::uint32_t kParamWords = kParamStride / 4;
+#endif
 constexpr std::uint32_t kClutSlots = 2048;
 constexpr std::uint32_t kClutEntries = 512;
 constexpr std::uint32_t kPrimWords = 28;
@@ -107,7 +114,7 @@ WGPUBuffer g_profile_resolve = nullptr, g_profile_read = nullptr;
 #endif
 
 std::vector<Command> g_commands;
-std::vector<std::array<std::uint32_t, kParamStride / 4>> g_param_records;
+std::vector<std::array<std::uint32_t, kParamWords>> g_param_records;
 struct Arena {
     std::unique_ptr<std::uint32_t[]> words;
     std::size_t used = 0, capacity = 0;
@@ -243,7 +250,14 @@ std::uint32_t f2u(float f) {
 }
 
 std::uint32_t push_params(const std::initializer_list<std::uint32_t> values) {
-    std::array<std::uint32_t, kParamStride / 4> record{};
+    std::array<std::uint32_t, kParamWords> record{};
+#ifdef PS2_SDL_GPU
+    if (values.size() > record.size())
+    {
+        std::fprintf(stderr, "[gpu] SDL_GPU parameter record overflow\n");
+        std::abort();
+    }
+#endif
     std::size_t i = 0;
     for (std::uint32_t v : values) record[i++] = v;
     g_param_records.push_back(record);
@@ -2044,6 +2058,51 @@ bool test_fused_readbacks()
            std::all_of(pixels.begin(), pixels.end(),
                        [=](Uint32 word) { return word == (base_color | 0xff000000u); }) &&
            g_readback_submits == submissions + 3 && g_fused_readbacks == fused + 3;
+}
+
+bool test_compact_uniforms_and_data_growth()
+{
+    static_assert(sizeof(g_param_records[0]) == 48);
+    if (next_data_capacity(0, 4) != kInitialDataSize ||
+        next_data_capacity(kInitialDataSize, kInitialDataSize + 4) != 2 * kInitialDataSize ||
+        next_data_capacity(kGeometricDataLimit, kGeometricDataLimit + 4) != kGeometricDataLimit + 4 ||
+        next_data_capacity(kInitialDataSize, 4) != kInitialDataSize)
+    {
+        return false;
+    }
+
+    // Capture the end of two successively larger arena uploads. A display
+    // dispatch is fused with each readback, using the compact uniform record.
+    const Uint32 initial = g_data_size;
+    if (initial >= kGeometricDataLimit)
+    {
+        return false;
+    }
+    const auto growths = g_data_growths;
+    const auto uniforms = g_uniform_bytes;
+    for (Uint32 i = 1; i <= 2; ++i)
+    {
+        const Uint32 bytes = initial + i * 4;
+        const Uint32 words = bytes / 4;
+        const Uint32 marker = 0x12345670u + i;
+        auto *data = g_arena.grow(words);
+        std::fill_n(data, words, marker);
+        const auto param = push_params({0, 1, 0, 0, 0, 1, 1, 0, 16});
+        g_commands.push_back({kDisplay, 1, 1, param});
+
+        // Ensure capacity before taking the buffer handle, since encode_compute
+        // can otherwise replace it. The second upload must reuse that handle.
+        ensure_data_capacity(bytes);
+        auto *buffer = g_data;
+        Uint32 tail = 0;
+        read_back(buffer, sizeof tail, &tail, bytes - sizeof tail);
+        if (tail != marker || g_data != buffer || g_data_size != initial * 2 ||
+            g_data_growths != growths + 1 || g_uniform_bytes != uniforms + i * 48)
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 // A 64-pixel RGBA row meets WebGPU's 256-byte texture-copy alignment.

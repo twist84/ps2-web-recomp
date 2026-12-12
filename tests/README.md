@@ -45,6 +45,10 @@ It also checks geometric growth and a one-off upload larger than 4 MiB without
 increasing the retained capacity. Counts measure application transfer-buffer
 handles, not internal SDL backing allocations.
 
+The compact-uniform regression checks the 48-byte payload size, geometric
+command-data growth, buffer reuse and the uploaded tail word. The optional
+Dawn shader test binds an actual 48-byte uniform buffer for display.
+
 The fused readback regression checks a save-state capture after a queued upload,
 including the full scaled VRAM contents and active CLUT, followed by a guarded
 partial VRAM download and synchronous display. Each must complete in one

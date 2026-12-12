@@ -6,6 +6,13 @@ if(SDL_GPU)
     else()
         # Compute resources are grouped by access (read, read/write, uniform).
         set(slots 1:0 0:0 2:0 0:1 1:1 1:2 0:2 1:3)
+        # SDL pushes only 12 words; the shared shader currently uses 0..8.
+        set(old_params "v: array<vec4<u32>, 16>,")
+        string(FIND "${content}" "${old_params}" params_pos)
+        if(params_pos EQUAL -1)
+            message(FATAL_ERROR "Missing ${NAME} parameter layout")
+        endif()
+        string(REPLACE "${old_params}" "v: array<vec4<u32>, 3>," content "${content}")
     endif()
     set(index 0)
     foreach(slot IN LISTS slots)

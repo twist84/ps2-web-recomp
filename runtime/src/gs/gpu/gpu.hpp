@@ -38,6 +38,7 @@ std::uint64_t test_upload_batches();
 bool test_upload_staging_reuse();
 bool test_decode_coalescing();
 bool test_fused_readbacks();
+bool test_compact_uniforms_and_data_growth();
 bool test_blit(const DisplaySource &src, std::uint32_t height, std::vector<std::uint32_t> &pixels);
 #endif
 #endif

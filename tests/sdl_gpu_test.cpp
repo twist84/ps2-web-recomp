@@ -203,6 +203,11 @@ int main(int argc, char **)
         std::fprintf(stderr, "SDL_GPU fused readback parity failed\n");
         return 1;
     }
+    if (!gpu::test_compact_uniforms_and_data_growth())
+    {
+        std::fprintf(stderr, "SDL_GPU compact uniform or command-data growth failed\n");
+        return 1;
+    }
     const char *setting = std::getenv("PS2_SCALE");
     const unsigned scale = setting ? std::clamp(std::atoi(setting), 1, 3) : 1;
     constexpr std::uint32_t color = 0x00345678;
