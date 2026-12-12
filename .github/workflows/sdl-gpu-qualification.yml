@@ -50,6 +50,8 @@ jobs:
           git init "$RUNNER_TEMP/SDL"
           git -C "$RUNNER_TEMP/SDL" fetch --depth=1 https://github.com/libsdl-org/SDL.git "$SDL_REVISION"
           git -C "$RUNNER_TEMP/SDL" checkout --detach FETCH_HEAD
+          cmake -DPS2_SDL_SOURCE="$RUNNER_TEMP/SDL" -P cmake/patch_sdl_uniforms.cmake
+          cmake -DPS2_SDL_SOURCE="$RUNNER_TEMP/SDL" -P cmake/patch_sdl_uniforms.cmake
       - name: Build SDL with Dawn
         run: |
           cmake -S "$RUNNER_TEMP/SDL" -B "$RUNNER_TEMP/sdl-build" -G Ninja \
@@ -69,6 +71,7 @@ jobs:
       - name: Require offscreen pixel and transfer parity
         run: |
           ctest --test-dir build/qualification-native -R '^sdl_gpu_[123]x$' --output-on-failure
+          PS2_SDL_GPU_BATCH_UNIFORMS=0 ctest --test-dir build/qualification-native -R '^sdl_gpu_1x$' --output-on-failure
           PS2_NO_DEINTERLACE=1 ctest --test-dir build/qualification-native -R '^sdl_gpu_[123]x$' --output-on-failure
           ctest --test-dir build/qualification-native -R '^(sdl3_window|iop_runtime)$' --output-on-failure
       - name: Require desktop presentation
@@ -88,6 +91,8 @@ jobs:
           git init "$RUNNER_TEMP/SDL"
           git -C "$RUNNER_TEMP/SDL" fetch --depth=1 https://github.com/libsdl-org/SDL.git "$SDL_REVISION"
           git -C "$RUNNER_TEMP/SDL" checkout --detach FETCH_HEAD
+          cmake -DPS2_SDL_SOURCE="$RUNNER_TEMP/SDL" -P cmake/patch_sdl_uniforms.cmake
+          cmake -DPS2_SDL_SOURCE="$RUNNER_TEMP/SDL" -P cmake/patch_sdl_uniforms.cmake
       - name: Build SDL for wasm and the browser qualification fixtures
         run: |
           source "$RUNNER_TEMP/emsdk/emsdk_env.sh"

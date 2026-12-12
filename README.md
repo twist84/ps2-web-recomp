@@ -160,6 +160,21 @@ progressive, NTSC and PAL height calculations. `PS2_REQUIRE_SDL_GPU=1`
 rejects failed requested SDL_GPU initialization instead of silently falling
 back to software GS.
 
+### Pinned SDL compute uniform batching (P3)
+
+Managed native and browser SDL packages apply `cmake/patch_sdl_uniforms.cmake`
+to the pinned WebGPU driver. For the GS's complete 48-byte compute uniform
+records in slot zero, the driver packs 256-byte-aligned records into a
+geometrically growing CPU buffer and writes the occupied prefix once per
+command buffer. Other slots and stages retain the original path. An
+incompatible record or failed allocation returns slot zero to the original
+path for the rest of that command buffer. No GPU waits or dispatch reordering
+are introduced. Padding is zeroed; it is not read by the GS shader.
+Set `PS2_SDL_GPU_BATCH_UNIFORMS=0` for the original driver upload path.
+External SDL packages are unchanged unless patched and rebuilt explicitly.
+Run managed Setup and rebuild the game to obtain the new library.
+Native CI additionally tests the original path.
+
 ### Upload hazard grouping (P2)
 
 The shared upload planner skips pairwise comparisons when the next fragment

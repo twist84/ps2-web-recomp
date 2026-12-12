@@ -478,6 +478,8 @@ bool init_sdl_gpu(Mode mode)
         std::fprintf(stderr, "[gpu] SDL video initialization failed: %s\n", SDL_GetError());
         return false;
     }
+    const char *uniform_batch = std::getenv("PS2_SDL_GPU_BATCH_UNIFORMS");
+    SDL_SetHint("PS2_SDL_GPU_BATCH_UNIFORMS", uniform_batch ? uniform_batch : "1");
     const auto properties = SDL_CreateProperties();
     if (!properties)
     {
