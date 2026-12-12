@@ -37,7 +37,7 @@ jobs:
       - name: Install build and software GPU dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++-14 ninja-build libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev libxrender-dev libwayland-dev libxkbcommon-dev libegl-dev libgl-dev mesa-vulkan-drivers xvfb xauth
+          sudo apt-get install -y clang-18 g++-14 ninja-build libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev libxrender-dev libwayland-dev libxkbcommon-dev libegl-dev libgl-dev mesa-vulkan-drivers xvfb xauth
       - name: Fetch pinned Dawn and SDL
         run: |
           mkdir -p "$RUNNER_TEMP/dawn"
@@ -53,7 +53,7 @@ jobs:
       - name: Build SDL with Dawn
         run: |
           cmake -S "$RUNNER_TEMP/SDL" -B "$RUNNER_TEMP/sdl-build" -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-14 \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++-18 \
             -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF \
             -DSDL_WEBGPU=ON -DDawn_DIR="$DAWN_DIR" -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/sdl"
           grep -E '^HAVE_WEBGPU(:[^=]*)?=TRUE|^SDL_WEBGPU:BOOL=ON' "$RUNNER_TEMP/sdl-build/CMakeCache.txt"
@@ -61,7 +61,7 @@ jobs:
       - name: Build runtime and native fixtures without wgpu-native
         run: |
           cmake -S . -B build/qualification-native -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-14 \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++-18 \
             -DPS2_SDL_GPU=ON -DPS2_NATIVE_WGPU=OFF -DPS2_BUILD_TESTS=ON \
             -DPS2_WGPU_DIR="$RUNNER_TEMP/nonexistent-wgpu" \
             -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/sdl" -DDawn_DIR="$DAWN_DIR"
@@ -115,4 +115,5 @@ jobs:
       - name: Require browser offscreen and swapchain tests
         env:
           PS2_PLAYWRIGHT_DIR: ${{ runner.temp }}/browser-test
-        run: node tests/run_sdl_gpu_browser.mjs build/qualification-web
+          PS2_WEB_TEST_HEADED: '1'
+        run: xvfb-run -a node tests/run_sdl_gpu_browser.mjs build/qualification-web

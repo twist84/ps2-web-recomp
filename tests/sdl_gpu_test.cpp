@@ -353,6 +353,7 @@ static int run_tests(int argc)
         {
             return 1;
         }
+        std::fprintf(stderr, "SDL_GPU browser presenting at %dx%d\n", actual_w, actual_h);
         const auto before = gpu::test_presented_frames();
         for (int attempt = 0; attempt < 30 && gpu::test_presented_frames() == before; ++attempt)
         {
@@ -369,6 +370,7 @@ static int run_tests(int argc)
             return 1;
         }
     }
+    std::fprintf(stderr, "SDL_GPU browser presentation submissions complete; releasing device\n");
     gpu::shutdown_sdl_gpu();
     SDL_DestroyWindow(window);
     std::fprintf(stderr, "SDL_GPU browser presentation and resize passed\n");

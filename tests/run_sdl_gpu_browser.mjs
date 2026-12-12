@@ -33,20 +33,26 @@ await new Promise((done) => server.listen(0, "127.0.0.1", done));
 let browser;
 try
 {
-    browser = await chromium.launch({
-        headless: true,
-        args: ["--enable-unsafe-webgpu", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"]
-    });
     const origin = "http://127.0.0.1:" + server.address().port;
     for (const [file, marker] of [
         ["sdl_gpu_web_test.html", "SDL_GPU browser offscreen regressions passed"],
         ["sdl_gpu_web_present_test.html", "SDL_GPU browser presentation and resize passed"]
     ])
     {
+        // Give each fixture an independent GPU process. CI uses a real X11
+        // window to avoid headless Chromium's canvas/shared-image failure.
+        browser = await chromium.launch({
+            headless: process.env.PS2_WEB_TEST_HEADED !== "1",
+            args: ["--enable-unsafe-webgpu", "--use-webgpu-adapter=swiftshader",
+                   "--use-angle=swiftshader", "--enable-unsafe-swiftshader",
+                   "--disable-gpu-watchdog"]
+        });
         const page = await browser.newPage();
         try
         {
             page.on("console", (msg) => console.log(file + ": " + msg.text()));
+            page.on("pageerror", (error) => console.error(file + ": " + (error.stack || error.message)));
+            page.on("crash", () => console.error(file + ": renderer process crashed"));
             let successMarker = false;
             page.on("console", (msg) => {
                 if (msg.text().includes(marker)) successMarker = true;
@@ -75,6 +81,8 @@ try
         finally
         {
             await page.close();
+            await browser.close();
+            browser = undefined;
         }
     }
 }

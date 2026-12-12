@@ -19,7 +19,9 @@ generated C++ compiles.
 
 The `SDL3 WebGPU qualification` workflow runs the Linux native tests against
 pinned SDL and Dawn releases and the Emscripten tests in Chromium using a
-software GPU. Both jobs require GPU execution rather than accepting skipped
+software GPU. The native job uses Clang because the VU implementation requires
+Clang vector intrinsics. CI launches headed Chromium under Xvfb with explicit
+SwiftShader selection; each fixture gets a fresh browser process. Both jobs require GPU execution rather than accepting skipped
 tests. The browser job also links the actual player with synthetic registration
 stubs (no game is run). It checks offscreen rendering and real swapchain
 submission before and after resize. This is not hardware or retail-game parity;
