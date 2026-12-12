@@ -1,0 +1,42 @@
+name: Windows launcher
+on:
+  pull_request:
+    paths:
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'host/**'
+      - 'runtime/src/gs/gs.cpp'
+      - 'runtime/include/ps2/state.hpp'
+      - 'tests/launcher_output_test.cpp'
+      - '.github/workflows/launcher-windows.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  launcher:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build the workbench with MSVC
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%i"
+          if not defined VSROOT exit /b 1
+          call "%VSROOT%\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64 || exit /b 1
+          if exist "%VSROOT%\VC\Tools\Llvm\x64\bin\clang-cl.exe" set "PATH=%VSROOT%\VC\Tools\Llvm\x64\bin;%PATH%"
+          cmake "-DPS2_ROOT=%CD:\=/%" -P cmake/setup_sdl_webgpu.cmake
+          if errorlevel 1 exit /b 1
+          set "GS_FLAGS=/nologo /std:c++20 /EHsc /Zs /DPS2_GPU /DPS2_SDL_GPU /Iruntime/include /Irecomp"
+          if exist "%VSROOT%\VC\Tools\Llvm\x64\bin\clang-cl.exe" (
+            "%VSROOT%\VC\Tools\Llvm\x64\bin\clang-cl.exe" %GS_FLAGS% -Werror=deprecated-declarations runtime/src/gs/gs.cpp
+          ) else (
+            cl %GS_FLAGS% /we4996 runtime/src/gs/gs.cpp
+          )
+          if errorlevel 1 exit /b 1
+          cmake -S . -B build/windows -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=cl -DPS2_BUILD_TESTS=ON -DPS2_SDL_GPU=OFF -DPS2_NATIVE_WGPU=OFF
+          if errorlevel 1 exit /b 1
+          cmake --build build/windows --config Release --target ps2launcher launcher_output_test -- -k 0
+      - name: Check launcher output handling
+        run: ctest --test-dir build/windows -C Release -R '^launcher_output$' --no-tests=error --output-on-failure
