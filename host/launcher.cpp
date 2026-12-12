@@ -56,6 +56,7 @@ strings queue_next;
 HANDLE process_handle = nullptr;
 bool moving = false, serving = false, failed = false;
 bool following = true;
+bool browser_setup = false;
 int dpi = 96;
 int px(int value) { return MulDiv(value, dpi, 96); }
 
@@ -630,13 +631,14 @@ void start(const strings& args)
     }
     process_handle = pi.hProcess;
     active_command = command;
+    browser_setup = command == L"setup" && std::find(args.begin(), args.end(), L"--native-only") == args.end();
     serving = command == L"serve";
     failed = false;
     status = serving ? L"Browser server" : command == L"run" ? L"Native session    /    " + selected :
              command == L"backup" ? L"Backing up " + selected :
              command == L"delete" ? L"Deleting " + selected :
              command == L"port" ? L"Importing " + args[1] :
-             command == L"setup" ? L"Preparing tools" : L"Building " + selected;
+             browser_setup ? L"Preparing native and browser tools" : command == L"setup" ? L"Preparing native tools" : L"Building " + selected;
     set(log_view, L"");
     refresh();
 }
@@ -680,7 +682,11 @@ void poll()
         return;
     }
     status = L"Ready";
-    if (active_command == L"backup")
+    if (active_command == L"setup")
+    {
+        status = browser_setup ? L"Native and browser tools ready" : L"Native tools ready";
+    }
+    else if (active_command == L"backup")
     {
         status = L"Verified backup saved in backups";
     }

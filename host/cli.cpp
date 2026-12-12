@@ -1503,8 +1503,51 @@ bool setup_windows_native_packages()
 }
 #endif
 
+bool verify_browser_tools(const fs::path& emsdk, const fs::path& toolchain)
+{
+    std::cout << "Checking browser tools in " << emsdk.string() << "\n" << std::flush;
+    if (!fs::is_regular_file(toolchain))
+    {
+        std::cerr << "Missing Emscripten toolchain: " << toolchain.string() << '\n';
+        return false;
+    }
+    // Exercise the same CMake, Ninja and SDK environment as a browser build.
+    // A fresh directory prevents cached results from masking a broken SDK.
+    const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
+    const c_temporary_directory probe(g_root / "build" / "workbench" / ("check-web-" + std::to_string(nonce)));
+    const auto build = probe.path() / "build";
+    std::ofstream project(probe.path() / "CMakeLists.txt");
+    project << "cmake_minimum_required(VERSION 3.20)\n"
+               "project(browser_check LANGUAGES CXX)\n"
+               "add_executable(browser_check main.cpp)\n"
+               "set_target_properties(browser_check PROPERTIES SUFFIX \".js\")\n";
+    project.close();
+    std::ofstream source(probe.path() / "main.cpp");
+    source << "int main() { return 0; }\n";
+    source.close();
+    if (!project || !source)
+    {
+        std::cerr << "Cannot write browser check in " << probe.path().string() << '\n';
+        return false;
+    }
+    std::cout << "Compiling a WebAssembly test program...\n" << std::flush;
+    c_environment_scope scope(emsdk_environment(emsdk));
+    if (run_process({"cmake", "-S", probe.path().string(), "-B", build.string(), "-G", "Ninja",
+                     "-DCMAKE_TOOLCHAIN_FILE=" + toolchain.string(), "-DCMAKE_BUILD_TYPE=Release"}) != 0 ||
+        cmake_build(build, {"browser_check"}) != 0)
+    {
+        return false;
+    }
+    std::ifstream wasm(build / "browser_check.wasm", std::ios::binary);
+    std::array<char, 4> magic{};
+    wasm.read(magic.data(), 4);
+    return wasm && std::string_view(magic.data(), 4) == std::string_view("\0asm", 4) &&
+           fs::is_regular_file(build / "browser_check.js");
+}
+
 int setup_workbench(bool native_only, const std::optional<fs::path>& requested_llvm_root)
 {
+    std::cout << (native_only ? "Setting up native tools.\n" : "Setting up native and browser tools.\n") << std::flush;
     if (!find_program("cmake") || !find_program("ninja") || !has_cxx_compiler())
     {
         std::cerr << "Install a C++ compiler, CMake and Ninja before setting up the workbench.\n";
@@ -1536,6 +1579,7 @@ int setup_workbench(bool native_only, const std::optional<fs::path>& requested_l
     const fs::path toolchain = emsdk / "upstream" / "emscripten" / "cmake" / "Modules" / "Platform" / "Emscripten.cmake";
     if (!native_only && !fs::is_regular_file(toolchain))
     {
+        std::cout << "Installing Emscripten 6.0.11 in " << emsdk.string() << '\n' << std::flush;
         if (!find_program("git"))
         {
             std::cerr << "Git is needed to install Emscripten.\n";
@@ -1556,10 +1600,15 @@ int setup_workbench(bool native_only, const std::optional<fs::path>& requested_l
             run_process({manager.string(), "activate", "6.0.11"}) != 0)
             return 1;
     }
-    const fs::path wgpu = g_root / "third_party" / "wgpu-native";
+    else if (!native_only)
+    {
+        std::cout << "Found existing Emscripten SDK at " << emsdk.string() << '\n' << std::flush;
+    }
 #ifdef _WIN32
+    std::cout << "Checking SDL2 and wgpu-native...\n" << std::flush;
     if (!setup_windows_native_packages()) return 1;
 #else
+    const fs::path wgpu = g_root / "third_party" / "wgpu-native";
     if (!fs::is_regular_file(wgpu / "lib" / "libwgpu_native.a"))
     {
         if (!find_program("curl") || !find_program("unzip"))
@@ -1587,7 +1636,28 @@ int setup_workbench(bool native_only, const std::optional<fs::path>& requested_l
         fs::remove(archive, ec);
     }
 #endif
-    return build_tools(requested_llvm_root);
+    std::cout << "Building native recompiler tools...\n" << std::flush;
+    if (build_tools(requested_llvm_root) != 0) { return 1; }
+    std::cout << "Native tools ready.\n" << std::flush;
+    if (!native_only)
+    {
+        try
+        {
+            if (!verify_browser_tools(emsdk, toolchain))
+            {
+                std::cerr << "Browser check failed. Check EMSDK and the compiler output above.\n";
+                return 1;
+            }
+        }
+        catch (const std::exception& ex)
+        {
+            std::cerr << "Browser check failed: " << ex.what() << '\n';
+            return 1;
+        }
+        std::cout << "WebAssembly test passed. Native and browser tools ready.\n"
+                     "To build and launch a game, select Library > game > Browser.\n";
+    }
+    return 0;
 }
 
 int port_game(int argc, char** argv, bool cached_only = false)
