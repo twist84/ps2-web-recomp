@@ -31,6 +31,10 @@ PS2_NO_DEINTERLACE=1 ctest --test-dir build/sdl-gpu-mygame -R '^sdl_gpu_[123]x$'
 These tests use the same graphics pipeline and render commands as the window
 path, with a 64-pixel-wide RGBA target for aligned readback. They check both
 fields, the viewport borders and a partial VRAM download with guard words.
+The upload regression rotates 16 textures across three passes. It starts
+the empty cache 64 KiB from its end to exercise wrapping, checks every
+destination word, and requires all 16 textures to remain cached after
+insertion with one staging batch per pass.
 On a desktop, run `ctest --test-dir build/sdl-gpu-mygame -R '^sdl_gpu_present$' -V`
 to exercise the actual window swapchain.
 

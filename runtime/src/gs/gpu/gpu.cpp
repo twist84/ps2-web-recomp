@@ -333,8 +333,20 @@ bool cache_insert(std::uint64_t key, const std::uint8_t *bytes, std::size_t n, s
             if (!evict_front()) return false;
         g_cache_head = 0;
     }
-    while (!g_cache_ring.empty() && g_cache_ring.front().offset < g_cache_head + words)
-        if (!evict_front()) return false;
+    // Before the ring wraps, the oldest entry is behind the write head.
+    // Only evict entries whose storage intersects the new allocation.
+    while (!g_cache_ring.empty())
+    {
+        const auto &front = g_cache_ring.front();
+        if (front.offset >= g_cache_head + words || front.offset + front.words <= g_cache_head)
+        {
+            break;
+        }
+        if (!evict_front())
+        {
+            return false;
+        }
+    }
     offset = g_cache_head;
     std::uint32_t *to = g_cache_copy.data() + offset;
     to[words - 1] = 0;
@@ -1779,6 +1791,25 @@ void stats() {
 
 #ifdef PS2_SDL_GPU
 #ifdef PS2_SDL_GPU_TEST
+void test_start_cache_near_wrap()
+{
+    // Start the empty ring 64 KiB from the end so a small fixture spans both sides.
+    if (g_cache_ring.empty())
+    {
+        g_cache_head = kCacheWords - 16384;
+    }
+}
+
+std::uint32_t test_cache_entries()
+{
+    return static_cast<std::uint32_t>(g_cache_ring.size());
+}
+
+std::uint64_t test_upload_batches()
+{
+    return g_upload_batches;
+}
+
 // A 64-pixel RGBA row meets WebGPU's 256-byte texture-copy alignment.
 bool test_blit(const DisplaySource &src, Uint32 height, std::vector<Uint32> &pixels)
 {

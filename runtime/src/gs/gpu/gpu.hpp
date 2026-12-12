@@ -29,6 +29,9 @@ struct SurfaceTarget {
 bool attach_sdl_window(SDL_Window *window);
 void shutdown_sdl_gpu();
 #ifdef PS2_SDL_GPU_TEST
+void test_start_cache_near_wrap();
+std::uint32_t test_cache_entries();
+std::uint64_t test_upload_batches();
 bool test_blit(const DisplaySource &src, std::uint32_t height, std::vector<std::uint32_t> &pixels);
 #endif
 #endif

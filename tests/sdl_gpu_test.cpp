@@ -10,6 +10,49 @@ int unavailable()
     return required && std::atoi(required) ? 1 : 77;
 }
 
+// Rotate the destinations on each pass. A stale page must not pass simply
+// because the same data was uploaded before it entered the texture cache.
+bool check_texture_uploads()
+{
+    namespace gpu = ps2::gs::gpu;
+    constexpr unsigned pages = 16;
+    constexpr unsigned words = 64 * 32;
+    std::vector<std::uint32_t> image(words), result(pages * words);
+    gpu::test_start_cache_near_wrap();
+    const auto start = gpu::test_upload_batches();
+    ps2::gs::State state{};
+    state.trxreg = (32ull << 32) | 64;
+    for (unsigned pass = 0; pass < 3; ++pass)
+    {
+        for (unsigned page = 0; page < pages; ++page)
+        {
+            state.bitbltbuf = (1ull << 48) | (static_cast<std::uint64_t>(page * 32) << 32);
+            std::fill(image.begin(), image.end(), 0x80001000u + (page + pass) % pages);
+            gpu::image_begin(state);
+            gpu::image_data(reinterpret_cast<const std::uint8_t *>(image.data()), words * 4);
+        }
+        gpu::download(reinterpret_cast<std::uint8_t *>(result.data()), 0, pages * words * 4);
+        // The first use stays in the arena, the second inserts all textures
+        // across the wrap, and the third reuses them without new cache writes.
+        if (gpu::test_cache_entries() != (pass ? pages : 0) ||
+            gpu::test_upload_batches() - start != pass + 1)
+        {
+            std::fprintf(stderr, "Unexpected cache occupancy or staging count on pass %u\n", pass);
+            return false;
+        }
+        for (unsigned i = 0; i < result.size(); ++i)
+        {
+            const unsigned expected = 0x80001000u + (i / words + pass) % pages;
+            if (result[i] != expected)
+            {
+                std::fprintf(stderr, "Texture upload pass %u word %u: %08x vs %08x\n", pass, i, result[i], expected);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 int main(int argc, char **)
 {
     namespace gpu = ps2::gs::gpu;
@@ -30,6 +73,10 @@ int main(int argc, char **)
         return 1;
     }
 
+    if (!check_texture_uploads())
+    {
+        return 1;
+    }
     const char *setting = std::getenv("PS2_SCALE");
     const unsigned scale = setting ? std::clamp(std::atoi(setting), 1, 3) : 1;
     constexpr std::uint32_t color = 0x00345678;

@@ -75,7 +75,7 @@ void release_sdl_gpu()
         }
     }
     SDL_DestroyGPUDevice(g_device);
-    g_upload_time.print("upload");
+    g_upload_time.print("upload staging");
     g_readback_time.print("readback");
     g_acquire_time.print("swapchain acquire");
     g_present_time.print("present submit");
@@ -104,7 +104,89 @@ SDL_GPUBuffer *make_buffer(Uint32 bytes, bool writable = false, SDL_GPUBufferUsa
     return SDL_CreateGPUBuffer(g_device, &info);
 }
 
-void transfer(SDL_GPUBuffer *buffer, Uint32 offset, Uint32 bytes, const void *src, void *dst)
+struct s_upload
+{
+    SDL_GPUBufferRegion region;
+    const void *source;
+};
+
+std::vector<s_upload> g_pending_uploads;
+#ifdef PS2_SDL_GPU_TEST
+Uint64 g_upload_batches = 0;
+#endif
+
+void encode_uploads(SDL_GPUCommandBuffer *cmd, const s_upload *uploads, std::size_t count)
+{
+    if (!count)
+    {
+        return;
+    }
+    const Uint64 start = host_start();
+    Uint64 total = 0;
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        total += uploads[i].region.size;
+    }
+    check_gpu(total <= UINT32_MAX);
+    SDL_GPUTransferBufferCreateInfo info{};
+    info.size = static_cast<Uint32>(total);
+    info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    auto *staging = SDL_CreateGPUTransferBuffer(g_device, &info);
+    check_gpu(staging != nullptr);
+    auto *mapped = static_cast<Uint8 *>(SDL_MapGPUTransferBuffer(g_device, staging, false));
+    check_gpu(mapped != nullptr);
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        std::memcpy(mapped, uploads[i].source, uploads[i].region.size);
+        mapped += uploads[i].region.size;
+    }
+    SDL_UnmapGPUTransferBuffer(g_device, staging);
+    auto *copy = SDL_BeginGPUCopyPass(cmd);
+    check_gpu(copy != nullptr);
+    SDL_GPUTransferBufferLocation location{staging, 0};
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        SDL_UploadToGPUBuffer(copy, &location, &uploads[i].region, false);
+        location.offset += uploads[i].region.size;
+    }
+    SDL_EndGPUCopyPass(copy);
+    SDL_ReleaseGPUTransferBuffer(g_device, staging);
+    g_upload_time.record(start, info.size);
+#ifdef PS2_SDL_GPU_TEST
+    ++g_upload_batches;
+#endif
+}
+
+void write_buffer(SDL_GPUBuffer *buffer, Uint32 offset, const void *src, Uint32 bytes)
+{
+    if (!bytes)
+    {
+        return;
+    }
+    const s_upload upload{{buffer, offset, bytes}, src};
+    if (buffer == g_cache)
+    {
+        // Cache storage is fixed and entries are pinned until this submit.
+        // A ring wrap starts another range at offset zero.
+        if (!g_pending_uploads.empty())
+        {
+            auto &last = g_pending_uploads.back().region;
+            if (last.offset + last.size == offset)
+            {
+                last.size += bytes;
+                return;
+            }
+        }
+        g_pending_uploads.push_back(upload);
+        return;
+    }
+    auto *cmd = SDL_AcquireGPUCommandBuffer(g_device);
+    check_gpu(cmd != nullptr);
+    encode_uploads(cmd, &upload, 1);
+    check_gpu(SDL_SubmitGPUCommandBuffer(cmd));
+}
+
+void read_back(SDL_GPUBuffer *buffer, Uint32 bytes, void *dst, Uint32 offset = 0)
 {
     if (!bytes)
     {
@@ -113,52 +195,26 @@ void transfer(SDL_GPUBuffer *buffer, Uint32 offset, Uint32 bytes, const void *sr
     const Uint64 start = host_start();
     SDL_GPUTransferBufferCreateInfo info{};
     info.size = bytes;
-    info.usage = src ? SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD : SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+    info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
     auto *staging = SDL_CreateGPUTransferBuffer(g_device, &info);
     check_gpu(staging != nullptr);
-    if (src)
-    {
-        void *mapped = SDL_MapGPUTransferBuffer(g_device, staging, false);
-        check_gpu(mapped != nullptr);
-        std::memcpy(mapped, src, bytes);
-        SDL_UnmapGPUTransferBuffer(g_device, staging);
-    }
     auto *cmd = SDL_AcquireGPUCommandBuffer(g_device);
     check_gpu(cmd != nullptr);
     SDL_GPUTransferBufferLocation location{staging, 0};
     SDL_GPUBufferRegion region{buffer, offset, bytes};
     auto *copy = SDL_BeginGPUCopyPass(cmd);
     check_gpu(copy != nullptr);
-    if (src)
-    {
-        SDL_UploadToGPUBuffer(copy, &location, &region, false);
-        SDL_EndGPUCopyPass(copy);
-        check_gpu(SDL_SubmitGPUCommandBuffer(cmd));
-    }
-    else
-    {
-        SDL_DownloadFromGPUBuffer(copy, &region, &location);
-        SDL_EndGPUCopyPass(copy);
-        auto *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
-        check_gpu(fence && SDL_WaitForGPUFences(g_device, true, &fence, 1));
-        SDL_ReleaseGPUFence(g_device, fence);
-        const void *mapped = SDL_MapGPUTransferBuffer(g_device, staging, false);
-        check_gpu(mapped != nullptr);
-        std::memcpy(dst, mapped, bytes);
-        SDL_UnmapGPUTransferBuffer(g_device, staging);
-    }
+    SDL_DownloadFromGPUBuffer(copy, &region, &location);
+    SDL_EndGPUCopyPass(copy);
+    auto *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+    check_gpu(fence && SDL_WaitForGPUFences(g_device, true, &fence, 1));
+    SDL_ReleaseGPUFence(g_device, fence);
+    const void *mapped = SDL_MapGPUTransferBuffer(g_device, staging, false);
+    check_gpu(mapped != nullptr);
+    std::memcpy(dst, mapped, bytes);
+    SDL_UnmapGPUTransferBuffer(g_device, staging);
     SDL_ReleaseGPUTransferBuffer(g_device, staging);
-    (src ? g_upload_time : g_readback_time).record(start, bytes);
-}
-
-void write_buffer(SDL_GPUBuffer *buffer, Uint32 offset, const void *src, Uint32 bytes)
-{
-    transfer(buffer, offset, bytes, src, nullptr);
-}
-
-void read_back(SDL_GPUBuffer *buffer, Uint32 bytes, void *dst, Uint32 offset = 0)
-{
-    transfer(buffer, offset, bytes, nullptr, dst);
+    g_readback_time.record(start, bytes);
 }
 
 bool create_pipelines()
@@ -243,7 +299,10 @@ void encode_compute(SDL_GPUCommandBuffer *cmd)
         g_data = make_buffer(bytes);
         check_gpu(g_data != nullptr);
     }
-    write_buffer(g_data, 0, g_arena.data(), bytes);
+    if (bytes)
+    {
+        g_pending_uploads.push_back({{g_data, 0, bytes}, g_arena.data()});
+    }
     SDL_GPUBuffer *inputs[] = {g_tables, g_data, g_cache};
     SDL_GPUStorageBufferReadWriteBinding outputs[4]{};
     outputs[0].buffer = g_vram;
@@ -259,6 +318,12 @@ void encode_compute(SDL_GPUCommandBuffer *cmd)
         {
             cmd = SDL_AcquireGPUCommandBuffer(g_device);
             check_gpu(cmd != nullptr);
+        }
+        if (i == 0)
+        {
+            // Upload before the first consumer, even when dispatches span buffers.
+            encode_uploads(cmd, g_pending_uploads.data(), g_pending_uploads.size());
+            g_pending_uploads.clear();
         }
         const auto &c = g_commands[i];
         // A later dispatch may consume writes from the previous one.
