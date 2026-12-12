@@ -93,6 +93,20 @@ build/native-mygame/ps2run games/mygame/disc/SLUS_123.45 --disc games/mygame/dis
 
 `--fullscreen` starts in fullscreen and F11 switches back and forth. `--widescreen` is the 16:9 setting, and `--patches games/mygame/patches.txt` writes the patches `port.sh` collected, which it prints in the line to run. `PS2_SCALE=2` or `3` raises the internal resolution. As in the browser, the emulation, vector unit 1 and the GS each run on their own thread, which takes God of War II from 43 to 60 frames per second at the native resolution on the test laptop; `PS2_ONE_THREAD=1` puts everything back on one thread. The memory card file uses the same layout as the page's exported cards. On a Steam Deck the runner can be added to Steam as a non-Steam game, though nobody has tried it on one yet.
 
+### Experimental native SDL_GPU WebGPU
+
+The default native GPU path uses wgpu-native. To try SDL_GPU compute, use SDL3 with WGSL support (development revision `b08d543` has the API). Build SDL with `-DSDL_WEBGPU=ON` and the Dawn CMake package available. Check that SDL configuration actually enables WebGPU. The standard SDL3 3.2 headers lack WGSL support.
+
+After generating the game, configure a separate build directory with your SDL installation prefix.
+
+```bash
+cmake -S . -B build/sdl-gpu-mygame -G Ninja -DPS2_GENERATED="$PWD/generated/mygame" -DPS2_SDL_GPU=ON -DCMAKE_PREFIX_PATH=/path/to/sdl -DPS2_BUILD_TESTS=ON
+cmake --build build/sdl-gpu-mygame --target ps2run sdl_gpu_test
+ctest --test-dir build/sdl-gpu-mygame -R '^sdl_gpu$' -V
+```
+
+The test checks display pixels after a synthetic VRAM upload. It skips if video or the WebGPU driver is unavailable. Look for `[gpu] SDL_GPU WebGPU compute` at startup. A missing driver selects software rendering. This experiment uses synchronous readback and SDL presentation, with no GPU timestamps or direct swapchain. Use the default backend for performance comparisons. The browser continues to use Emscripten WebGPU.
+
 ## Saves
 
 The page puts a memory card in slot 1 and keeps it in the browser's storage for the address you play from, so progress survives a reload. Games format and use it as they would a real card. **Export card** downloads it as a `.ps2` file in the layout PCSX2 uses, and **Import card** puts such a file back in the slot, so a card can travel between browsers or come from PCSX2. `?nocard` starts with the slot empty.

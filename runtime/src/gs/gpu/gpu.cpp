@@ -2,9 +2,16 @@
 #include "ps2/system.hpp"
 #include "ps2/video.hpp"
 
+#ifdef PS2_SDL_GPU
+#include <SDL3/SDL.h>
+#ifndef SDL_GPU_SHADERFORMAT_WGSL
+#error "PS2_SDL_GPU requires SDL3 headers with WebGPU/WGSL support"
+#endif
+#else
 #include <webgpu/webgpu.h>
 #ifndef __EMSCRIPTEN__
 #include <webgpu/wgpu.h>
+#endif
 #endif
 
 #include <algorithm>
@@ -43,6 +50,7 @@ constexpr std::uint32_t kDecodePrims = 64;
 Mode g_mode = Mode::off;
 std::uint64_t g_dispatches[kPipelines] = {}, g_submits = 0;
 
+#ifndef PS2_SDL_GPU
 WGPUInstance g_instance = nullptr;
 WGPUAdapter g_adapter = nullptr;
 WGPUSurface g_surface = nullptr;
@@ -54,8 +62,10 @@ WGPUBindGroup g_blit_group = nullptr;
 WGPUBuffer g_blit_params = nullptr;
 std::uint32_t g_field = 0, g_last_width = 0, g_last_height = 0;
 bool g_have_previous = false;
+#endif
 std::uint32_t g_scale = 1, g_copy_words = 1u << 20, g_field_words = 1u << 19;
 
+#ifndef PS2_SDL_GPU
 std::uint32_t field_base(std::uint32_t field) { return g_copy_words + (field & 1u) * g_field_words; }
 
 bool g_timestamps = false;
@@ -66,14 +76,17 @@ std::uint64_t g_measured_ns = 0, g_measured = 0, g_total_passes = 0;
 WGPUDevice g_device = nullptr;
 WGPUQueue g_queue = nullptr;
 WGPUBuffer g_vram = nullptr, g_tables = nullptr, g_params = nullptr, g_data = nullptr, g_clut = nullptr, g_scratch = nullptr, g_readback = nullptr, g_decoded = nullptr;
+#endif
 std::uint32_t g_decoded_used = 0;
 bool g_rendered[512] = {};
 bool g_decode = true;
+#ifndef PS2_SDL_GPU
 std::uint64_t g_params_size = 0, g_data_size = 0;
 WGPUBindGroupLayout g_layout = nullptr;
 WGPUPipelineLayout g_pipeline_layout = nullptr;
 WGPUBindGroup g_group = nullptr;
 WGPUComputePipeline g_pipelines[kPipelines] = {};
+#endif
 
 struct Command {
     Pipeline pipeline;
@@ -87,9 +100,11 @@ struct CommandInfo {
 };
 std::vector<CommandInfo> g_command_info;
 std::FILE *g_profile_out = nullptr;
+#ifndef PS2_SDL_GPU
 std::uint64_t g_profile_from = 0, g_profile_to = 0;
 WGPUQuerySet g_profile_queries = nullptr;
 WGPUBuffer g_profile_resolve = nullptr, g_profile_read = nullptr;
+#endif
 
 std::vector<Command> g_commands;
 std::vector<std::array<std::uint32_t, kParamStride / 4>> g_param_records;
@@ -178,7 +193,9 @@ int g_tiles_per_row = 128;
 std::vector<std::uint32_t> g_tile_count(128 * 128), g_tile_fill(128 * 128);
 std::vector<std::uint32_t> g_touched;
 
+#ifndef PS2_SDL_GPU
 WGPUStringView view(const char *s) { return WGPUStringView{s, WGPU_STRLEN}; }
+#endif
 
 std::uint32_t bits_per_pixel(std::uint32_t psm) {
     switch (psm) {
@@ -249,7 +266,16 @@ struct CacheEntry {
     std::uint64_t used;
 };
 
+#ifdef PS2_SDL_GPU
+SDL_GPUBuffer *g_cache = nullptr;
+void write_buffer(SDL_GPUBuffer *, Uint32, const void *, Uint32);
+#else
 WGPUBuffer g_cache = nullptr;
+void write_buffer(WGPUBuffer buffer, std::uint64_t offset, const void *data, std::size_t bytes)
+{
+    wgpuQueueWriteBuffer(g_queue, buffer, offset, data, bytes);
+}
+#endif
 std::vector<std::uint32_t> g_cache_copy;
 std::deque<CacheEntry> g_cache_ring;
 std::unordered_multimap<std::uint64_t, CacheEntry *> g_cache_index;
@@ -314,7 +340,7 @@ bool cache_insert(std::uint64_t key, const std::uint8_t *bytes, std::size_t n, s
     to[words - 1] = 0;
     to[words - 2] = 0;
     std::memcpy(to, bytes, n);
-    wgpuQueueWriteBuffer(g_queue, g_cache, static_cast<std::uint64_t>(offset) * 4, to, static_cast<std::uint64_t>(words) * 4);
+    write_buffer(g_cache, static_cast<std::uint64_t>(offset) * 4, to, static_cast<std::uint64_t>(words) * 4);
     g_cache_ring.push_back({key, offset, words, n, g_serial});
     g_cache_index.emplace(key, &g_cache_ring.back());
     g_cache_head += words;
@@ -707,7 +733,11 @@ void queue_pre(const PreOp &op) {
     g_pre.push_back(op);
 }
 
-void submit(WGPUTextureView present_view);
+#ifdef PS2_SDL_GPU
+void submit();
+#else
+void submit(WGPUTextureView present_view = nullptr);
+#endif
 
 std::uint64_t queue_upload(const std::uint8_t *bytes, std::size_t size, std::uint32_t lead_bits) {
     Image &im = g_image;
@@ -729,7 +759,7 @@ std::uint64_t queue_upload(const std::uint8_t *bytes, std::size_t size, std::uin
             // once it wraps, and every upload from then on goes through the per-submit buffer.
             if (!cached && !g_cache_ring.empty() && g_cache_ring.front().used == g_serial) {
                 emit_all();
-                submit(nullptr);
+                submit();
                 cached = cache_insert(key, bytes, n, offset);
             }
         }
@@ -782,6 +812,9 @@ void flush_all() {
     emit_all();
 }
 
+#ifdef PS2_SDL_GPU
+#include "sdl_gpu.inc"
+#else
 void on_error(WGPUDevice const *, WGPUErrorType type, WGPUStringView message, void *, void *) {
     std::fprintf(stderr, "[gpu] error %d: %.*s\n", static_cast<int>(type), static_cast<int>(message.length == WGPU_STRLEN ? std::strlen(message.data) : message.length), message.data);
 }
@@ -912,7 +945,7 @@ void profile_submit() {
 }
 
 // Browsers copy writes above about 1 MiB through a slower path, so large uploads go in pieces.
-void submit(WGPUTextureView present_view = nullptr) {
+void submit(WGPUTextureView present_view) {
     if (g_commands.empty() && !present_view) return;
     if (g_profile_out && !present_view && g_timestamps && frame_count() >= g_profile_from && frame_count() < g_profile_to) {
         profile_submit();
@@ -1032,6 +1065,7 @@ void read_back(WGPUBuffer source, std::uint64_t bytes, void *out, std::uint64_t 
     wgpuBufferUnmap(g_readback);
 }
 
+#endif
 std::uint32_t make_setup(const State &st, std::uint64_t attr, std::uint32_t *w) {
     const Context &c = st.ctx[(attr >> 9) & 1u];
     std::uint32_t flags = 0;
@@ -1162,10 +1196,32 @@ void attrs(std::uint32_t *rec, int n, const Vertex &v, bool fst, const Vertex *c
 
 }
 
+#ifdef PS2_SDL_GPU
+void shutdown_sdl_gpu()
+{
+    if (g_device)
+    {
+        wait_idle();
+        release_sdl_gpu();
+        g_mode = Mode::off;
+    }
+}
+#endif
+
 Mode mode() { return g_mode; }
 
 bool init(Mode m) {
     if (m == Mode::off) return false;
+    if (const char *scale = std::getenv("PS2_SCALE")) g_scale = std::clamp<std::uint32_t>(static_cast<std::uint32_t>(std::atoi(scale)), 1u, 3u);
+    g_copy_words = (1u << 20) * g_scale * g_scale;
+    g_tiles_per_row = (2048 * static_cast<int>(g_scale) + 15) / 16;
+    g_tile_count.assign(static_cast<std::size_t>(g_tiles_per_row) * g_tiles_per_row, 0);
+    g_tile_fill.assign(static_cast<std::size_t>(g_tiles_per_row) * g_tiles_per_row, 0);
+    g_field_words = (1u << 19) * g_scale * g_scale;
+    if (const char *decode = std::getenv("PS2_DECODE")) g_decode = std::atoi(decode) != 0;
+#ifdef PS2_SDL_GPU
+    return init_sdl_gpu(m);
+#else
 #ifdef __EMSCRIPTEN__
     g_instance = wgpuCreateInstance(nullptr);
 #else
@@ -1240,12 +1296,6 @@ bool init(Mode m) {
             g_profile_to = z;
         }
     }
-    if (const char *scale = std::getenv("PS2_SCALE")) g_scale = std::clamp<std::uint32_t>(static_cast<std::uint32_t>(std::atoi(scale)), 1u, 3u);
-    g_copy_words = (1u << 20) * g_scale * g_scale;
-    g_tiles_per_row = (2048 * static_cast<int>(g_scale) + 15) / 16;
-    g_tile_count.assign(static_cast<std::size_t>(g_tiles_per_row) * g_tiles_per_row, 0);
-    g_tile_fill.assign(static_cast<std::size_t>(g_tiles_per_row) * g_tiles_per_row, 0);
-    g_field_words = (1u << 19) * g_scale * g_scale;
     g_vram = make_buffer(static_cast<std::uint64_t>(kMemorySize) * g_scale * g_scale, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst);
     std::vector<std::uint32_t> tables;
     swizzle_tables(tables);
@@ -1254,9 +1304,8 @@ bool init(Mode m) {
     g_clut = make_buffer(static_cast<std::uint64_t>(kClutSlots) * kClutEntries * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst);
     g_scratch = make_buffer((static_cast<std::uint64_t>(g_copy_words) + 2ull * g_field_words) * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc);
     g_cache = make_buffer(static_cast<std::uint64_t>(kCacheWords) * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
-    g_decoded = make_buffer(static_cast<std::uint64_t>(kDecodedWords) * 4, WGPUBufferUsage_Storage);
-    if (const char *decode = std::getenv("PS2_DECODE")) g_decode = std::atoi(decode) != 0;
     g_cache_copy.assign(kCacheWords, 0);
+    g_decoded = make_buffer(static_cast<std::uint64_t>(kDecodedWords) * 4, WGPUBufferUsage_Storage);
     g_readback = make_buffer(static_cast<std::uint64_t>(g_copy_words) * 4, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
     if (g_timestamps) {
         WGPUQuerySetDescriptor qd = WGPU_QUERY_SET_DESCRIPTOR_INIT;
@@ -1310,6 +1359,7 @@ bool init(Mode m) {
     ensure_capacity();
     g_mode = m;
     return true;
+#endif
 }
 
 void draw(const State &st, const Vertex *v, int count) {
@@ -1572,6 +1622,24 @@ void flush() {
     submit();
 }
 
+#ifdef PS2_SDL_GPU
+void wait_idle()
+{
+    flush();
+    if (g_device)
+    {
+        check_gpu(SDL_WaitForGPUIdle(g_device));
+    }
+}
+
+bool download_async(std::uint8_t *memory, std::uint32_t offset, std::uint32_t bytes, std::uint32_t)
+{
+    download(memory, offset, bytes);
+    return true;
+}
+
+bool finish_download(std::uint32_t) { return true; }
+#else
 void wait_idle() {
     flush_all();
     submit();
@@ -1640,6 +1708,7 @@ bool finish_download(std::uint32_t serial) {
     return done;
 }
 
+#endif
 void download(std::uint8_t *memory, std::uint32_t offset, std::uint32_t bytes) {
     flush_all();
     if (g_scale == 1) {
@@ -1668,14 +1737,14 @@ void write_state(const std::vector<std::uint32_t> &vram, std::uint32_t scale, co
     const std::uint32_t from = scale * scale, to = g_scale * g_scale;
     std::fill(std::begin(g_rendered), std::end(g_rendered), from == to && to > 1);
     if (from == to && vram.size() == words * to) {
-        wgpuQueueWriteBuffer(g_queue, g_vram, 0, vram.data(), vram.size() * 4);
+        write_buffer(g_vram, 0, vram.data(), vram.size() * 4);
     } else {
         std::vector<std::uint32_t> layers(words * to);
         for (std::size_t w = 0; w < words; ++w)
             for (std::uint32_t k = 0; k < to; ++k) layers[w * to + k] = vram[w * from];
-        wgpuQueueWriteBuffer(g_queue, g_vram, 0, layers.data(), layers.size() * 4);
+        write_buffer(g_vram, 0, layers.data(), layers.size() * 4);
     }
-    if (clut.size() >= kClutEntries) wgpuQueueWriteBuffer(g_queue, g_clut, static_cast<std::uint64_t>(g_clut_slot) * kClutEntries * 4, clut.data(), kClutEntries * 4);
+    if (clut.size() >= kClutEntries) write_buffer(g_clut, static_cast<std::uint64_t>(g_clut_slot) * kClutEntries * 4, clut.data(), kClutEntries * 4);
     wait_idle();
 }
 
@@ -1686,6 +1755,18 @@ void stats() {
     std::fprintf(stderr, "\n");
 }
 
+#ifdef PS2_SDL_GPU
+// The SDL window renderer presents the resolved pixels for this backend.
+bool attach_surface(const SurfaceTarget &) { return false; }
+void resize_surface(std::uint32_t, std::uint32_t) {}
+bool has_surface() { return false; }
+bool present(const DisplaySource &) { return false; }
+double busy_ms() { return 0; }
+bool display_async(const DisplaySource &src, std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height)
+{
+    return display(src, rgba, width, height);
+}
+#else
 void configure_surface() {
     WGPUSurfaceConfiguration config = WGPU_SURFACE_CONFIGURATION_INIT;
     config.device = g_device;
@@ -1919,6 +2000,7 @@ bool display_async(const DisplaySource &src, std::vector<std::uint32_t> &rgba, s
     return newest != nullptr;
 }
 
+#endif
 bool display(const DisplaySource &src, std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height) {
     flush_all();
     const std::uint32_t param = push_params({src.fbp, src.fbw, src.psm, src.dbx, src.dby, src.width, src.height, src.halved ? 1u : 0u});

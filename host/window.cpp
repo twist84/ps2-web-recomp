@@ -1,6 +1,9 @@
 #include "window.hpp"
 
 #include "ps2/system.hpp"
+#ifdef PS2_SDL_GPU
+#include "../runtime/src/gs/gpu/gpu.hpp"
+#endif
 
 #include <SDL3/SDL.h>
 #include <sys/resource.h>
@@ -370,6 +373,9 @@ void close_window()
     if (g_renderer) { SDL_DestroyRenderer(g_renderer); }
 #ifdef __APPLE__
     if (g_metal_view) { SDL_Metal_DestroyView(g_metal_view); }
+#endif
+#ifdef PS2_SDL_GPU
+    ps2::gs::gpu::shutdown_sdl_gpu();
 #endif
     SDL_DestroyWindow(g_window);
     SDL_Quit();
