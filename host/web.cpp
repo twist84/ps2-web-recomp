@@ -194,8 +194,7 @@ void service_sdl_window()
 
 bool attach_sdl_canvas()
 {
-    if (ps2::gs::gpu::mode() != ps2::gs::gpu::Mode::primary ||
-        !SDL_InitSubSystem(SDL_INIT_VIDEO))
+    if (ps2::gs::gpu::mode() != ps2::gs::gpu::Mode::primary)
     {
         return false;
     }
@@ -236,7 +235,7 @@ bool attach_sdl_canvas()
         SDL_DestroyWindow(g_sdl_window);
         g_sdl_window = nullptr;
     }
-    SDL_QuitSubSystem(SDL_INIT_VIDEO);
+    // The SDL GPU device still needs the video subsystem in copy mode.
     EM_ASM({
         Module.sdlCanvas.remove();
         Module.sdlCanvas = null;
@@ -538,8 +537,9 @@ int main(int argc, char **argv) {
     register_generated_vu();
 
 #ifdef PS2_SDL_GPU
-    // SDL owns compute; the page retains UI and input ownership.
-    if (!SDL_Init(0))
+    // SDL GPU device creation requires video initialization even without a window.
+    // The page retains UI and input ownership.
+    if (!SDL_Init(SDL_INIT_VIDEO))
     {
         std::fprintf(stderr, "[web] SDL initialization failed: %s\n", SDL_GetError());
         return 1;

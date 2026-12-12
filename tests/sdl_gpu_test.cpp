@@ -1,5 +1,8 @@
 #include "gs/gpu/gpu.hpp"
 #include <SDL3/SDL.h>
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
 #include <algorithm>
 #include <cstdlib>
 #include <cstdio>
@@ -162,7 +165,7 @@ bool check_async_display(unsigned scale)
     return true;
 }
 
-int main(int argc, char **)
+static int run_tests(int argc)
 {
     namespace gpu = ps2::gs::gpu;
     if (!gpu::test_present_mode_policy())
@@ -170,12 +173,8 @@ int main(int argc, char **)
         std::fprintf(stderr, "SDL_GPU presentation mode selection failed\n");
         return 1;
     }
-#if defined(__EMSCRIPTEN__) && !defined(PS2_SDL_GPU_WEB_PRESENT_TEST)
-    // Compute-only browser fixture: do not claim or resize the shell canvas.
-    if (!SDL_Init(0))
-#else
+    // SDL requires its video subsystem even for compute-only GPU devices.
     if (!SDL_Init(SDL_INIT_VIDEO))
-#endif
     {
         std::fprintf(stderr, "%s\n", SDL_GetError());
         return unavailable();
@@ -379,4 +378,13 @@ int main(int argc, char **)
 #endif
 #endif
     return 0;
+}
+
+int main(int argc, char **)
+{
+    const int result = run_tests(argc);
+#ifdef __EMSCRIPTEN__
+    EM_ASM({ console.log("SDL_GPU_BROWSER_RESULT=" + $0); }, result);
+#endif
+    return result;
 }

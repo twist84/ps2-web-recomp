@@ -47,7 +47,14 @@ try
         try
         {
             page.on("console", (msg) => console.log(file + ": " + msg.text()));
-            const completed = page.waitForEvent("console", { predicate: (msg) => msg.text().includes(marker), timeout: 180000 });
+            let successMarker = false;
+            page.on("console", (msg) => {
+                if (msg.text().includes(marker)) successMarker = true;
+            });
+            const completed = page.waitForEvent("console", {
+                predicate: (msg) => msg.text().startsWith("SDL_GPU_BROWSER_RESULT="),
+                timeout: 180000
+            });
             const failed = page.waitForEvent("pageerror", { timeout: 0 }).then((error) => { throw error; });
             const result = Promise.race([completed, failed]);
             // Attach a handler before navigation so an early failure cannot become
@@ -60,8 +67,10 @@ try
                 webgpu: !!navigator.gpu
             }));
             assert.deepEqual(capabilities, { isolated: true, jspi: true, webgpu: true });
-            await result;
-            console.log(file + ": required success marker observed");
+            const message = await result;
+            assert.equal(message.text(), "SDL_GPU_BROWSER_RESULT=0", file + " returned a failure");
+            assert.ok(successMarker, file + " did not report successful qualification");
+            console.log(file + ": required success marker and zero exit status observed");
         }
         finally
         {

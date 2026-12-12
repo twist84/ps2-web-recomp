@@ -33,11 +33,11 @@ jobs:
     env:
       PS2_REQUIRE_SDL_GPU: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install build and software GPU dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++-14 ninja-build libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libwayland-dev libxkbcommon-dev libegl-dev libgl-dev mesa-vulkan-drivers xvfb xauth
+          sudo apt-get install -y g++-14 ninja-build libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev libxrender-dev libwayland-dev libxkbcommon-dev libegl-dev libgl-dev mesa-vulkan-drivers xvfb xauth
       - name: Fetch pinned Dawn and SDL
         run: |
           mkdir -p "$RUNNER_TEMP/dawn"
@@ -79,7 +79,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install Emscripten and pinned SDL
         run: |
           git clone --depth=1 https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
