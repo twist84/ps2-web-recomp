@@ -45,6 +45,11 @@ It also checks geometric growth and a one-off upload larger than 4 MiB without
 increasing the retained capacity. Counts measure application transfer-buffer
 handles, not internal SDL backing allocations.
 
+The decode coalescing regression checks a three-dispatch sequence in both
+modes. The first two destinations are disjoint; the third overlaps both.
+It requires identical decoded pixels and a reduction from three compute
+passes to two without removing the required overlap boundary.
+
 The upload regression rotates 16 textures across three passes. It starts
 the empty cache 64 KiB from its end to exercise wrapping, checks every
 destination word, and requires all 16 textures to remain cached after

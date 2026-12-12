@@ -53,6 +53,8 @@ struct s_host_metric
 bool g_host_profile = false;
 s_host_metric g_upload_time, g_readback_time, g_acquire_time, g_present_time;
 Uint64 g_presented_frames = 0, g_skipped_frames = 0, g_acquire_failures = 0;
+bool g_coalesce_decodes = false;
+Uint64 g_compute_passes = 0, g_coalesced_dispatches = 0;
 
 Uint64 host_start()
 {
@@ -149,6 +151,9 @@ void release_sdl_gpu()
                      static_cast<unsigned long long>(g_upload_allocations),
                      static_cast<unsigned long long>(g_upload_reuses),
                      static_cast<unsigned long long>(g_upload_transients));
+        std::fprintf(stderr, "[sdl-gpu] compute: %llu passes, %llu coalesced dispatches\n",
+                     static_cast<unsigned long long>(g_compute_passes),
+                     static_cast<unsigned long long>(g_coalesced_dispatches));
         std::fprintf(stderr, "[sdl-gpu] presentation: %llu submitted, %llu skipped, %llu acquisition failures\n",
                      static_cast<unsigned long long>(g_presented_frames),
                      static_cast<unsigned long long>(g_skipped_frames),
@@ -419,6 +424,8 @@ bool init_sdl_gpu(Mode mode)
     }
     const char *profile = std::getenv("PS2_SDL_GPU_PROFILE");
     g_host_profile = profile && std::atoi(profile) != 0;
+    const char *coalesce = std::getenv("PS2_SDL_GPU_COALESCE_DECODES");
+    g_coalesce_decodes = coalesce && std::atoi(coalesce) != 0;
     std::atexit(shutdown_sdl_gpu);
     write_buffer(g_tables, 0, tables.data(), tables.size() * 4);
     g_cache_copy.assign(kCacheWords, 0);
@@ -455,6 +462,8 @@ void encode_compute(SDL_GPUCommandBuffer *cmd)
     // SDL's WebGPU backend reserves 1 MiB per uniform slot per command buffer.
     constexpr std::size_t max_dispatches = (1u << 20) / kParamStride;
     SDL_GPUCommandBuffer *last = cmd;
+    SDL_GPUComputePass *pass = nullptr;
+    Uint64 decode_end = 0;
     for (std::size_t i = 0; i < g_commands.size(); ++i)
     {
         if (i % max_dispatches == 0 && g_commands.size() - i > max_dispatches)
@@ -469,15 +478,39 @@ void encode_compute(SDL_GPUCommandBuffer *cmd)
             g_pending_uploads.clear();
         }
         const auto &c = g_commands[i];
-        // A later dispatch may consume writes from the previous one.
-        auto *pass = SDL_BeginGPUComputePass(cmd, nullptr, 0, outputs, 4);
-        check_gpu(pass != nullptr);
-        SDL_BindGPUComputePipeline(pass, g_pipelines[c.pipeline]);
-        SDL_BindGPUComputeStorageBuffers(pass, 0, inputs, 3);
-        SDL_PushGPUComputeUniformData(cmd, 0, g_param_records[c.param].data(), kParamStride);
+        const auto &params = g_param_records[c.param];
+        // Decode reads VRAM/CLUT and writes only decoded[params[1]..+params[2]).
+        // SDL does not guarantee ordered overlapping writes within a pass.
+        // Only monotonically increasing, disjoint decode ranges can share one.
+        const Uint64 end = static_cast<Uint64>(params[1]) + params[2];
+        const bool decode = g_coalesce_decodes && c.pipeline == kDecode &&
+                            params[2] && end <= kDecodedWords;
+        if (pass && (!decode || params[1] < decode_end))
+        {
+            SDL_EndGPUComputePass(pass);
+            pass = nullptr;
+        }
+        if (!pass)
+        {
+            pass = SDL_BeginGPUComputePass(cmd, nullptr, 0, outputs, 4);
+            check_gpu(pass != nullptr);
+            SDL_BindGPUComputePipeline(pass, g_pipelines[c.pipeline]);
+            SDL_BindGPUComputeStorageBuffers(pass, 0, inputs, 3);
+            ++g_compute_passes;
+        }
+        else
+        {
+            ++g_coalesced_dispatches;
+        }
+        SDL_PushGPUComputeUniformData(cmd, 0, params.data(), kParamStride);
         SDL_DispatchGPUCompute(pass, c.x, c.y, 1);
-        SDL_EndGPUComputePass(pass);
         ++g_dispatches[c.pipeline];
+        decode_end = end;
+        if (!decode || (i + 1) % max_dispatches == 0 || i + 1 == g_commands.size())
+        {
+            SDL_EndGPUComputePass(pass);
+            pass = nullptr;
+        }
         if ((i + 1) % max_dispatches == 0 && cmd != last)
         {
             check_gpu(SDL_SubmitGPUCommandBuffer(cmd));

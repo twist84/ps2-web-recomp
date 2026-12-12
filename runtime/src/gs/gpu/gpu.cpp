@@ -1923,6 +1923,53 @@ bool test_upload_staging_reuse()
            g_upload_transients == transients + 1;
 }
 
+bool test_decode_coalescing()
+{
+    // Two solid PSMCT32 pages; the third decode overlaps both previous
+    // destinations and must execute in a new pass.
+    constexpr Uint32 first = 0x12345678u, second = 0x89abcdefu;
+    std::vector<Uint32> vram(4096u * g_scale * g_scale, first);
+    std::fill(vram.begin() + vram.size() / 2, vram.end(), second);
+    write_buffer(g_vram, 0, vram.data(), vram.size() * 4);
+
+    std::array<Uint32, 2 * kSetupWords> setups{};
+    for (Uint32 i = 0; i < 2; ++i)
+    {
+        auto *setup = setups.data() + i * kSetupWords;
+        setup[2] = 1;
+        setup[12] = i * 32;
+        setup[13] = 1;
+        setup[15] = 3 | (3 << 8);
+    }
+
+    const bool saved = g_coalesce_decodes;
+    std::array<Uint32, 128> reference{}, combined{};
+    bool ok = true;
+    for (Uint32 enabled = 0; enabled < 2; ++enabled)
+    {
+        g_coalesce_decodes = enabled != 0;
+        const auto passes = g_compute_passes;
+        const auto merged = g_coalesced_dispatches;
+        const auto offset = arena_append(setups.data(), sizeof setups);
+        dispatch_linear(kDecode, 64, push_params({offset, 0, 64}));
+        dispatch_linear(kDecode, 64, push_params({offset, 64, 64}));
+        dispatch_linear(kDecode, 64, push_params({offset + kSetupWords, 32, 64}));
+        submit();
+        auto &result = enabled ? combined : reference;
+        read_back(g_decoded, sizeof result, result.data());
+        ok = ok && g_compute_passes - passes == (enabled ? 2 : 3) &&
+             g_coalesced_dispatches - merged == enabled;
+    }
+    g_coalesce_decodes = saved;
+
+    for (Uint32 i = 0; i < reference.size(); ++i)
+    {
+        const Uint32 expected = i >= 32 && i < 96 ? second : first;
+        ok = ok && reference[i] == expected && combined[i] == expected;
+    }
+    return ok;
+}
+
 // A 64-pixel RGBA row meets WebGPU's 256-byte texture-copy alignment.
 bool test_blit(const DisplaySource &src, Uint32 height, std::vector<Uint32> &pixels)
 {

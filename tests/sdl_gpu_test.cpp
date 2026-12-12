@@ -188,6 +188,12 @@ int main(int argc, char **)
         return 1;
     }
 
+    if (!gpu::test_decode_coalescing())
+    {
+        std::fprintf(stderr, "SDL_GPU decode coalescing parity failed\n");
+        return 1;
+    }
+
     if (!check_texture_uploads() || !check_deferred_downloads())
     {
         return 1;
