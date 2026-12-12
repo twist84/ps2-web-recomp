@@ -96,6 +96,66 @@ bool check_deferred_downloads()
     return true;
 }
 
+bool check_async_display(unsigned scale)
+{
+    namespace gpu = ps2::gs::gpu;
+    const gpu::DisplaySource first{0, 1, 0, 0, 0, 16, 12, false};
+    const gpu::DisplaySource second{32, 1, 0, 0, 0, 9, 7, false};
+    std::vector<std::uint32_t> expected_first, expected_second;
+    std::uint32_t width = 0, height = 0;
+    if (!gpu::display(first, expected_first, width, height) ||
+        !gpu::display(second, expected_second, width, height))
+    {
+        return false;
+    }
+
+    std::vector<std::uint32_t> pixels{0xfeedfaceu};
+    width = height = 0;
+    if (gpu::display_async(first, pixels, width, height) || width || height ||
+        pixels != std::vector<std::uint32_t>{0xfeedfaceu})
+    {
+        std::fprintf(stderr, "Initial async display published before submission\\n");
+        return false;
+    }
+
+    gpu::wait_idle();
+    if (!gpu::display_async(second, pixels, width, height) ||
+        width != first.width * scale || height != first.height * scale || pixels != expected_first)
+    {
+        std::fprintf(stderr, "Async display lost the first frame\\n");
+        return false;
+    }
+
+    gpu::wait_idle();
+    if (!gpu::display_async(first, pixels, width, height) ||
+        width != second.width * scale || height != second.height * scale || pixels != expected_second)
+    {
+        std::fprintf(stderr, "Async display lost the resized frame\\n");
+        return false;
+    }
+
+    // Restoring state must invalidate the outstanding first-frame copy.
+    std::vector<std::uint32_t> restored(ps2::gs::kMemorySize / 4, 0x00112233u);
+    gpu::write_state(restored, 1, {});
+    if (gpu::display_async(second, pixels, width, height) || pixels != expected_second)
+    {
+        std::fprintf(stderr, "State restore published an abandoned frame\\n");
+        return false;
+    }
+
+    gpu::wait_idle();
+    if (!gpu::display_async(first, pixels, width, height) ||
+        width != second.width * scale || height != second.height * scale ||
+        !std::all_of(pixels.begin(), pixels.end(), [](auto word) { return word == 0xff112233u; }))
+    {
+        std::fprintf(stderr, "Async display did not recover after state restore\\n");
+        return false;
+    }
+
+    gpu::discard_download();
+    return true;
+}
+
 int main(int argc, char **)
 {
     namespace gpu = ps2::gs::gpu;
@@ -192,6 +252,10 @@ int main(int argc, char **)
                 }
             }
         }
+    }
+    if (!check_async_display(scale))
+    {
+        return 1;
     }
     if (argc > 1)
     {

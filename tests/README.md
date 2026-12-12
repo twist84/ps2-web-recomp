@@ -34,7 +34,10 @@ fields, the viewport borders and a partial VRAM download with guard words.
 The deferred readback test overwrites the source after submission, checks that
 only the matching request can publish the original pixels once, and verifies
 that superseding a request or restoring state leaves abandoned destinations
-untouched.
+untouched. The asynchronous display test checks delayed frame publication,
+resized frame dimensions and pixels, and invalidation after restoring VRAM.
+The SDL renderer fallback uses three fence-backed staging slots without
+waiting for unfinished frames.
 
 The upload regression rotates 16 textures across three passes. It starts
 the empty cache 64 KiB from its end to exercise wrapping, checks every

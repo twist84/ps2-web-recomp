@@ -63,6 +63,16 @@ struct s_readback
 
 s_readback g_sync_readback, g_vram_readback;
 
+struct s_display_readback
+{
+    s_readback request;
+    Uint64 order = 0;
+    Uint32 width = 0, height = 0;
+};
+
+s_display_readback g_display_readbacks[3];
+Uint64 g_display_order = 0;
+
 void release_readback(s_readback &request)
 {
     // SDL defers resource destruction until submitted work has completed.
@@ -77,8 +87,20 @@ void release_readback(s_readback &request)
     request = {};
 }
 
+void discard_display_readbacks()
+{
+    for (auto &slot : g_display_readbacks)
+    {
+        release_readback(slot.request);
+        slot = {};
+    }
+    g_display_order = 0;
+    g_have_previous = false;
+}
+
 void release_sdl_gpu()
 {
+    discard_display_readbacks();
     release_readback(g_sync_readback);
     release_readback(g_vram_readback);
     if (g_window)
@@ -240,10 +262,8 @@ void start_readback(s_readback &request, SDL_GPUCommandBuffer *cmd, SDL_GPUBuffe
     request.serial = serial;
 }
 
-void complete_readback(s_readback &request)
+void consume_readback(s_readback &request, Uint64 start)
 {
-    const Uint64 start = host_start();
-    check_gpu(SDL_WaitForGPUFences(g_device, true, &request.fence, 1));
     SDL_ReleaseGPUFence(g_device, request.fence);
     request.fence = nullptr;
     const void *mapped = SDL_MapGPUTransferBuffer(g_device, request.buffer, false);
@@ -252,6 +272,13 @@ void complete_readback(s_readback &request)
     request.destination = nullptr;
     SDL_UnmapGPUTransferBuffer(g_device, request.buffer);
     g_readback_time.record(start, request.bytes);
+}
+
+void complete_readback(s_readback &request)
+{
+    const Uint64 start = host_start();
+    check_gpu(SDL_WaitForGPUFences(g_device, true, &request.fence, 1));
+    consume_readback(request, start);
 }
 
 void read_back(SDL_GPUBuffer *buffer, Uint32 bytes, void *dst, Uint32 offset = 0)

@@ -1701,6 +1701,7 @@ void discard_download()
     {
         release_readback(g_vram_readback);
     }
+    discard_display_readbacks();
 }
 #else
 void wait_idle() {
@@ -1797,7 +1798,6 @@ void read_state(std::vector<std::uint32_t> &vram, std::uint32_t &scale, std::vec
 void write_state(const std::vector<std::uint32_t> &vram, std::uint32_t scale, const std::vector<std::uint32_t> &clut) {
 #ifdef PS2_SDL_GPU
     discard_download();
-    g_have_previous = false;
 #endif
     wait_idle();
     const std::size_t words = kMemorySize / 4;
@@ -1915,7 +1915,69 @@ bool present(const DisplaySource &src)
 double busy_ms() { return 0; }
 bool display_async(const DisplaySource &src, std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height)
 {
-    return display(src, rgba, width, height);
+    s_display_readback *newest = nullptr;
+    for (auto &slot : g_display_readbacks)
+    {
+        if (slot.request.fence && SDL_QueryGPUFence(g_device, slot.request.fence) &&
+            (!newest || slot.order > newest->order))
+        {
+            newest = &slot;
+        }
+    }
+
+    if (newest)
+    {
+        const Uint64 order = newest->order;
+        width = newest->width;
+        height = newest->height;
+        rgba.resize(static_cast<std::size_t>(width) * height);
+        newest->request.destination = rgba.data();
+        consume_readback(newest->request, host_start());
+
+        // Do not present older snapshots after publishing a newer one.
+        // Retain completed staging buffers for reuse; retire unfinished ones.
+        for (auto &slot : g_display_readbacks)
+        {
+            if (slot.request.fence && slot.order <= order)
+            {
+                if (SDL_QueryGPUFence(g_device, slot.request.fence))
+                {
+                    SDL_ReleaseGPUFence(g_device, slot.request.fence);
+                    slot.request.fence = nullptr;
+                }
+                else
+                {
+                    release_readback(slot.request);
+                }
+            }
+        }
+    }
+
+    const Uint64 words = static_cast<Uint64>(src.width) * src.height * g_scale * g_scale;
+    if (words && words <= static_cast<Uint64>(g_copy_words) + 2ull * g_field_words)
+    {
+        for (auto &slot : g_display_readbacks)
+        {
+            if (!slot.request.fence)
+            {
+                flush_all();
+                const auto param = push_params({src.fbp, src.fbw, src.psm, src.dbx, src.dby,
+                                                src.width, src.height, src.halved ? 1u : 0u});
+                g_commands.push_back({kDisplay, (src.width * g_scale + 7) / 8,
+                                       (src.height * g_scale + 7) / 8, param});
+                auto *cmd = SDL_AcquireGPUCommandBuffer(g_device);
+                check_gpu(cmd != nullptr);
+                encode_compute(cmd);
+                slot.width = src.width * g_scale;
+                slot.height = src.height * g_scale;
+                slot.order = ++g_display_order;
+                start_readback(slot.request, cmd, g_scratch, 0, static_cast<Uint32>(words * 4), nullptr, 0);
+                break;
+            }
+        }
+    }
+
+    return newest != nullptr;
 }
 #else
 void configure_surface() {
