@@ -385,7 +385,10 @@ void scroll_to_latest()
     const HWND view_handle = controls[log_view];
     const auto end = GetWindowTextLengthW(view_handle);
     SendMessageW(view_handle, EM_SETSEL, end, end);
-    SendMessageW(view_handle, EM_SCROLLCARET, 0, 0);
+    // The read-only log usually lacks focus. Scroll the viewport directly
+    // after redraw is enabled so its scrollbar uses the new line count.
+    SendMessageW(view_handle, WM_VSCROLL, SB_BOTTOM, 0);
+    RedrawWindow(view_handle, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
 }
 
 void append_log(bool finished)
@@ -421,6 +424,7 @@ void append_log(bool finished)
     }
     SendMessageW(view_handle, EM_SETSEL, length - removed, length - removed);
     SendMessageW(view_handle, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(text.c_str()));
+    SendMessageW(view_handle, WM_SETREDRAW, TRUE, 0);
     if (following)
     {
         scroll_to_latest();
@@ -431,9 +435,8 @@ void append_log(bool finished)
                      std::max(0, static_cast<int>(end) - removed));
         const auto current = SendMessageW(view_handle, EM_GETFIRSTVISIBLELINE, 0, 0);
         SendMessageW(view_handle, EM_LINESCROLL, 0, std::max<LRESULT>(0, first - removed_lines) - current);
+        RedrawWindow(view_handle, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
     }
-    SendMessageW(view_handle, WM_SETREDRAW, TRUE, 0);
-    InvalidateRect(view_handle, nullptr, FALSE);
 }
 
 void error(const std::wstring& message)
