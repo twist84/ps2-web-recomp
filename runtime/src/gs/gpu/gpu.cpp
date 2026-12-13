@@ -2262,6 +2262,11 @@ std::uint64_t test_backpressure_waits()
     return g_backpressure_waits;
 }
 
+std::uint64_t test_backpressure_idle_fallbacks()
+{
+    return g_backpressure_idle_fallbacks;
+}
+
 bool test_pre_dispatch_reordering()
 {
     // Check wrap guards independently of the GPU fixture.
