@@ -636,6 +636,24 @@ int main(int argc, char **argv) {
             since_skip = 0;
             return;
         }
+#else
+        // SDL_GPU has no timestamp queries. Use actual swapchain saturation as
+        // the pressure signal instead: do not skip a display wait if the bounded
+        // WebGPU submission queue filled during the last half-second.
+        static int since_skip = 0;
+        static double window_start = 0.0;
+        static std::uint64_t window_waits = 0;
+        static bool queue_has_headroom = false;
+        if (start - window_start > 500.0) {
+            const auto waits = ps2::gs::gpu::backpressure_waits();
+            queue_has_headroom = window_start > 0.0 && waits == window_waits;
+            window_start = start;
+            window_waits = waits;
+        }
+        if (++since_skip > 8 && queue_has_headroom && g_audio.active.load() && audio_queued_ms() < 40.0) {
+            since_skip = 0;
+            return;
+        }
 #endif
         // SDL_GPU has no GPU timestamps; do not mistake zero for idle GPU time.
         ps2web_wait_shown();
