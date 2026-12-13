@@ -953,7 +953,7 @@ bool present_sdl(const DisplaySource &src)
             if (!retry_acquired)
             {
                 ++g_acquire_failures;
-                std::fprintf(stderr, "[gpu] SDL swapchain acquisition failed after back-pressure wait: %s\\n",
+                std::fprintf(stderr, "[gpu] SDL swapchain acquisition failed after back-pressure wait: %s\n",
                              SDL_GetError());
                 if (texture)
                 {
