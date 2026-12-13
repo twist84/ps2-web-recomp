@@ -484,6 +484,22 @@ extern "C" EMSCRIPTEN_KEEPALIVE double ps2web_gpu_host_ms()
     return -1.0;
 #endif
 }
+extern "C" EMSCRIPTEN_KEEPALIVE double ps2web_gpu_wait_ms()
+{
+#ifdef PS2_SDL_GPU
+    return ps2::gs::gpu::backpressure_wait_ms();
+#else
+    return -1.0;
+#endif
+}
+extern "C" EMSCRIPTEN_KEEPALIVE double ps2web_gpu_waits()
+{
+#ifdef PS2_SDL_GPU
+    return static_cast<double>(ps2::gs::gpu::backpressure_waits());
+#else
+    return 0.0;
+#endif
+}
 extern "C" EMSCRIPTEN_KEEPALIVE double ps2web_frames() { return static_cast<double>(ps2::frames_run()); }
 extern "C" EMSCRIPTEN_KEEPALIVE double ps2web_primitives() { return static_cast<double>(ps2::primitives_drawn()); }
 extern "C" EMSCRIPTEN_KEEPALIVE void *ps2web_audio_ring() { return &g_audio; }
