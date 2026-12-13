@@ -2257,6 +2257,11 @@ std::uint64_t test_presented_frames()
     return g_presented_frames;
 }
 
+std::uint64_t test_backpressure_waits()
+{
+    return g_backpressure_waits;
+}
+
 bool test_pre_dispatch_reordering()
 {
     // Check wrap guards independently of the GPU fixture.
