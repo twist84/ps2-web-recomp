@@ -519,6 +519,20 @@ static int run_tests(int argc)
         // apply back-pressure itself rather than silently dropping frames or
         // building an unbounded queue of compute-only submissions.
         gpu::wait_idle();
+        if (pass == 0)
+        {
+            // Saturate the browser driver's in-flight command-buffer queue
+            // with compute-only work before any presentation fence exists.
+            ps2::gs::State transfer{};
+            transfer.bitbltbuf = (1ull << 16) | (32ull << 32) | (1ull << 48);
+            transfer.trxreg = (512ull << 32) | 512ull;
+            for (unsigned submission = 0; submission < 8; ++submission)
+            {
+                gpu::local_copy(transfer);
+                gpu::flush();
+            }
+        }
+        const auto idle_fallbacks_before = gpu::test_backpressure_idle_fallbacks();
         const auto before = gpu::test_presented_frames();
         const auto waits_before = gpu::test_backpressure_waits();
         for (unsigned frame = 0; frame < 64; ++frame)
@@ -532,7 +546,8 @@ static int run_tests(int argc)
             }
         }
         gpu::wait_idle();
-        if (gpu::test_presented_frames() != before + 64 || gpu::test_backpressure_waits() == waits_before)
+        if (gpu::test_presented_frames() != before + 64 || gpu::test_backpressure_waits() == waits_before ||
+            gpu::test_backpressure_idle_fallbacks() != idle_fallbacks_before)
         {
             std::fprintf(stderr, "SDL_GPU browser back-pressure stress submitted %llu of 64 frames\n",
                          static_cast<unsigned long long>(gpu::test_presented_frames() - before));
