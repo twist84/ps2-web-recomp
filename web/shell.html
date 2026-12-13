@@ -1149,7 +1149,7 @@ async function chooseGpu() {
 
 let frames = 0, last = performance.now(), lastGpu = 0, lastEmuIdle = 0, lastRenderIdle = 0, lastVuIdle = 0, lastInterpreted = 0;
 let shown = 0, fresh = false;
-let lastGpuHost = -1;
+let lastGpuHost = -1, lastGpuWaitMs = 0, lastGpuWaits = 0;
 const countShown = () => {
   if (fresh) ++shown;
   fresh = false;
@@ -1254,6 +1254,13 @@ var Module = {
       const hostStats = lastGpuHost >= 0 && gpuHost >= lastGpuHost ?
         '   GPU host ' + ((gpuHost - lastGpuHost) / frames).toFixed(2) + ' ms/frame' : '';
       lastGpuHost = gpuHost;
+      const gpuWaitMs = Module._ps2web_gpu_wait_ms();
+      const gpuWaits = Module._ps2web_gpu_waits();
+      const waitStats = gpuWaitMs >= lastGpuWaitMs ?
+        '   GPU queue wait ' + ((gpuWaitMs - lastGpuWaitMs) / frames).toFixed(2) + ' ms/frame (' +
+        ((gpuWaits - lastGpuWaits) * 1000 / (now - last)).toFixed(1) + '/s)' : '';
+      lastGpuWaitMs = gpuWaitMs;
+      lastGpuWaits = gpuWaits;
       const memory = (Module.HEAPU8.length / 1048576).toFixed(0);
       const emuIdle = Module._ps2web_idle_ms(0), renderIdle = Module._ps2web_idle_ms(1), vuIdle = Module._ps2web_idle_ms(2), span = now - last;
       const interpreted = Module._ps2web_vu_interpreted();
@@ -1261,7 +1268,7 @@ var Module = {
                             '   idle emu ' + ((emuIdle - lastEmuIdle) / span * 100).toFixed(0) + '% vu ' + ((vuIdle - lastVuIdle) / span * 100).toFixed(0) +
                             '% gs ' + ((renderIdle - lastRenderIdle) / span * 100).toFixed(0) +
                             '%   heap ' + memory + ' MB   audio ' + Module.audioQueuedMs().toFixed(0) + ' ms' +
-                            (interpreted > lastInterpreted ? '   vu1 interpreted ' + Math.round((interpreted - lastInterpreted) * 1000 / span) + '/s' : '') + hostStats;
+                            (interpreted > lastInterpreted ? '   vu1 interpreted ' + Math.round((interpreted - lastInterpreted) * 1000 / span) + '/s' : '') + hostStats + waitStats;
       if (statsLog) console.log('[stats] ' + statsEl.textContent.replace(/\s+/g, ' '));
       lastInterpreted = interpreted;
       lastEmuIdle = emuIdle;
