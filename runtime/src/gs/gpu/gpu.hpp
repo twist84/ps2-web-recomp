@@ -46,6 +46,7 @@ bool test_decode_coalescing();
 bool test_scale2x_decode();
 std::uint64_t test_presented_frames();
 std::uint64_t test_backpressure_waits();
+std::uint64_t test_backpressure_idle_fallbacks();
 bool test_fused_readbacks();
 bool test_uniform_batch_payloads();
 bool test_compact_uniforms_and_data_growth();
