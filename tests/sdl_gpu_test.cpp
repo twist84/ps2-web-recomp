@@ -520,6 +520,7 @@ static int run_tests(int argc)
         // building an unbounded queue of compute-only submissions.
         gpu::wait_idle();
         const auto before = gpu::test_presented_frames();
+        const auto waits_before = gpu::test_backpressure_waits();
         for (unsigned frame = 0; frame < 64; ++frame)
         {
             SDL_PumpEvents();
@@ -531,7 +532,7 @@ static int run_tests(int argc)
             }
         }
         gpu::wait_idle();
-        if (gpu::test_presented_frames() != before + 64)
+        if (gpu::test_presented_frames() != before + 64 || gpu::test_backpressure_waits() == waits_before)
         {
             std::fprintf(stderr, "SDL_GPU browser back-pressure stress submitted %llu of 64 frames\n",
                          static_cast<unsigned long long>(gpu::test_presented_frames() - before));
