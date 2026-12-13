@@ -56,6 +56,7 @@ struct s_host_metric
 bool g_host_profile = false;
 s_host_metric g_upload_time, g_readback_time, g_acquire_time, g_present_time;
 Uint64 g_presented_frames = 0, g_skipped_frames = 0, g_acquire_failures = 0, g_backpressure_waits = 0;
+Uint64 g_backpressure_wait_ns = 0;
 std::deque<SDL_GPUFence *> g_present_fences;
 bool g_coalesce_decodes = false;
 Uint64 g_compute_passes = 0, g_coalesced_dispatches = 0;
@@ -175,11 +176,11 @@ void release_sdl_gpu()
         std::fprintf(stderr, "[sdl-gpu] readbacks: %llu submissions, %llu fused with pending compute\n",
                      static_cast<unsigned long long>(g_readback_submits),
                      static_cast<unsigned long long>(g_fused_readbacks));
-        std::fprintf(stderr, "[sdl-gpu] presentation: %llu submitted, %llu skipped, %llu acquisition failures, %llu backpressure waits\n",
+        std::fprintf(stderr, "[sdl-gpu] presentation: %llu submitted, %llu skipped, %llu acquisition failures, %llu backpressure waits, %.3f ms waiting\n",
                      static_cast<unsigned long long>(g_presented_frames),
                      static_cast<unsigned long long>(g_skipped_frames),
                      static_cast<unsigned long long>(g_acquire_failures),
-                     static_cast<unsigned long long>(g_backpressure_waits));
+                     static_cast<unsigned long long>(g_backpressure_waits), g_backpressure_wait_ns / 1e6);
     }
     g_device = nullptr;
 }
@@ -195,6 +196,7 @@ void check_gpu(bool ok)
 }
 
 
+#ifdef __EMSCRIPTEN__
 void reap_present_fences()
 {
     while (!g_present_fences.empty() && SDL_QueryGPUFence(g_device, g_present_fences.front()))
@@ -206,23 +208,27 @@ void reap_present_fences()
 
 void wait_for_present_capacity()
 {
+    const Uint64 start = SDL_GetTicksNS();
     reap_present_fences();
     if (g_present_fences.empty())
     {
         // Untracked compute-only submissions may be the remaining queue users.
         check_gpu(SDL_WaitForGPUIdle(g_device));
-        return;
     }
-
-    // Queue submissions are ordered. Retiring the oldest presented frame also
-    // retires all work submitted before it, freeing one in-flight slot while
-    // leaving newer frames running on the GPU.
-    auto *fence = g_present_fences.front();
-    check_gpu(SDL_WaitForGPUFences(g_device, true, &fence, 1));
-    SDL_ReleaseGPUFence(g_device, fence);
-    g_present_fences.pop_front();
-    reap_present_fences();
+    else
+    {
+        // Queue submissions are ordered. Retiring the oldest presented frame also
+        // retires all work submitted before it, freeing one in-flight slot while
+        // leaving newer frames running on the GPU.
+        auto *fence = g_present_fences.front();
+        check_gpu(SDL_WaitForGPUFences(g_device, true, &fence, 1));
+        SDL_ReleaseGPUFence(g_device, fence);
+        g_present_fences.pop_front();
+        reap_present_fences();
+    }
+    g_backpressure_wait_ns += SDL_GetTicksNS() - start;
 }
+#endif
 
 void submit_present(SDL_GPUCommandBuffer *cmd)
 {
