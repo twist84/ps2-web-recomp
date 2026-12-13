@@ -55,7 +55,7 @@ struct s_host_metric
 
 bool g_host_profile = false;
 s_host_metric g_upload_time, g_readback_time, g_acquire_time, g_present_time;
-Uint64 g_presented_frames = 0, g_skipped_frames = 0, g_acquire_failures = 0;
+Uint64 g_presented_frames = 0, g_skipped_frames = 0, g_acquire_failures = 0, g_backpressure_waits = 0;
 bool g_coalesce_decodes = false;
 Uint64 g_compute_passes = 0, g_coalesced_dispatches = 0;
 Uint64 g_uniform_bytes = 0;
@@ -169,10 +169,11 @@ void release_sdl_gpu()
         std::fprintf(stderr, "[sdl-gpu] readbacks: %llu submissions, %llu fused with pending compute\n",
                      static_cast<unsigned long long>(g_readback_submits),
                      static_cast<unsigned long long>(g_fused_readbacks));
-        std::fprintf(stderr, "[sdl-gpu] presentation: %llu submitted, %llu skipped, %llu acquisition failures\n",
+        std::fprintf(stderr, "[sdl-gpu] presentation: %llu submitted, %llu skipped, %llu acquisition failures, %llu backpressure waits\n",
                      static_cast<unsigned long long>(g_presented_frames),
                      static_cast<unsigned long long>(g_skipped_frames),
-                     static_cast<unsigned long long>(g_acquire_failures));
+                     static_cast<unsigned long long>(g_acquire_failures),
+                     static_cast<unsigned long long>(g_backpressure_waits));
     }
     g_device = nullptr;
 }
@@ -867,21 +868,51 @@ bool present_sdl(const DisplaySource &src)
     if (!texture || !width || !height)
     {
         ++g_skipped_frames;
-        // No render target, but preserve guest compute and avoid an empty submit.
-        // A non-null texture must always be submitted, never cancelled.
         if (texture)
         {
+            // No render target, but preserve guest compute and avoid an empty submit.
+            // A non-null texture must always be submitted, never cancelled.
             flush_all();
             encode_compute(cmd);
             check_gpu(SDL_SubmitGPUCommandBuffer(cmd));
+            flush();
+            g_have_previous = false;
+            return true;
         }
-        else
+
+        // SDL's WebGPU driver returns success with a null texture when its
+        // maximum number of frames are in flight. Treat that as back-pressure:
+        // wait for submitted work to retire, then retry this frame. Flushing
+        // here without waiting only adds more work to the saturated queue.
+        check_gpu(SDL_CancelGPUCommandBuffer(cmd));
+#ifdef __EMSCRIPTEN__
+        ++g_backpressure_waits;
+        check_gpu(SDL_WaitForGPUIdle(g_device));
+
+        cmd = SDL_AcquireGPUCommandBuffer(g_device);
+        check_gpu(cmd != nullptr);
+        texture = nullptr;
+        width = 0;
+        height = 0;
+        const bool retry_acquired = SDL_AcquireGPUSwapchainTexture(cmd, g_window, &texture, &width, &height);
+        if (!retry_acquired || !texture || !width || !height)
         {
+            if (!retry_acquired)
+            {
+                ++g_acquire_failures;
+                std::fprintf(stderr, "[gpu] SDL swapchain acquisition failed after back-pressure wait: %s\n",
+                             SDL_GetError());
+            }
             check_gpu(SDL_CancelGPUCommandBuffer(cmd));
+            flush();
+            g_have_previous = false;
+            return retry_acquired;
         }
+#else
         flush();
         g_have_previous = false;
         return true;
+#endif
     }
 
     encode_blit(cmd, g_blit, texture, width, height, src);
