@@ -56,6 +56,7 @@ struct s_host_metric
 bool g_host_profile = false;
 s_host_metric g_upload_time, g_readback_time, g_acquire_time, g_present_time;
 Uint64 g_presented_frames = 0, g_skipped_frames = 0, g_acquire_failures = 0, g_backpressure_waits = 0;
+Uint64 g_backpressure_idle_fallbacks = 0;
 std::deque<SDL_GPUFence *> g_submission_fences;
 bool g_coalesce_decodes = false;
 Uint64 g_compute_passes = 0, g_coalesced_dispatches = 0;
@@ -210,6 +211,7 @@ void wait_for_submission_capacity()
     if (g_submission_fences.empty())
     {
         // Readbacks use their own lifetime fences and are not in this FIFO.
+        ++g_backpressure_idle_fallbacks;
         check_gpu(SDL_WaitForGPUIdle(g_device));
         return;
     }
