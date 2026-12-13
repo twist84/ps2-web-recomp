@@ -524,7 +524,7 @@ static int run_tests(int argc)
             // Saturate the browser driver's in-flight command-buffer queue
             // with compute-only work before any presentation fence exists.
             ps2::gs::State transfer{};
-            transfer.bitbltbuf = (1ull << 16) | (32ull << 32) | (1ull << 48);
+            transfer.bitbltbuf = (8ull << 16) | (256ull << 32) | (8ull << 48);
             transfer.trxreg = (512ull << 32) | 512ull;
             for (unsigned submission = 0; submission < 8; ++submission)
             {
