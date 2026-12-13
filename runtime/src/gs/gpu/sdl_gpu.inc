@@ -56,7 +56,7 @@ struct s_host_metric
 bool g_host_profile = false;
 s_host_metric g_upload_time, g_readback_time, g_acquire_time, g_present_time;
 Uint64 g_presented_frames = 0, g_skipped_frames = 0, g_acquire_failures = 0, g_backpressure_waits = 0;
-std::deque<SDL_GPUFence *> g_present_fences;
+std::deque<SDL_GPUFence *> g_submission_fences;
 bool g_coalesce_decodes = false;
 Uint64 g_compute_passes = 0, g_coalesced_dispatches = 0;
 Uint64 g_uniform_bytes = 0;
@@ -117,11 +117,11 @@ void discard_display_readbacks()
 void release_sdl_gpu()
 {
     discard_display_readbacks();
-    for (auto *fence : g_present_fences)
+    for (auto *fence : g_submission_fences)
     {
         SDL_ReleaseGPUFence(g_device, fence);
     }
-    g_present_fences.clear();
+    g_submission_fences.clear();
     release_readback(g_sync_readback);
     release_readback(g_vram_readback);
     if (g_upload_staging)
@@ -195,41 +195,41 @@ void check_gpu(bool ok)
 }
 
 
-void reap_present_fences()
+void reap_submission_fences()
 {
-    while (!g_present_fences.empty() && SDL_QueryGPUFence(g_device, g_present_fences.front()))
+    while (!g_submission_fences.empty() && SDL_QueryGPUFence(g_device, g_submission_fences.front()))
     {
-        SDL_ReleaseGPUFence(g_device, g_present_fences.front());
-        g_present_fences.pop_front();
+        SDL_ReleaseGPUFence(g_device, g_submission_fences.front());
+        g_submission_fences.pop_front();
     }
 }
 
-void wait_for_present_capacity()
+void wait_for_submission_capacity()
 {
-    reap_present_fences();
-    if (g_present_fences.empty())
+    reap_submission_fences();
+    if (g_submission_fences.empty())
     {
-        // Untracked compute-only submissions may be the remaining queue users.
+        // Readbacks use their own lifetime fences and are not in this FIFO.
         check_gpu(SDL_WaitForGPUIdle(g_device));
         return;
     }
 
-    // Queue submissions are ordered. Retiring the oldest presented frame also
-    // retires all work submitted before it, freeing one in-flight slot while
-    // leaving newer frames running on the GPU.
-    auto *fence = g_present_fences.front();
+    // GPU submissions are ordered. Retiring the oldest tracked submission
+    // also retires earlier work, freeing one in-flight slot without draining
+    // newer submissions.
+    auto *fence = g_submission_fences.front();
     check_gpu(SDL_WaitForGPUFences(g_device, true, &fence, 1));
     SDL_ReleaseGPUFence(g_device, fence);
-    g_present_fences.pop_front();
-    reap_present_fences();
+    g_submission_fences.pop_front();
+    reap_submission_fences();
 }
 
-void submit_present(SDL_GPUCommandBuffer *cmd)
+void submit_tracked(SDL_GPUCommandBuffer *cmd)
 {
 #ifdef __EMSCRIPTEN__
     auto *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
     check_gpu(fence != nullptr);
-    g_present_fences.push_back(fence);
+    g_submission_fences.push_back(fence);
 #else
     check_gpu(SDL_SubmitGPUCommandBuffer(cmd));
 #endif
@@ -369,7 +369,7 @@ void write_buffer(SDL_GPUBuffer *buffer, Uint32 offset, const void *src, Uint32 
     auto *cmd = SDL_AcquireGPUCommandBuffer(g_device);
     check_gpu(cmd != nullptr);
     encode_uploads(cmd, &upload, 1);
-    check_gpu(SDL_SubmitGPUCommandBuffer(cmd));
+    submit_tracked(cmd);
 }
 
 void start_readbacks(s_readback &request, SDL_GPUCommandBuffer *cmd,
@@ -691,7 +691,7 @@ void encode_compute(SDL_GPUCommandBuffer *cmd)
         }
         if ((i + 1) % max_dispatches == 0 && cmd != last)
         {
-            check_gpu(SDL_SubmitGPUCommandBuffer(cmd));
+            submit_tracked(cmd);
             ++g_submits;
             cmd = last;
         }
@@ -713,7 +713,7 @@ void submit()
         auto *cmd = SDL_AcquireGPUCommandBuffer(g_device);
         check_gpu(cmd != nullptr);
         encode_compute(cmd);
-        check_gpu(SDL_SubmitGPUCommandBuffer(cmd));
+        submit_tracked(cmd);
     }
 }
 
@@ -881,7 +881,7 @@ void encode_blit(SDL_GPUCommandBuffer *cmd, SDL_GPUGraphicsPipeline *pipeline,
 bool present_sdl(const DisplaySource &src)
 {
 #ifdef __EMSCRIPTEN__
-    reap_present_fences();
+    reap_submission_fences();
 #endif
     if ((SDL_GetWindowFlags(g_window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN)) ||
         static_cast<Uint64>(src.width) * src.height * g_scale * g_scale > g_copy_words + 2 * g_field_words)
@@ -924,7 +924,7 @@ bool present_sdl(const DisplaySource &src)
             // A non-null texture must always be submitted, never cancelled.
             flush_all();
             encode_compute(cmd);
-            submit_present(cmd);
+            submit_tracked(cmd);
             flush();
             g_have_previous = false;
             return true;
@@ -937,7 +937,7 @@ bool present_sdl(const DisplaySource &src)
         check_gpu(SDL_CancelGPUCommandBuffer(cmd));
 #ifdef __EMSCRIPTEN__
         ++g_backpressure_waits;
-        wait_for_present_capacity();
+        wait_for_submission_capacity();
 
         cmd = SDL_AcquireGPUCommandBuffer(g_device);
         check_gpu(cmd != nullptr);
@@ -962,7 +962,7 @@ bool present_sdl(const DisplaySource &src)
                 // A non-null swapchain texture must be submitted, never cancelled.
                 flush_all();
                 encode_compute(cmd);
-                submit_present(cmd);
+                submit_tracked(cmd);
                 flush();
             }
             else
@@ -982,7 +982,7 @@ bool present_sdl(const DisplaySource &src)
 
     encode_blit(cmd, g_blit, texture, width, height, src);
     const Uint64 submit_start = host_start();
-    submit_present(cmd);
+    submit_tracked(cmd);
     g_present_time.record(submit_start);
     ++g_presented_frames;
     return true;
