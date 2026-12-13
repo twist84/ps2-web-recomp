@@ -514,22 +514,27 @@ static int run_tests(int argc)
             return 1;
         }
         std::fprintf(stderr, "SDL_GPU browser presenting at %dx%d\n", actual_w, actual_h);
+        // Submit well beyond the WebGPU backend's in-flight frame limit
+        // without manually waiting between frames. The presentation path must
+        // apply back-pressure itself rather than silently dropping frames or
+        // building an unbounded queue of compute-only submissions.
+        gpu::wait_idle();
         const auto before = gpu::test_presented_frames();
-        for (int attempt = 0; attempt < 60 && gpu::test_presented_frames() < before + 8; ++attempt)
+        for (unsigned frame = 0; frame < 64; ++frame)
         {
+            SDL_PumpEvents();
             if (!gpu::present({0, 1, 0, 0, 0, 13, 9, false}))
             {
+                std::fprintf(stderr, "SDL_GPU browser presentation failed at stress frame %u: %s\n",
+                             frame, SDL_GetError());
                 return 1;
             }
-            std::fprintf(stderr, "SDL_GPU browser present returned; submissions=%llu\n",
-                         static_cast<unsigned long long>(gpu::test_presented_frames() - before));
-            gpu::wait_idle();
-            std::fprintf(stderr, "SDL_GPU browser present fence completed\n");
-            SDL_Delay(16);
         }
-        if (gpu::test_presented_frames() < before + 8)
+        gpu::wait_idle();
+        if (gpu::test_presented_frames() != before + 64)
         {
-            std::fprintf(stderr, "SDL_GPU browser retirement stress did not submit eight frames\n");
+            std::fprintf(stderr, "SDL_GPU browser back-pressure stress submitted %llu of 64 frames\n",
+                         static_cast<unsigned long long>(gpu::test_presented_frames() - before));
             return 1;
         }
     }
