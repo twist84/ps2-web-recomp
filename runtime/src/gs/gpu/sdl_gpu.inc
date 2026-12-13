@@ -867,9 +867,9 @@ bool present_sdl(const DisplaySource &src)
     }
     if (!texture || !width || !height)
     {
-        ++g_skipped_frames;
         if (texture)
         {
+            ++g_skipped_frames;
             // No render target, but preserve guest compute and avoid an empty submit.
             // A non-null texture must always be submitted, never cancelled.
             flush_all();
@@ -900,11 +900,26 @@ bool present_sdl(const DisplaySource &src)
             if (!retry_acquired)
             {
                 ++g_acquire_failures;
-                std::fprintf(stderr, "[gpu] SDL swapchain acquisition failed after back-pressure wait: %s\n",
+                std::fprintf(stderr, "[gpu] SDL swapchain acquisition failed after back-pressure wait: %s\\n",
                              SDL_GetError());
             }
-            check_gpu(SDL_CancelGPUCommandBuffer(cmd));
-            flush();
+            else
+            {
+                ++g_skipped_frames;
+            }
+            if (texture)
+            {
+                // A non-null swapchain texture must be submitted, never cancelled.
+                flush_all();
+                encode_compute(cmd);
+                check_gpu(SDL_SubmitGPUCommandBuffer(cmd));
+                flush();
+            }
+            else
+            {
+                check_gpu(SDL_CancelGPUCommandBuffer(cmd));
+                flush();
+            }
             g_have_previous = false;
             return retry_acquired;
         }
