@@ -933,47 +933,63 @@ bool present_sdl(const DisplaySource &src)
         }
 
         // SDL's WebGPU driver returns success with a null texture when its
-        // maximum number of frames are in flight. Treat that as back-pressure:
-        // retire the oldest presented frame, then retry this frame. Flushing
-        // here without waiting only adds more work to the saturated queue.
+        // two-command-buffer in-flight limit is reached. Ordinary compute and
+        // upload submissions count toward that limit too, so one fence wait
+        // may not be enough. Retire submissions in order and retry this frame
+        // until the driver can provide a swapchain texture.
         check_gpu(SDL_CancelGPUCommandBuffer(cmd));
 #ifdef __EMSCRIPTEN__
-        ++g_backpressure_waits;
-        wait_for_submission_capacity();
-
-        cmd = SDL_AcquireGPUCommandBuffer(g_device);
-        check_gpu(cmd != nullptr);
-        texture = nullptr;
-        width = 0;
-        height = 0;
-        const bool retry_acquired = SDL_AcquireGPUSwapchainTexture(cmd, g_window, &texture, &width, &height);
-        if (!retry_acquired || !texture || !width || !height)
+        for (;;)
         {
+            ++g_backpressure_waits;
+            wait_for_submission_capacity();
+
+            cmd = SDL_AcquireGPUCommandBuffer(g_device);
+            check_gpu(cmd != nullptr);
+            texture = nullptr;
+            width = 0;
+            height = 0;
+            const bool retry_acquired = SDL_AcquireGPUSwapchainTexture(cmd, g_window, &texture, &width, &height);
             if (!retry_acquired)
             {
                 ++g_acquire_failures;
-                std::fprintf(stderr, "[gpu] SDL swapchain acquisition failed after back-pressure wait: %s\n",
+                std::fprintf(stderr, "[gpu] SDL swapchain acquisition failed after back-pressure wait: %s\\n",
                              SDL_GetError());
+                if (texture)
+                {
+                    // A non-null swapchain texture must be submitted, never cancelled.
+                    ++g_skipped_frames;
+                    flush_all();
+                    encode_compute(cmd);
+                    submit_tracked(cmd);
+                    flush();
+                }
+                else
+                {
+                    check_gpu(SDL_CancelGPUCommandBuffer(cmd));
+                    flush();
+                }
+                g_have_previous = false;
+                return false;
             }
-            else
+            if (texture && width && height)
             {
-                ++g_skipped_frames;
+                break;
             }
             if (texture)
             {
                 // A non-null swapchain texture must be submitted, never cancelled.
+                ++g_skipped_frames;
                 flush_all();
                 encode_compute(cmd);
                 submit_tracked(cmd);
                 flush();
+                g_have_previous = false;
+                return true;
             }
-            else
-            {
-                check_gpu(SDL_CancelGPUCommandBuffer(cmd));
-                flush();
-            }
-            g_have_previous = false;
-            return retry_acquired;
+            // A successful acquisition with no texture is back-pressure.
+            // Cancel the empty command buffer and keep waiting for capacity.
+            check_gpu(SDL_CancelGPUCommandBuffer(cmd));
         }
 #else
         flush();
