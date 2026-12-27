@@ -37,7 +37,7 @@ inline void add(const fs::path& folder, std::uint64_t seconds, std::int64_t now)
     // A full disk or a crash must not cost the time so far.
     auto unfinished = file(folder);
     unfinished += ".tmp";
-    std::ofstream output(unfinished, std::ios::trunc);
+    std::ofstream output(unfinished, std::ios::binary);
     output << record.m_seconds << ' ' << record.m_last << '\n';
     output.close();
     std::error_code ec;
