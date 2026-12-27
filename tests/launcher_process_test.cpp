@@ -2,6 +2,7 @@
 // Runs itself as the command, because no other program is the same everywhere.
 #include "launcher_process.hpp"
 #include "path_text.hpp"
+#include "process_tree.hpp"
 
 #include <SDL3/SDL.h>
 
@@ -32,6 +33,27 @@ int child(int argc, char** argv)
     if (mode == "--many")
     {
         for (int i = 0; i < 50000; ++i) { std::printf("line %d\n", i); }
+        return 0;
+    }
+    if (mode == "--tree" || mode == "--stubborn-tree")
+    {
+        // Like ps2ctl, which waits for a build tool. That one leaves a file if it lives on.
+        const c_process_tree tree;
+        const char* arguments[] = {argv[0], mode == "--tree" ? "--late" : "--stubborn-late", argv[2], nullptr};
+        SDL_Process* late = SDL_CreateProcess(arguments, false);
+        int code = 0;
+        SDL_WaitProcess(late, true, &code);
+        return code;
+    }
+    if (mode == "--late" || mode == "--stubborn-late")
+    {
+#ifndef _WIN32
+        if (mode == "--stubborn-late") { std::signal(SIGTERM, SIG_IGN); }
+#endif
+        std::printf("waiting\n");
+        std::fflush(stdout);
+        std::this_thread::sleep_for(std::chrono::seconds(4));
+        std::ofstream(argv[2]) << "late";
         return 0;
     }
 #ifndef _WIN32
@@ -115,6 +137,26 @@ int main(int argc, char** argv)
         assert(wait(process, text).m_stopped);
         assert(std::chrono::steady_clock::now() - asked < std::chrono::seconds(10));
     }
+
+    // What the command started ends with it.
+    const auto trace = fs::absolute("launcher-process-test.late");
+    fs::remove(trace);
+    const auto began = std::chrono::steady_clock::now();
+    for (const char* mode : {"--tree", "--stubborn-tree"})
+    {
+        text.clear();
+        assert(process.start({self, mode, path_text(trace)}, {}, log, wake).empty());
+        for (int i = 0; i < 1000 && text.empty(); ++i)
+        {
+            text = process.take();
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        assert(text == "waiting\n");
+        process.stop();
+        assert(wait(process, text).m_stopped);
+    }
+    std::this_thread::sleep_until(began + std::chrono::seconds(8));
+    assert(!fs::exists(trace));
 
     assert(!process.start({self + "-missing"}, {}, log, wake).empty() || wait(process, text).m_exit_code != 0);
     assert(!process.start({}, {}, log, wake).empty());

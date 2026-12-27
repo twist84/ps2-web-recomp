@@ -206,7 +206,8 @@ bool is_plain_image(const std::filesystem::path& path)
     return input && start != k_sync;
 }
 
-void make_iso(const std::filesystem::path& source, const std::filesystem::path& destination)
+void make_iso(const std::filesystem::path& source, const std::filesystem::path& destination,
+              const std::function<void(int)>& progress)
 {
     std::filesystem::path data_path = source;
     if (ascii_upper(source.extension().string()) == ".CUE")
@@ -256,20 +257,38 @@ void make_iso(const std::filesystem::path& source, const std::filesystem::path& 
 
     const bool raw = first_size == static_cast<std::streamsize>(first.size()) &&
         std::equal(k_sync.begin(), k_sync.end(), first.begin());
+    const auto length = std::filesystem::file_size(data_path);
+    int shown = -1;
+    const auto report = [&](std::uint64_t copied)
+    {
+        const int percent = length ? static_cast<int>(copied * 100 / length) : 100;
+        if (progress && percent != shown) progress(shown = percent);
+    };
     if (!raw)
     {
-        output << input.rdbuf();
-        if (!output) throw std::runtime_error("disc image copy failed");
+        std::vector<char> buffer(1u << 20);
+        std::uint64_t copied = 0;
+        while (input)
+        {
+            input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+            output.write(buffer.data(), input.gcount());
+            if (!output) throw std::runtime_error("disc image copy failed");
+            report(copied += static_cast<std::uint64_t>(input.gcount()));
+        }
+        if (!input.eof() || copied != length) throw std::runtime_error("disc image copy failed");
         return;
     }
-    if (std::filesystem::file_size(data_path) % k_raw_sector_size != 0)
+    if (length % k_raw_sector_size != 0)
         std::cerr << "Leaving out the partial final sector of " << data_path.string() << ".\n";
     const std::size_t data_offset = first[15] == 1 ? 16 : 24;
     std::array<char, k_raw_sector_size> sector{};
+    std::uint64_t copied = 0;
     while (input.read(sector.data(), sector.size()))
     {
+        copied += k_raw_sector_size;
         output.write(sector.data() + data_offset, k_sector_size);
         if (!output) throw std::runtime_error("raw disc conversion write failed");
+        report(copied);
     }
     if (!input.eof()) throw std::runtime_error("raw disc conversion read failed");
 }

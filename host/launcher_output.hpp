@@ -15,7 +15,13 @@ public:
         std::lock_guard lock(m_mutex);
         for (char ch : bytes)
         {
-            if (ch == '\r' || ch == '\n')
+            if (ch == '\b')
+            {
+                // 7-Zip takes its progress back this way, with blanks in between.
+                if (m_line.find_first_not_of(' ') != std::string::npos) { m_ready += m_line + '\n'; }
+                m_line.clear();
+            }
+            else if (ch == '\r' || ch == '\n')
             {
                 if (ch != '\n' || !m_after_cr)
                 {
