@@ -1,6 +1,7 @@
 #include "window.hpp"
 
 #include "controls.hpp"
+#include "play_time.hpp"
 
 #include "ps2/state_request.hpp"
 #include "ps2/system.hpp"
@@ -34,6 +35,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -322,7 +324,27 @@ void poll_port(int port) {
     for (std::size_t i = 0; i < state.m_sticks.size(); ++i) ps2::set_pad_axis(static_cast<int>(i), state.m_sticks[i], port);
 }
 
+// Adds the time since the last call to the game's play time, once a minute and at the end.
+void count_play_time(bool ending)
+{
+    static Uint64 last = SDL_GetTicks();
+    static Uint64 played = 0;
+    // The first write is what the launcher calls last played.
+    static Uint64 due = 0;
+    const auto& folder = g_window_options.m_game.m_folder;
+    if (folder.empty()) { return; }
+    const Uint64 now = SDL_GetTicks();
+    // A longer gap means that the computer slept.
+    if (!g_paused) { played += std::min<Uint64>(now - last, 5000); }
+    last = now;
+    if (now < due && !ending) { return; }
+    play_time::add(folder, played / 1000, std::time(nullptr));
+    played %= 1000;
+    due = now + 60000;
+}
+
 void poll() {
+    count_play_time(false);
     bool refresh_pads = false;
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
@@ -728,6 +750,7 @@ int run_window(const std::function<int()> &emulate) {
     if (!threads) {
         ps2::g_options.on_vblank = on_vblank;
         const int result = emulate();
+        count_play_time(true);
         close_window();
         return result;
     }
@@ -763,6 +786,7 @@ int run_window(const std::function<int()> &emulate) {
         }
     }
     emulation.join();
+    count_play_time(true);
     close_window();
     std::fflush(nullptr);
     std::_Exit(result);

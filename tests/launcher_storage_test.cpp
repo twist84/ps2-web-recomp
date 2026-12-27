@@ -1,5 +1,6 @@
 #undef NDEBUG
 #include "../host/game_move.hpp"
+#include "../host/play_time.hpp"
 
 #include <cassert>
 #include <chrono>
@@ -122,5 +123,15 @@ int main()
         fs::remove_all(other);
     }
 #endif
+
+    // Play time adds up, and a damaged file starts over.
+    const auto played = [&] { return play_time::read(base); };
+    assert(played().m_seconds == 0 && played().m_last == 0);
+    play_time::add(base, 90, 1000);
+    play_time::add(base, 30, 2000);
+    assert(played().m_seconds == 120 && played().m_last == 2000);
+    assert(read(play_time::file(base)) == "120 2000\n" && !fs::exists(base / "play-time.txt.tmp"));
+    write(play_time::file(base), "120");
+    assert(played().m_seconds == 0 && played().m_last == 0);
     fs::remove_all(base);
 }

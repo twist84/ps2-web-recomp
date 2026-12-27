@@ -134,6 +134,12 @@ On Windows, build it in the developer prompt described above and start it with `
 
 **Library** opens your existing profiles and remembers your last selection. Double-click a game or select **Play**. Native launches pick up newly recorded VU1 programs. The library counts recordings on disk and generated programs separately because the compiler also discovers jump targets. Use **Rebuild** after changing runtime sources.
 
+The library also shows how long you have played each game and when you last did. The native player keeps both in `games/<name>/play-time.txt`, however it was started, and leaves out the time a game is paused. Earlier play and the browser page are not counted.
+
+To give a game a cover, drop a PNG, JPEG or BMP picture on the window while the game is selected, or use **Choose cover** in its menu. The launcher keeps a copy as `games/<name>/cover.png` and never looks for covers online. A disc image dropped on the window opens **Add game** with it filled in, and a PNACH file opens **Patches**.
+
+A gamepad works too: the D-pad or left stick moves, the A or cross button chooses, B or circle goes back, Y or triangle opens the selected game's menu, and the shoulder buttons change pages. The launcher lets go of gamepads while a native game runs and while another window has the focus.
+
 Right-click a game or press **Shift+F10** for launch, patch, graphics, controls, rebuild and folder actions.
 
 - **Rename** (F2) changes the CLI ID, game folder, matching memory card and `generated/<id>` folder together. Use letters, digits, underscores and hyphens. Build caches stay under their original names.
@@ -145,7 +151,7 @@ Select a game and open **Options** to choose internal resolution (1x, 2x or 3x),
 
 Until the first save, the launcher reads `PS2_SCALE`, `PS2_TEXTURE_UPSCALE`, `PS2_SPRITE_CLAMP`, `PS2_EDGE_AA` and `PS2_NO_DEINTERLACE` from its environment. Saved settings live in `games/<name>/launcher-graphics.txt` and take precedence for native launches from the GUI. Changing them requires no rebuild or PNACH edits.
 
-**Controls** shows the key and the gamepad input of every PS2 button and stick direction. Click one and press the new key or button, or right-click it to clear it. An input that another control already uses changes places with the old one. **Applies to** chooses between one set for all games and one for the selected game; saving for all games also removes the selected game's own set. **Stick deadzone** ignores small stick movements, which stops a worn stick from drifting. Changes apply on the next native launch. The browser page keeps its own fixed keys.
+**Controls** shows the key and the gamepad input of every PS2 button and stick direction. Click one and press the new key or button, or right-click it or press **Delete** to clear it. An input that another control already uses changes places with the old one. **Applies to** chooses between one set for all games and one for the selected game; saving for all games also removes the selected game's own set. **Stick deadzone** ignores small stick movements, which stops a worn stick from drifting. Changes apply on the next native launch. The browser page keeps its own fixed keys.
 
 For first-time setup on Windows, choose **Setup**, browse to `clang-cl.exe`, and select **Set up native**. Elsewhere this is optional. Then choose **Add game**, pick a disc image, adjust the suggested profile name if needed, and optionally select a PNACH file. **Import and play** builds the native version and starts it on success.
 
