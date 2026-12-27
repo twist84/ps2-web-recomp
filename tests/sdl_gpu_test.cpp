@@ -315,7 +315,8 @@ static int run_tests(int argc)
                     expected |= corner ? vram[0] : color;
                     if (pass == 2)
                     {
-                        expected = std::getenv("PS2_NO_DEINTERLACE") ? 0xff224466u :
+                        const char* no_blend = std::getenv("PS2_NO_DEINTERLACE");
+                        expected = no_blend && std::strcmp(no_blend, "0") != 0 ? 0xff224466u :
                                    (corner ? 0xff1a3c5eu : 0xff2b4d6fu);
                     }
                 }

@@ -141,9 +141,9 @@ Right-click a game or press **Shift+F10** for launch, patch, graphics, controls,
 - **Back up game** (`ps2ctl backup <id>`) creates a verified, timestamped ZIP in `backups/`. It includes `games/<id>/` (including the imported ISO and saves) and `generated/<id>/` when present. Builds are excluded. Install 7-Zip on PATH or use zip and unzip. Allow space for a full disc image.
 - **Delete game** permanently removes the game data, including moved files, saves, generated code and per-game native and browser builds after confirmation. Backups and shared tools remain. The CLI equivalent requires `ps2ctl delete <id> --yes`. Close any other processes using the game first.
 
-Select a game and open **Options** to choose internal resolution (1x, 2x or 3x), Scale2x texture upscaling, sprite UV clamping and whether the game pauses while another window has the focus. **Save and play** launches immediately. **Save** applies the choices on the next native launch. **Defaults** selects 1x with everything else off. Save to keep those defaults.
+Select a game and open **Options** to choose internal resolution (1x, 2x or 3x), Scale2x texture upscaling, edge smoothing, deinterlacing, the aspect ratio, sprite UV clamping, whether games start in fullscreen and whether they pause while another window has the focus. The automatic aspect ratio is that of the applied patch, or 4:3. The others override it, and wide ones stretch the picture of a game that does not draw for them. **Save and play** launches immediately. **Save** applies the choices on the next native launch. **Defaults** selects 1x, automatic and deinterlacing, with everything else off. Save to keep those defaults.
 
-Until the first save, the launcher reads `PS2_SCALE`, `PS2_TEXTURE_UPSCALE` and `PS2_SPRITE_CLAMP` from its environment. Saved settings live in `games/<name>/launcher-graphics.txt` and take precedence for native launches from the GUI. Changing them requires no rebuild or PNACH edits.
+Until the first save, the launcher reads `PS2_SCALE`, `PS2_TEXTURE_UPSCALE`, `PS2_SPRITE_CLAMP`, `PS2_EDGE_AA` and `PS2_NO_DEINTERLACE` from its environment. Saved settings live in `games/<name>/launcher-graphics.txt` and take precedence for native launches from the GUI. Changing them requires no rebuild or PNACH edits.
 
 **Controls** shows the key and the gamepad input of every PS2 button and stick direction. Click one and press the new key or button, or right-click it to clear it. An input that another control already uses changes places with the old one. **Applies to** chooses between one set for all games and one for the selected game; saving for all games also removes the selected game's own set. **Stick deadzone** ignores small stick movements, which stops a worn stick from drifting. Changes apply on the next native launch. The browser page keeps its own fixed keys.
 
@@ -395,7 +395,7 @@ handles input, audio, saves, fullscreen and multiplayer, and queues physical
 pixel-size changes for the render loop. SDL_GPU attempts direct presentation in Firefox by default; legacy WebGPU
 keeps its Firefox copy policy unless `?direct` is given. Direct presentation enables the shared
 video effects. Native direct presentation also supports edge antialiasing via
-`PS2_EDGE_AA=1` at launch. The browser menu exposes internal resolution,
+`PS2_EDGE_AA=1` at launch, and `PS2_NO_DEINTERLACE=1` turns off field blending. The browser menu exposes internal resolution,
 Scale2x texture upscaling, sprite UV clamp, and interlaced field blending;
 these startup-only options reload the page, while Smooth edges is applied
 live. `?copy` forces the existing 2D fallback and `?nosurface` retains
