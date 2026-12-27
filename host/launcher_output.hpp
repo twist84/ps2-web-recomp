@@ -5,7 +5,8 @@
 #include <string_view>
 
 // One producer (pipe reader), one consumer (window thread). Keep raw bytes
-// together until a line is complete, including UTF-8 split across reads.
+// together until a line is complete, including UTF-8 split across reads. Every
+// kind of line ending comes out as \n.
 class c_launcher_output
 {
 public:
@@ -19,7 +20,7 @@ public:
                 if (ch != '\n' || !m_after_cr)
                 {
                     m_ready += m_line;
-                    m_ready += "\r\n";
+                    m_ready += '\n';
                     m_line.clear();
                 }
                 m_after_cr = ch == '\r';

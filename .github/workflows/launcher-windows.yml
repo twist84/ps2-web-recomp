@@ -1,4 +1,4 @@
-name: Windows launcher
+name: Launcher
 on:
   pull_request:
     paths:
@@ -7,7 +7,7 @@ on:
       - 'host/**'
       - 'runtime/src/gs/gs.cpp'
       - 'runtime/include/ps2/state.hpp'
-      - 'tests/launcher_output_test.cpp'
+      - 'tests/launcher_*'
       - '.github/workflows/launcher-windows.yml'
   workflow_dispatch:
 
@@ -37,6 +37,47 @@ jobs:
           if errorlevel 1 exit /b 1
           cmake -S . -B build/windows -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=cl -DPS2_BUILD_TESTS=ON -DPS2_SDL_GPU=OFF -DPS2_NATIVE_WGPU=OFF
           if errorlevel 1 exit /b 1
-          cmake --build build/windows --config Release --target ps2launcher launcher_output_test -- -k 0
-      - name: Check launcher output handling
-        run: ctest --test-dir build/windows -C Release -R '^launcher_output$' --no-tests=error --output-on-failure
+          cmake --build build/windows --config Release --target ps2launcher launcher_output_test launcher_storage_test launcher_process_test -- -k 0
+      - name: Check output, processes and game folders
+        run: ctest --test-dir build/windows -C Release -R '^launcher_' --no-tests=error --output-on-failure
+      - name: Open the window
+        shell: bash
+        run: ./build/windows/ps2launcher.exe --screenshot launcher.bmp && test -s launcher.bmp
+      - uses: actions/upload-artifact@v4
+        with:
+          name: launcher-windows
+          path: launcher.bmp
+
+  unix:
+    name: launcher (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install build dependencies
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update
+            sudo apt-get install -y g++-14 ninja-build libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev libxrender-dev libwayland-dev libxkbcommon-dev libegl-dev libgl-dev libdbus-1-dev zlib1g-dev xvfb xauth
+            echo "CXX=g++-14" >> "$GITHUB_ENV"
+          else
+            command -v ninja || brew install ninja
+          fi
+      - name: Build the launcher
+        run: |
+          cmake -S . -B build/workbench -G Ninja -DCMAKE_BUILD_TYPE=Release -DPS2_BUILD_TESTS=ON -DPS2_SDL_GPU=OFF -DPS2_NATIVE_WGPU=OFF
+          cmake --build build/workbench --target ps2launcher launcher_output_test launcher_storage_test launcher_process_test -- -k 0
+      - name: Check output, processes and game folders
+        run: ctest --test-dir build/workbench -R '^launcher_' --no-tests=error --output-on-failure
+      - name: Open the window
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then run="xvfb-run -a"; fi
+          $run build/workbench/ps2launcher --screenshot launcher.bmp && test -s launcher.bmp
+      - uses: actions/upload-artifact@v4
+        with:
+          name: launcher-${{ matrix.os }}
+          path: launcher.bmp
