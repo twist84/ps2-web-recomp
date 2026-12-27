@@ -1131,8 +1131,7 @@ void queue_scanout(const DisplaySource &src)
     const bool paired = static_cast<std::uint64_t>(src.width) * src.height * g_scale * g_scale <= g_field_words;
     const std::uint32_t current = paired ? field_base(g_field) : 0;
     const std::uint32_t previous = paired ? field_base(g_field + 1) : 0;
-    static const bool weave_off = std::getenv("PS2_NO_DEINTERLACE") != nullptr;
-    const bool blend = paired && src.halved && g_have_previous && g_last_width == src.width && g_last_height == src.height && !weave_off;
+    const bool blend = paired && src.halved && g_have_previous && g_last_width == src.width && g_last_height == src.height && deinterlacing();
     const std::uint32_t param = push_params({src.fbp, src.fbw, src.psm, src.dbx, src.dby, src.width, src.height, src.halved ? 1u : 0u, current});
     g_commands.push_back({kDisplay, (src.width * g_scale + 7) / 8, (src.height * g_scale + 7) / 8, param});
     g_blit_values.width = src.width * g_scale;

@@ -377,6 +377,12 @@ void load_clut(std::uint64_t tex0) {
 
 }
 
+bool deinterlacing()
+{
+    static const bool on = environment_value("PS2_NO_DEINTERLACE").value_or("0") == "0";
+    return on;
+}
+
 std::uint8_t *memory() { return g_memory; }
 
 void swizzle_tables(std::vector<std::uint32_t> &out) {
@@ -1289,8 +1295,7 @@ bool copy_frame(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uin
         previous = rgba;
         return true;
     }
-    static const bool weave_off = environment_value("PS2_NO_DEINTERLACE").has_value();
-    const bool blend = (r.smode2 & 3u) == 3u && !weave_off;
+    const bool blend = (r.smode2 & 3u) == 3u && deinterlacing();
     for (std::size_t i = 0; i < rgba.size(); ++i) {
         const std::uint32_t c = rgba[i];
         if (blend) rgba[i] = (c & previous[i]) + (((c ^ previous[i]) & 0xFEFEFEFEu) >> 1);

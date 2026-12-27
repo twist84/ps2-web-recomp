@@ -56,7 +56,9 @@ constexpr Uint64 k_output_interval = 40;
 // How far a stick or trigger goes to be chosen, and to count as let go of.
 constexpr int k_axis_pushed = 20000, k_axis_released = 10000;
 
-constexpr std::array k_graphics_names{"PS2_SCALE", "PS2_TEXTURE_UPSCALE", "PS2_SPRITE_CLAMP"};
+constexpr std::array k_graphics_names{"PS2_SCALE", "PS2_TEXTURE_UPSCALE", "PS2_SPRITE_CLAMP", "PS2_EDGE_AA", "PS2_NO_DEINTERLACE"};
+// The first follows the game's patch, which ps2ctl knows.
+constexpr std::array k_aspects{"Automatic", "4:3", "16:9", "21:9", "32:9"};
 
 using e_control = controls::e_control;
 constexpr std::array<std::array<e_control, 8>, 3> k_control_columns{{
@@ -77,6 +79,11 @@ struct s_graphics
     int m_clamp = 0;
     // Pause the game while another window has the focus.
     int m_pause = 0;
+    // One of k_aspects
+    int m_aspect = 0;
+    int m_smooth = 0;
+    int m_deinterlace = 1;
+    int m_fullscreen = 0;
 };
 
 // What a native dialog returned. m_game is the game it was opened for.
@@ -565,23 +572,35 @@ s_graphics c_launcher::read_graphics(const std::string& game) const
 {
     s_graphics result;
     std::ifstream input(graphics_path(game));
-    if (!(input >> result.m_scale >> result.m_upscale >> result.m_clamp))
+    // Files from before an option end early.
+    const auto next = [&input](int fallback, int most)
     {
-        // Use the command prompt's settings until the first explicit save.
-        const auto inherited = [](const char* name, int fallback)
-        {
-            const char* value = SDL_getenv(name);
-            return value && value[0] && !value[1] ? value[0] - '0' : fallback;
-        };
-        result = {inherited(k_graphics_names[0], 1), inherited(k_graphics_names[1], 0),
-                  inherited(k_graphics_names[2], 0), 0};
+        int value = 0;
+        return input >> value && value >= 0 && value <= most ? value : fallback;
+    };
+    if (input)
+    {
+        result.m_scale = std::max(1, next(1, 3));
+        result.m_upscale = next(0, 2) == 2 ? 2 : 0;
+        result.m_clamp = next(0, 1);
+        result.m_pause = next(0, 1);
+        result.m_aspect = next(0, static_cast<int>(k_aspects.size()) - 1);
+        result.m_smooth = next(0, 1);
+        result.m_deinterlace = next(1, 1);
+        result.m_fullscreen = next(0, 1);
+        return result;
     }
-    // Files from before this option end here.
-    else if (!(input >> result.m_pause)) { result.m_pause = 0; }
-    if (result.m_scale < 1 || result.m_scale > 3) { result.m_scale = 1; }
-    result.m_upscale = result.m_upscale == 2 ? 2 : 0;
-    result.m_clamp = result.m_clamp == 1 ? 1 : 0;
-    result.m_pause = result.m_pause == 1 ? 1 : 0;
+    // Use the command prompt's settings until the first explicit save.
+    const auto inherited = [](const char* name, int fallback)
+    {
+        const char* value = SDL_getenv(name);
+        return value && value[0] && !value[1] ? value[0] - '0' : fallback;
+    };
+    result.m_scale = std::clamp(inherited(k_graphics_names[0], 1), 1, 3);
+    result.m_upscale = inherited(k_graphics_names[1], 0) == 2 ? 2 : 0;
+    result.m_clamp = inherited(k_graphics_names[2], 0) == 1 ? 1 : 0;
+    result.m_smooth = inherited(k_graphics_names[3], 0) ? 1 : 0;
+    result.m_deinterlace = inherited(k_graphics_names[4], 0) ? 0 : 1;
     return result;
 }
 
@@ -592,7 +611,8 @@ bool c_launcher::save_graphics()
     temporary += ".tmp";
     std::ofstream output(temporary);
     output << m_graphics.m_scale << ' ' << m_graphics.m_upscale << ' ' << m_graphics.m_clamp << ' ' << m_graphics.m_pause
-           << '\n';
+           << ' ' << m_graphics.m_aspect << ' ' << m_graphics.m_smooth << ' ' << m_graphics.m_deinterlace << ' '
+           << m_graphics.m_fullscreen << '\n';
     output.close();
     if (!output.good()) { return false; }
     std::error_code ec;
@@ -723,12 +743,18 @@ void c_launcher::start(const strings& args)
     if (command == "run" && args.size() > 1)
     {
         const auto config = read_graphics(args[1]);
-        const int values[] = {config.m_scale, config.m_upscale, config.m_clamp};
+        const int values[] = {config.m_scale, config.m_upscale, config.m_clamp, config.m_smooth, config.m_deinterlace ? 0 : 1};
         for (std::size_t i = 0; i < k_graphics_names.size(); ++i)
         {
             environment.emplace_back(k_graphics_names[i], std::to_string(values[i]));
         }
         if (config.m_pause) { line.emplace_back("--pause-unfocused"); }
+        // This one comes after the patch's, which ps2ctl puts first.
+        if (config.m_aspect) { line.insert(line.end(), {"--aspect", k_aspects[static_cast<std::size_t>(config.m_aspect)]}); }
+        if (config.m_fullscreen && std::find(args.begin(), args.end(), "--fullscreen") == args.end())
+        {
+            line.emplace_back("--fullscreen");
+        }
     }
     std::error_code ec;
     fs::create_directories(m_preferences, ec);
@@ -1408,28 +1434,35 @@ void c_launcher::draw_add_game()
 void c_launcher::draw_graphics()
 {
     label("Options    /    " + m_selected, 26, 78, right() - 26, 46, k_title, k_ink);
-    label("Internal resolution", 27, 131, 204, 30, k_normal, k_ink);
-    label("Texture upscaling", 27, 171, 204, 30, k_normal, k_ink);
-    label("Sprite UV clamp", 27, 211, 204, 30, k_normal, k_ink);
-    label("Pause when unfocused", 27, 251, 204, 30, k_normal, k_ink);
-    const float w = right() - 480;
-    label("Higher scales use more GPU memory.", 480, 131, w, 30, k_normal, k_muted);
-    label("Scale2x smooths edges on eligible textures.", 480, 171, w, 30, k_normal, k_muted);
-    label("Limits texture bleed at sprite edges.", 480, 211, w, 30, k_normal, k_muted);
-    label("Holds the game while you use another window.", 480, 251, w, 30, k_normal, k_muted);
-    label("Applies on the next native launch. No rebuild required. In the game, F1 lists the keys.", 27, 291, 880, 28,
-          k_normal, k_muted);
     int scale = m_graphics.m_scale - 1, upscale = m_graphics.m_upscale / 2;
-    const auto on_off = [](int i) { return std::string(i ? "On" : "Off"); };
-    combo("##scale", scale, 3, [](int i) { return std::string(i == 0 ? "1x (Native)" : i == 1 ? "2x" : "3x"); }, 240, 132, 215);
-    combo("##upscale", upscale, 2, [](int i) { return std::string(i ? "2x (Scale2x)" : "Off"); }, 240, 172, 215);
-    combo("##clamp", m_graphics.m_clamp, 2, on_off, 240, 212, 215);
-    combo("##pause", m_graphics.m_pause, 2, on_off, 240, 252, 215);
+    const std::function<std::string(int)> on_off = [](int i) { return std::string(i ? "On" : "Off"); };
+    // Two columns of four, each option with a line about it below
+    const auto option = [this](int place, const char* id, const char* name, const char* about, int& choice, int count,
+                               const std::function<std::string(int)>& text)
+    {
+        const float x = place < 4 ? 27.0f : 484.0f, y = 124 + static_cast<float>(place % 4) * 52;
+        label(name, x, y, 176, 28, k_normal, k_ink);
+        combo(id, choice, count, text, x + 180, y, 215, !busy());
+        label(about, x, y + 28, 430, 18, k_small, k_muted);
+    };
+    option(0, "##scale", "Internal resolution", "Higher scales use more GPU memory.", scale, 3,
+           [](int i) { return std::string(i == 0 ? "1x (Native)" : i == 1 ? "2x" : "3x"); });
+    option(1, "##upscale", "Texture upscaling", "Scale2x smooths edges on eligible textures.", upscale, 2,
+           [](int i) { return std::string(i ? "2x (Scale2x)" : "Off"); });
+    option(2, "##smooth", "Edge smoothing", "Softens jagged edges in the finished picture.", m_graphics.m_smooth, 2, on_off);
+    option(3, "##deinterlace", "Deinterlacing", "Blends the two fields of interlaced games, which stops them shaking.",
+           m_graphics.m_deinterlace, 2, on_off);
+    option(4, "##aspect", "Aspect ratio", "Automatic follows the game's patch, or is 4:3 without one.", m_graphics.m_aspect,
+           static_cast<int>(k_aspects.size()), [](int i) { return std::string(k_aspects[static_cast<std::size_t>(i)]); });
+    option(5, "##clamp", "Sprite UV clamp", "Limits texture bleed at sprite edges.", m_graphics.m_clamp, 2, on_off);
+    option(6, "##fullscreen", "Start in fullscreen", "F11 switches while you play, and F1 lists the keys.", m_graphics.m_fullscreen, 2, on_off);
+    option(7, "##pause", "Pause when unfocused", "Holds the game while you use another window.", m_graphics.m_pause, 2, on_off);
     m_graphics.m_scale = scale + 1;
     m_graphics.m_upscale = upscale * 2;
-    if (button("Defaults", 27, 327, 140, 46, false, !busy())) { m_graphics = {}; }
-    const bool save = button("Save", right() - 336, 327, 125, 46, false, !busy());
-    const bool save_and_play = button("Save and play", right() - 199, 327, 199, 46, true, !busy());
+    if (button("Defaults", 27, 344, 140, 46, false, !busy())) { m_graphics = {}; }
+    label("Applies on the next native launch.", 187, 344, 370, 46, k_normal, k_muted);
+    const bool save = button("Save", right() - 336, 344, 125, 46, false, !busy());
+    const bool save_and_play = button("Save and play", right() - 199, 344, 199, 46, true, !busy());
     if (!save && !save_and_play) { return; }
     if (!save_graphics()) { return error("Could not save the options for " + m_selected); }
     report("Options saved for " + m_selected, false);
