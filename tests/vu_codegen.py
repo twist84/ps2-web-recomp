@@ -2,7 +2,7 @@
 """Exercise native and Wasm VU code generation without a game disc.
 
 Requires a C++20 compiler with std::format and Node with Wasm SIMD/tail calls.
-Run from any directory: python3 scripts/test_vu_codegen.py [c++ compiler]
+Run from any directory: python3 tests/vu_codegen.py [c++ compiler]
 """
 import pathlib
 import subprocess

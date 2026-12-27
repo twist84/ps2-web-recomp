@@ -15,6 +15,27 @@ Each script accepts `--recompiler /path/to/eerecomp` to check another build.
 The fallthrough test also uses `clang++` or `g++` from `PATH` to check that the
 generated C++ compiles.
 
+The VU recompiler has a similar test, which compiles its output natively and runs
+its WebAssembly in Node. It takes the compiler as an argument, `clang++` by default:
+
+```sh
+python3 tests/vu_codegen.py
+```
+
+## Workbench
+
+`workbench_test.py` runs `ps2ctl` on synthetic discs, executables and page builds.
+Porting happens in a temporary checkout (`PS2CTL_ROOT`) with stand-ins for CMake
+and the recompiler, so it checks which program is translated with which options,
+that a linked disc image is never written, and what the server answers, not the
+translation itself. With `PS2_BUILD_TESTS=ON`, CTest runs it as `workbench`.
+
+```sh
+cmake -S . -B build/workbench -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build/workbench --target ps2ctl
+python3 tests/workbench_test.py
+```
+
 ## SDL3 WebGPU qualification workflow
 
 The `SDL3 WebGPU qualification` workflow runs the Linux native tests against
@@ -44,21 +65,21 @@ PS2_PLAYWRIGHT_DIR=build/browser-test node tests/run_sdl_gpu_browser.mjs build/s
 ## Native backend selection
 
 Configure native SDL_GPU with `-DPS2_SDL_GPU=ON -DPS2_NATIVE_WGPU=OFF` and
-an SDL installation that includes WGSL support. This configuration needs no
+the SDL package from `cmake/setup_sdl_webgpu.cmake`, as the main README shows. This configuration needs no
 wgpu-native archive. Configure with both options OFF to verify the software-only
-build even when a wgpu-native archive is present. The normal porting workflow
+build even when a wgpu-native archive is present. `ps2ctl port`
 accepts `--gs-backend sdl|wgpu|software` and reconfigures an existing native
 build on a selection change.
 
 ## Browser SDL_GPU offscreen qualification
 
-With the wasm SDL installation described in the main README, configure a
+With the wasm SDL package described in the main README, configure a
 game-independent build and serve the generated test page:
 
 ```sh
 source tools/emsdk/emsdk_env.sh
 emcmake cmake -S . -B build/sdl-gpu-web-test -G Ninja \
-  -DPS2_SDL_GPU=ON -DPS2_BUILD_TESTS=ON -DSDL3_DIR=/path/to/wasm-sdl/lib/cmake/SDL3
+  -DPS2_SDL_GPU=ON -DPS2_BUILD_TESTS=ON -DSDL3_DIR="$(cat build/sdl3-web-dir.txt)"
 cmake --build build/sdl-gpu-web-test --target sdl_gpu_web_test
 ```
 
@@ -70,9 +91,10 @@ passed". This exercises the same synthetic compute and transfer fixtures as
 the native test, at the default 1× scale, without claiming the canvas.
 
 Build `sdl_gpu_web_present_test` in the same configuration and open its HTML
-page to exercise SDL's actual browser swapchain. It requires two successful
-present submissions (before and after a 320×240 to 480×270 resize), checks
-pixel dimensions and logs "SDL_GPU browser presentation and resize passed".
+page to exercise SDL's actual browser swapchain. Before and after a 320×240 to
+480×270 resize it submits 64 frames without waiting, the first time behind a
+queue already filled with compute work, and requires every frame to be shown
+after bounded waits and finished submissions to be released. It logs "SDL_GPU browser presentation and resize passed".
 This does not replace visual comparison of the full game shell, fullscreen,
 copy fallback, streaming and video effects.
 

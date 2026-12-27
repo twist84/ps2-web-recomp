@@ -55,7 +55,9 @@ struct s_host_metric
 
 bool g_host_profile = false;
 s_host_metric g_upload_time, g_readback_time, g_acquire_time, g_present_time;
-Uint64 g_presented_frames = 0, g_skipped_frames = 0, g_acquire_failures = 0;
+Uint64 g_presented_frames = 0, g_skipped_frames = 0, g_acquire_failures = 0, g_backpressure_waits = 0;
+Uint64 g_backpressure_idle_fallbacks = 0;
+std::deque<SDL_GPUFence *> g_submission_fences;
 bool g_coalesce_decodes = false;
 Uint64 g_compute_passes = 0, g_coalesced_dispatches = 0;
 Uint64 g_uniform_bytes = 0;
@@ -116,6 +118,11 @@ void discard_display_readbacks()
 void release_sdl_gpu()
 {
     discard_display_readbacks();
+    for (auto *fence : g_submission_fences)
+    {
+        SDL_ReleaseGPUFence(g_device, fence);
+    }
+    g_submission_fences.clear();
     release_readback(g_sync_readback);
     release_readback(g_vram_readback);
     if (g_upload_staging)
@@ -169,10 +176,11 @@ void release_sdl_gpu()
         std::fprintf(stderr, "[sdl-gpu] readbacks: %llu submissions, %llu fused with pending compute\n",
                      static_cast<unsigned long long>(g_readback_submits),
                      static_cast<unsigned long long>(g_fused_readbacks));
-        std::fprintf(stderr, "[sdl-gpu] presentation: %llu submitted, %llu skipped, %llu acquisition failures\n",
+        std::fprintf(stderr, "[sdl-gpu] presentation: %llu submitted, %llu skipped, %llu acquisition failures, %llu backpressure waits\n",
                      static_cast<unsigned long long>(g_presented_frames),
                      static_cast<unsigned long long>(g_skipped_frames),
-                     static_cast<unsigned long long>(g_acquire_failures));
+                     static_cast<unsigned long long>(g_acquire_failures),
+                     static_cast<unsigned long long>(g_backpressure_waits));
     }
     g_device = nullptr;
 }
@@ -185,6 +193,53 @@ void check_gpu(bool ok)
         std::fprintf(stderr, "[gpu] SDL_GPU command failed: %s\n", SDL_GetError());
         std::abort();
     }
+}
+
+#ifdef __EMSCRIPTEN__
+// The browser driver never blocks on acquisition, so every submission without
+// a fence owner of its own is tracked here to wait for the oldest one.
+void reap_submission_fences()
+{
+    while (!g_submission_fences.empty() && SDL_QueryGPUFence(g_device, g_submission_fences.front()))
+    {
+        SDL_ReleaseGPUFence(g_device, g_submission_fences.front());
+        g_submission_fences.pop_front();
+    }
+}
+
+void wait_for_submission_capacity()
+{
+    reap_submission_fences();
+    if (g_submission_fences.empty())
+    {
+        // Readbacks use their own lifetime fences and are not in this FIFO.
+        ++g_backpressure_idle_fallbacks;
+        check_gpu(SDL_WaitForGPUIdle(g_device));
+        return;
+    }
+
+    // GPU submissions are ordered. Retiring the oldest tracked submission
+    // also retires earlier work, freeing one in-flight slot without draining
+    // newer submissions.
+    auto *fence = g_submission_fences.front();
+    check_gpu(SDL_WaitForGPUFences(g_device, true, &fence, 1));
+    SDL_ReleaseGPUFence(g_device, fence);
+    g_submission_fences.pop_front();
+    reap_submission_fences();
+}
+#endif
+
+void submit_tracked(SDL_GPUCommandBuffer *cmd)
+{
+#ifdef __EMSCRIPTEN__
+    // Reap here as well as on waits: copy mode submits without ever presenting.
+    reap_submission_fences();
+    auto *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+    check_gpu(fence != nullptr);
+    g_submission_fences.push_back(fence);
+#else
+    check_gpu(SDL_SubmitGPUCommandBuffer(cmd));
+#endif
 }
 
 SDL_GPUBuffer *make_buffer(Uint32 bytes, bool writable = false, SDL_GPUBufferUsageFlags extra = 0)
@@ -321,7 +376,7 @@ void write_buffer(SDL_GPUBuffer *buffer, Uint32 offset, const void *src, Uint32 
     auto *cmd = SDL_AcquireGPUCommandBuffer(g_device);
     check_gpu(cmd != nullptr);
     encode_uploads(cmd, &upload, 1);
-    check_gpu(SDL_SubmitGPUCommandBuffer(cmd));
+    submit_tracked(cmd);
 }
 
 void start_readbacks(s_readback &request, SDL_GPUCommandBuffer *cmd,
@@ -477,8 +532,16 @@ bool init_sdl_gpu(Mode mode)
 {
     if (!(SDL_WasInit(SDL_INIT_VIDEO) & SDL_INIT_VIDEO) && !SDL_InitSubSystem(SDL_INIT_VIDEO))
     {
-        std::fprintf(stderr, "[gpu] SDL video initialization failed: %s\n", SDL_GetError());
-        return false;
+        // Headless runs own no window, so a machine without a display can still
+        // compute on its GPU. SDL never selects the dummy driver by itself.
+        const std::string error = SDL_GetError();
+        if (SDL_GetHint(SDL_HINT_VIDEO_DRIVER) || !SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy") ||
+            !SDL_InitSubSystem(SDL_INIT_VIDEO))
+        {
+            std::fprintf(stderr, "[gpu] SDL video initialization failed: %s\n", error.c_str());
+            return false;
+        }
+        std::fprintf(stderr, "[gpu] No display (%s), using SDL's dummy video driver\n", error.c_str());
     }
     const char *uniform_batch = std::getenv("PS2_SDL_GPU_BATCH_UNIFORMS");
     SDL_SetHint("PS2_SDL_GPU_BATCH_UNIFORMS", uniform_batch ? uniform_batch : "1");
@@ -643,7 +706,7 @@ void encode_compute(SDL_GPUCommandBuffer *cmd)
         }
         if ((i + 1) % max_dispatches == 0 && cmd != last)
         {
-            check_gpu(SDL_SubmitGPUCommandBuffer(cmd));
+            submit_tracked(cmd);
             ++g_submits;
             cmd = last;
         }
@@ -665,7 +728,7 @@ void submit()
         auto *cmd = SDL_AcquireGPUCommandBuffer(g_device);
         check_gpu(cmd != nullptr);
         encode_compute(cmd);
-        check_gpu(SDL_SubmitGPUCommandBuffer(cmd));
+        submit_tracked(cmd);
     }
 }
 
@@ -841,28 +904,44 @@ bool present_sdl(const DisplaySource &src)
         return true;
     }
 
-    auto *cmd = SDL_AcquireGPUCommandBuffer(g_device);
-    check_gpu(cmd != nullptr);
+    SDL_GPUCommandBuffer *cmd = nullptr;
     SDL_GPUTexture *texture = nullptr;
     Uint32 width = 0, height = 0;
-    const Uint64 acquire_start = host_start();
-    // Keep the driver's bounded in-flight queue even in immediate mode.
-    // The emulation thread already paces audio/system time independently.
-#ifdef __EMSCRIPTEN__
-    // Avoid a blocking acquire on a hidden/throttled browser tab.
-    const bool acquired = SDL_AcquireGPUSwapchainTexture(cmd, g_window, &texture, &width, &height);
-#else
-    const bool acquired = SDL_WaitAndAcquireGPUSwapchainTexture(cmd, g_window, &texture, &width, &height);
-#endif
-    g_acquire_time.record(acquire_start);
-    if (!acquired)
+    for (;;)
     {
-        ++g_acquire_failures;
-        std::fprintf(stderr, "[gpu] SDL swapchain acquisition failed: %s\n", SDL_GetError());
-        SDL_CancelGPUCommandBuffer(cmd);
-        flush();
-        g_have_previous = false;
-        return false;
+        cmd = SDL_AcquireGPUCommandBuffer(g_device);
+        check_gpu(cmd != nullptr);
+        const Uint64 acquire_start = host_start();
+        // Keep the driver's bounded in-flight queue even in immediate mode.
+        // The emulation thread already paces audio/system time independently.
+#ifdef __EMSCRIPTEN__
+        const bool acquired = SDL_AcquireGPUSwapchainTexture(cmd, g_window, &texture, &width, &height);
+#else
+        const bool acquired = SDL_WaitAndAcquireGPUSwapchainTexture(cmd, g_window, &texture, &width, &height);
+#endif
+        g_acquire_time.record(acquire_start);
+        if (!acquired)
+        {
+            ++g_acquire_failures;
+            std::fprintf(stderr, "[gpu] SDL swapchain acquisition failed: %s\n", SDL_GetError());
+            SDL_CancelGPUCommandBuffer(cmd);
+            flush();
+            g_have_previous = false;
+            return false;
+        }
+#ifdef __EMSCRIPTEN__
+        if (!texture)
+        {
+            // The driver reports its in-flight limit as success with no texture.
+            // Uploads and compute count toward it, so one wait may not be enough.
+            // Skipping the frame instead would let the queue grow without bound.
+            check_gpu(SDL_CancelGPUCommandBuffer(cmd));
+            ++g_backpressure_waits;
+            wait_for_submission_capacity();
+            continue;
+        }
+#endif
+        break;
     }
     if (!texture || !width || !height)
     {
@@ -873,7 +952,7 @@ bool present_sdl(const DisplaySource &src)
         {
             flush_all();
             encode_compute(cmd);
-            check_gpu(SDL_SubmitGPUCommandBuffer(cmd));
+            submit_tracked(cmd);
         }
         else
         {
@@ -886,7 +965,7 @@ bool present_sdl(const DisplaySource &src)
 
     encode_blit(cmd, g_blit, texture, width, height, src);
     const Uint64 submit_start = host_start();
-    check_gpu(SDL_SubmitGPUCommandBuffer(cmd));
+    submit_tracked(cmd);
     g_present_time.record(submit_start);
     ++g_presented_frames;
     return true;
