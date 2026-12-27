@@ -3,7 +3,15 @@
 #include "../runtime/src/iop/sio2.hpp"
 
 #include <SDL3/SDL.h>
+#include <chrono>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <thread>
+
+namespace fs = std::filesystem;
 
 // Poll the emulated digital controller, not merely SDL's open handle.
 static bool check_cross_button(int port, bool pressed)
@@ -24,10 +32,117 @@ static bool check_cross_button(int port, bool pressed)
            ((buttons & 0x40u) == 0u) == pressed;
 }
 
+static bool write(const fs::path& path, const std::string& text)
+{
+    return static_cast<bool>(std::ofstream(path, std::ios::binary) << text);
+}
+
+static std::string read(const fs::path& path)
+{
+    std::ifstream input(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+}
+
+// Quick saves only load into a build with the same code and patches.
+static bool check_game_folder(const fs::path& folder)
+{
+    const auto disc = (folder / "disc.iso").string(), code = (folder / "code.elf").string();
+    std::vector<ps2::Patch> patches{{1, 4, 0x100000u, 1u}};
+    if (!write(code, "one")) { return false; }
+    if (!player::find_game((folder / "other.iso").string(), code, patches).m_folder.empty()) { return false; }
+    const auto game = player::find_game(disc, code, patches);
+    if (game.m_folder != folder || game.m_name != folder.filename().string() || player::save_problem(game).empty()) { return false; }
+    if (!write(player::unfinished_save(game), "state") || !player::keep_save(game) || !player::save_problem(game).empty() ||
+        !read(player::quick_save(game)).starts_with("state") || fs::exists(player::unfinished_save(game)))
+    {
+        return false;
+    }
+    patches[0].value = 2;
+    if (player::save_problem(player::find_game(disc, code, patches)).empty()) { return false; }
+    patches[0].value = 1;
+    if (!player::save_problem(player::find_game(disc, code, patches)).empty() || !write(code, "two") ||
+        player::save_problem(player::find_game(disc, code, patches)).empty() || !write(player::quick_save(game), "cut") ||
+        player::save_problem(game).empty())
+    {
+        return false;
+    }
+    if (player::read_volume(game) != 100) { return false; }
+    player::write_volume(game, 30);
+    if (player::read_volume(game) != 30) { return false; }
+    std::vector<std::uint32_t> pixels(640 * 448, 0xff0000ffu);
+    const auto first = player::write_screenshot(game, pixels, 640, 448, 4.0f / 3.0f);
+    const auto second = player::write_screenshot(game, pixels, 512, 448, 4.0f / 3.0f);
+    if (first.empty() || second.empty() || first == second || !fs::file_size(folder / "screenshots" / first)) { return false; }
+#if SDL_VERSION_ATLEAST(3, 4, 0)
+    SDL_Surface* wide = SDL_LoadPNG((folder / "screenshots" / first).string().c_str());
+    SDL_Surface* narrow = SDL_LoadPNG((folder / "screenshots" / second).string().c_str());
+    Uint8 red = 0, green = 0;
+    const bool ok = wide && narrow && wide->w == 640 && wide->h == 480 && narrow->w == 597 && narrow->h == 448 &&
+                    SDL_ReadSurfacePixel(wide, 320, 240, &red, &green, nullptr, nullptr) && red == 255 && green == 0;
+    SDL_DestroySurface(wide);
+    SDL_DestroySurface(narrow);
+    if (!ok) { return false; }
+#endif
+    const auto overlay = player::draw_overlay("Paused\nI");
+    return overlay.width > 40 && overlay.width <= 48 && overlay.height > 10 && overlay.height <= 18 &&
+           player::draw_overlay("").height == 0;
+}
+
+static void press(SDL_Keycode key)
+{
+    SDL_Event event{};
+    event.type = SDL_EVENT_KEY_DOWN;
+    event.key.key = key;
+    event.key.down = true;
+    SDL_PushEvent(&event);
+}
+
+// How long one emulated frame takes while something else happens after 200 ms.
+static Uint64 frame_time(const std::function<void()>& later)
+{
+    std::thread other([&later]
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        later();
+    });
+    const Uint64 start = SDL_GetTicks();
+    ps2::g_options.on_vblank();
+    const Uint64 end = SDL_GetTicks();
+    other.join();
+    return end - start;
+}
+
+static bool check_hotkeys(const fs::path& folder)
+{
+    press(SDLK_MINUS);
+    ps2::g_options.on_vblank();
+    if (read(folder / "volume.txt") != "20\n") { return false; }
+    press(SDLK_P);
+    if (frame_time([] { press(SDLK_P); }) < 190) { return false; }
+    // Closing the window must not wait for the game to go on.
+    press(SDLK_P);
+    const auto closed = frame_time([]
+    {
+        SDL_Event event{};
+        event.type = SDL_EVENT_QUIT;
+        SDL_PushEvent(&event);
+    });
+    return closed >= 190 && ps2::halted();
+}
+
 int main()
 {
-    if (!open_window(false)) { return 1; }
-    const int result = run_window([] {
+    std::error_code ec;
+    const fs::path folder = fs::temp_directory_path() / ("ps2-window-test-" + std::to_string(SDL_GetPerformanceCounter()));
+    if (!fs::create_directories(folder)) { return 1; }
+    if (!check_game_folder(folder))
+    {
+        std::fprintf(stderr, "Game folder check failed\n");
+        fs::remove_all(folder, ec);
+        return 1;
+    }
+    if (!open_window({false, false, {folder, "test", 0}})) { return 1; }
+    const int result = run_window([&folder] {
         int count = 0;
         SDL_Window **windows = SDL_GetWindows(&count);
         SDL_Renderer *renderer = count == 1 ? SDL_GetRenderer(windows[0]) : nullptr;
@@ -103,7 +218,13 @@ int main()
         SDL_DetachVirtualJoystick(spare);
         if (second) { SDL_DetachVirtualJoystick(second); }
         ps2::g_options.on_vblank();
+        if (!check_hotkeys(folder))
+        {
+            std::fprintf(stderr, "Hotkey check failed\n");
+            return 1;
+        }
         return 0;
     });
+    fs::remove_all(folder, ec);
     return result || SDL_WasInit(0) != 0;
 }

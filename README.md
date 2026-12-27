@@ -141,7 +141,7 @@ Right-click a game or press **Shift+F10** for launch, patch, graphics, rebuild a
 - **Back up game** (`ps2ctl backup <id>`) creates a verified, timestamped ZIP in `backups/`. It includes `games/<id>/` (including the imported ISO and saves) and `generated/<id>/` when present. Builds are excluded. Install 7-Zip on PATH or use zip and unzip. Allow space for a full disc image.
 - **Delete game** permanently removes the game data, including moved files, saves, generated code and per-game native and browser builds after confirmation. Backups and shared tools remain. The CLI equivalent requires `ps2ctl delete <id> --yes`. Close any other processes using the game first.
 
-Select a game and open **Options** to choose internal resolution (1x, 2x or 3x), Scale2x texture upscaling and sprite UV clamping. **Save and play** launches immediately. **Save** applies the choices on the next native launch. **Defaults** selects 1x with both enhancements off. Save to keep those defaults.
+Select a game and open **Options** to choose internal resolution (1x, 2x or 3x), Scale2x texture upscaling, sprite UV clamping and whether the game pauses while another window has the focus. **Save and play** launches immediately. **Save** applies the choices on the next native launch. **Defaults** selects 1x with everything else off. Save to keep those defaults.
 
 Until the first save, the launcher reads `PS2_SCALE`, `PS2_TEXTURE_UPSCALE` and `PS2_SPRITE_CLAMP` from its environment. Saved settings live in `games/<name>/launcher-graphics.txt` and take precedence for native launches from the GUI. Changing them requires no rebuild or PNACH edits.
 
@@ -169,7 +169,23 @@ The memory card is `games/mygame/mygame.ps2`. Options after the name go to the r
 build/native-mygame/ps2run games/mygame/disc/SLUS_123.45 --disc games/mygame/disc.iso --window --memcard mygame.ps2
 ```
 
-`--fullscreen` starts in fullscreen and F11 switches back and forth. `--widescreen` is the 16:9 setting, `--aspect 4:3|16:9|21:9|32:9` selects native presentation shape (ultrawide still needs game-specific projection patches), and `--patches games/mygame/patches.txt` writes the patches `ps2ctl port` collected, which `ps2ctl run` passes on its own. `PS2_SCALE=2` or `3` raises the internal resolution. As in the browser, the emulation, vector unit 1 and the GS each run on their own thread, which takes God of War II from 43 to 60 frames per second at the native resolution on the test laptop; `PS2_ONE_THREAD=1` puts everything back on one thread. The memory card file uses the same layout as the page's exported cards. On a Steam Deck the runner can be added to Steam as a non-Steam game, though nobody has tried it on one yet.
+These keys work while a native game runs, and F1 lists them on the screen:
+
+| Key | What it does |
+| --- | --- |
+| F1 | shows or hides the list of keys |
+| F3 | shows the frame rate and load in the title bar |
+| F5, F9 | quick save and quick load |
+| F11 | fullscreen |
+| F12 | screenshot |
+| P or Pause | pauses and resumes |
+| Tab | fast-forward while held, without sound |
+| - and + | volume, kept for the next time |
+| M | mute |
+
+The quick save is `games/mygame/quicksave.state`, one per game, and screenshots go to `games/mygame/screenshots`. A quick save only loads into the game with the executable and patches it was made with; after applying or disabling patches the runner refuses it. The memory card is not part of it, so loading does not undo a save made in the game. `--pause-unfocused` pauses while another window has the focus. Quick saves, screenshots and the kept volume need the game's folder, which the runner knows from `--disc`.
+
+`--fullscreen` starts in fullscreen. `--widescreen` is the 16:9 setting, `--aspect 4:3|16:9|21:9|32:9` selects native presentation shape (ultrawide still needs game-specific projection patches), and `--patches games/mygame/patches.txt` writes the patches `ps2ctl port` collected, which `ps2ctl run` passes on its own. `PS2_SCALE=2` or `3` raises the internal resolution. As in the browser, the emulation, vector unit 1 and the GS each run on their own thread, which takes God of War II from 43 to 60 frames per second at the native resolution on the test laptop; `PS2_ONE_THREAD=1` puts everything back on one thread. The memory card file uses the same layout as the page's exported cards. On a Steam Deck the runner can be added to Steam as a non-Steam game, though nobody has tried it on one yet.
 
 ### GS backends
 

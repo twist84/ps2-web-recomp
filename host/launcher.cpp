@@ -63,6 +63,8 @@ struct s_graphics
     int m_scale = 1;
     int m_upscale = 0;
     int m_clamp = 0;
+    // Pause the game while another window has the focus.
+    int m_pause = 0;
 };
 
 // What a native dialog returned. m_game is the game it was opened for.
@@ -524,11 +526,14 @@ s_graphics c_launcher::read_graphics(const std::string& game) const
             return value && value[0] && !value[1] ? value[0] - '0' : fallback;
         };
         result = {inherited(k_graphics_names[0], 1), inherited(k_graphics_names[1], 0),
-                  inherited(k_graphics_names[2], 0)};
+                  inherited(k_graphics_names[2], 0), 0};
     }
+    // Files from before this option end here.
+    else if (!(input >> result.m_pause)) { result.m_pause = 0; }
     if (result.m_scale < 1 || result.m_scale > 3) { result.m_scale = 1; }
     result.m_upscale = result.m_upscale == 2 ? 2 : 0;
     result.m_clamp = result.m_clamp == 1 ? 1 : 0;
+    result.m_pause = result.m_pause == 1 ? 1 : 0;
     return result;
 }
 
@@ -538,7 +543,8 @@ bool c_launcher::save_graphics()
     auto temporary = path;
     temporary += ".tmp";
     std::ofstream output(temporary);
-    output << m_graphics.m_scale << ' ' << m_graphics.m_upscale << ' ' << m_graphics.m_clamp << '\n';
+    output << m_graphics.m_scale << ' ' << m_graphics.m_upscale << ' ' << m_graphics.m_clamp << ' ' << m_graphics.m_pause
+           << '\n';
     output.close();
     if (!output.good()) { return false; }
     std::error_code ec;
@@ -551,6 +557,8 @@ void c_launcher::start(const strings& args)
     if (busy() || args.empty()) { return; }
     const auto& command = args.front();
     std::vector<std::pair<std::string, std::string>> environment{{"PATH", m_search_path}};
+    strings line{path_text(m_tool)};
+    line.insert(line.end(), args.begin(), args.end());
     if (command == "run" && args.size() > 1)
     {
         const auto config = read_graphics(args[1]);
@@ -559,14 +567,13 @@ void c_launcher::start(const strings& args)
         {
             environment.emplace_back(k_graphics_names[i], std::to_string(values[i]));
         }
+        if (config.m_pause) { line.emplace_back("--pause-unfocused"); }
     }
     std::error_code ec;
     fs::create_directories(m_preferences, ec);
     // The command inherits the folder. A file dialog can have changed ours.
     fs::current_path(m_root, ec);
     m_log_path = m_preferences / ("launcher-" + command + ".log");
-    strings line{path_text(m_tool)};
-    line.insert(line.end(), args.begin(), args.end());
     if (const auto problem = m_process.start(line, environment, m_log_path, wake); !problem.empty())
     {
         return error(problem);
@@ -1237,27 +1244,32 @@ void c_launcher::draw_add_game()
 
 void c_launcher::draw_graphics()
 {
-    label("Graphics    /    " + m_selected, 26, 78, right() - 26, 46, k_title, k_ink);
-    label("Internal resolution", 27, 145, 204, 30, k_normal, k_ink);
-    label("Texture upscaling", 27, 199, 204, 30, k_normal, k_ink);
-    label("Sprite UV clamp", 27, 253, 204, 30, k_normal, k_ink);
+    label("Options    /    " + m_selected, 26, 78, right() - 26, 46, k_title, k_ink);
+    label("Internal resolution", 27, 131, 204, 30, k_normal, k_ink);
+    label("Texture upscaling", 27, 171, 204, 30, k_normal, k_ink);
+    label("Sprite UV clamp", 27, 211, 204, 30, k_normal, k_ink);
+    label("Pause when unfocused", 27, 251, 204, 30, k_normal, k_ink);
     const float w = right() - 480;
-    label("Higher scales use more GPU memory.", 480, 145, w, 30, k_normal, k_muted);
-    label("Scale2x smooths edges on eligible textures.", 480, 199, w, 30, k_normal, k_muted);
-    label("Limits texture bleed at sprite edges.", 480, 253, w, 30, k_normal, k_muted);
-    label("Applies on the next native launch. No rebuild required.", 27, 291, 880, 28, k_normal, k_muted);
+    label("Higher scales use more GPU memory.", 480, 131, w, 30, k_normal, k_muted);
+    label("Scale2x smooths edges on eligible textures.", 480, 171, w, 30, k_normal, k_muted);
+    label("Limits texture bleed at sprite edges.", 480, 211, w, 30, k_normal, k_muted);
+    label("Holds the game while you use another window.", 480, 251, w, 30, k_normal, k_muted);
+    label("Applies on the next native launch. No rebuild required. In the game, F1 lists the keys.", 27, 291, 880, 28,
+          k_normal, k_muted);
     int scale = m_graphics.m_scale - 1, upscale = m_graphics.m_upscale / 2;
-    combo("##scale", scale, 3, [](int i) { return std::string(i == 0 ? "1x (Native)" : i == 1 ? "2x" : "3x"); }, 240, 146, 215);
-    combo("##upscale", upscale, 2, [](int i) { return std::string(i ? "2x (Scale2x)" : "Off"); }, 240, 200, 215);
-    combo("##clamp", m_graphics.m_clamp, 2, [](int i) { return std::string(i ? "On" : "Off"); }, 240, 254, 215);
+    const auto on_off = [](int i) { return std::string(i ? "On" : "Off"); };
+    combo("##scale", scale, 3, [](int i) { return std::string(i == 0 ? "1x (Native)" : i == 1 ? "2x" : "3x"); }, 240, 132, 215);
+    combo("##upscale", upscale, 2, [](int i) { return std::string(i ? "2x (Scale2x)" : "Off"); }, 240, 172, 215);
+    combo("##clamp", m_graphics.m_clamp, 2, on_off, 240, 212, 215);
+    combo("##pause", m_graphics.m_pause, 2, on_off, 240, 252, 215);
     m_graphics.m_scale = scale + 1;
     m_graphics.m_upscale = upscale * 2;
     if (button("Defaults", 27, 327, 140, 46, false, !busy())) { m_graphics = {}; }
     const bool save = button("Save", right() - 336, 327, 125, 46, false, !busy());
     const bool save_and_play = button("Save and play", right() - 199, 327, 199, 46, true, !busy());
     if (!save && !save_and_play) { return; }
-    if (!save_graphics()) { return error("Could not save graphics options for " + m_selected); }
-    report("Graphics options saved for " + m_selected, false);
+    if (!save_graphics()) { return error("Could not save the options for " + m_selected); }
+    report("Options saved for " + m_selected, false);
     show(e_page::library, "Play");
     if (save_and_play) { play(false); }
 }
