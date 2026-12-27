@@ -3,6 +3,7 @@
 #include "code_windows.hpp"
 #include "core_elf.hpp"
 #include "patches.hpp"
+#include "process_tree.hpp"
 #include "regression.hpp"
 #include "web_server.hpp"
 
@@ -1484,7 +1485,7 @@ fs::path archived_disc_image(const fs::path& source, const fs::path& destination
 {
     // CMake unpacks both formats too, though not every compression method 7-Zip knows.
     const auto archiver = seven_zip();
-    const int result = archiver ? run_process({archiver->string(), "x", "-y", "-o" + destination.string(), source.string()}) :
+    const int result = archiver ? run_process({archiver->string(), "x", "-y", "-bsp1", "-o" + destination.string(), source.string()}) :
         run_process({"cmake", "-E", "chdir", destination.string(), "cmake", "-E", "tar", "xf", source.string()});
     if (result != 0)
         throw std::runtime_error(archiver ? "could not extract disc archive" :
@@ -1511,6 +1512,12 @@ fs::path archived_disc_image(const fs::path& source, const fs::path& destination
     return candidates.front();
 }
 
+// One line that rewrites itself, like 7-Zip's.
+void print_percent(int percent)
+{
+    std::cout << "\r  " << percent << '%' << (percent == 100 ? "\n" : "") << std::flush;
+}
+
 // Turns any supported source into an ISO. The image appears under its name only
 // once it is complete, and an earlier one is replaced rather than written into:
 // it can be a link to the user's own disc image.
@@ -1529,7 +1536,7 @@ void normalize_disc_source(const fs::path& source, const fs::path& iso, bool lin
         const c_temporary_directory temporary(iso.parent_path() / (".disc-archive-" + std::to_string(nonce)));
         const fs::path contained = archived_disc_image(source, temporary.path());
         if (ps2ctl::is_plain_image(contained)) fs::rename(contained, partial);
-        else ps2ctl::make_iso(contained, partial);
+        else ps2ctl::make_iso(contained, partial, print_percent);
     }
 #ifndef _WIN32
     else if (link && extension != ".cue" && ps2ctl::is_plain_image(source))
@@ -1540,7 +1547,7 @@ void normalize_disc_source(const fs::path& source, const fs::path& iso, bool lin
     else
     {
         static_cast<void>(link);
-        ps2ctl::make_iso(source, partial);
+        ps2ctl::make_iso(source, partial, print_percent);
     }
     fs::remove(iso);
     fs::rename(partial, iso);
@@ -1632,6 +1639,27 @@ bool extract_modules(ps2ctl::c_disc_image& image, const std::vector<ps2ctl::s_di
     return true;
 }
 
+// Says what an import that was cut short had not finished: "disc" while the
+// game's files still come from the disc image, "translation" while the translated
+// code may be a mix of old and new. The file is gone once both are complete.
+fs::path import_marker(const fs::path& game) { return game / "import-pending"; }
+
+std::string pending_import(const fs::path& game)
+{
+    std::ifstream input(import_marker(game));
+    std::string stage;
+    std::getline(input, stage);
+    return stage;
+}
+
+void mark_import(const fs::path& game, const char* stage)
+{
+    std::ofstream output(import_marker(game), std::ios::trunc);
+    output << stage << '\n';
+    output.close();
+    if (!output) throw std::runtime_error("cannot write " + import_marker(game).string());
+}
+
 int translate_game(const fs::path& elf, const fs::path& entries, const fs::path& generated,
                    const fs::path& modules, const std::vector<fs::path>& programs,
                    const fs::path& overlays = {}, const fs::path& templates = {})
@@ -1660,7 +1688,12 @@ int translate_game(const fs::path& elf, const fs::path& entries, const fs::path&
     }
     arguments.emplace_back("--out");
     arguments.push_back(generated.string());
-    return run_process(arguments);
+    const fs::path game = entries.parent_path();
+    std::cout << "Translating game code...\n" << std::flush;
+    mark_import(game, "translation");
+    const int result = run_process(arguments);
+    if (result == 0) fs::remove(import_marker(game));
+    return result;
 }
 
 void copy_snapshot(const fs::path& source, const fs::path& destination)
@@ -1707,8 +1740,11 @@ void compress_for_web(const fs::path& path)
     std::error_code ec;
     const auto packed_time = fs::last_write_time(packed, ec);
     if (!ec && packed_time >= fs::last_write_time(path)) return;
+    // Its age is all that is checked above, so an unfinished file must not have its name.
+    fs::path unfinished = packed;
+    unfinished += ".partial";
     std::ifstream input(path, std::ios::binary);
-    gzFile output = gzopen(packed.string().c_str(), "wb9");
+    gzFile output = gzopen(unfinished.string().c_str(), "wb9");
     bool good = input && output;
     std::vector<char> buffer(1u << 20);
     while (good && input)
@@ -1718,7 +1754,13 @@ void compress_for_web(const fs::path& path)
         good = !count || gzwrite(output, buffer.data(), count) == static_cast<int>(count);
     }
     if (output && gzclose(output) != Z_OK) good = false;
-    if (good && input.eof()) return;
+    input.close();
+    if (good)
+    {
+        fs::rename(unfinished, packed, ec);
+        if (!ec) return;
+    }
+    fs::remove(unfinished, ec);
     fs::remove(packed, ec);
     std::cerr << "Could not compress " << path.string() << "; the page still works, uncompressed.\n";
 #else
@@ -1844,9 +1886,20 @@ bool ensure_emsdk()
 #endif
     if (!fs::exists(manager))
     {
+        // Git refuses a folder with files in it, as a clone that was cut short would leave.
+        fs::path unfinished = emsdk;
+        unfinished += ".partial";
+        std::error_code ec;
+        fs::remove_all(unfinished, ec);
         fs::create_directories(emsdk.parent_path());
-        if (run_process({"git", "clone", "--depth", "1", "https://github.com/emscripten-core/emsdk.git", emsdk.string()}) != 0)
+        if (run_process({"git", "clone", "--depth", "1", "https://github.com/emscripten-core/emsdk.git", unfinished.string()}) != 0)
             return false;
+        fs::rename(unfinished, emsdk, ec);
+        if (ec)
+        {
+            std::cerr << "Cannot create " << emsdk.string() << ": " << ec.message() << '\n';
+            return false;
+        }
     }
     return run_process({manager.string(), "install", "6.0.11"}) == 0 &&
            run_process({manager.string(), "activate", "6.0.11"}) == 0;
@@ -2058,6 +2111,7 @@ int port_game(int argc, char** argv, bool cached_only = false)
         const std::string requested_source = source_fingerprint(source);
         std::error_code ec;
         const bool linked = fs::is_symlink(iso);
+        const bool unfinished = pending_import(game) == "disc";
         // The game's own copy named as the source.
         const bool own_copy = source.lexically_normal() == iso.lexically_normal() || (!linked && fs::equivalent(source, iso, ec));
         std::string saved_source;
@@ -2069,11 +2123,11 @@ int port_game(int argc, char** argv, bool cached_only = false)
         // the former scripts have no boot.txt, so their files are extracted again.
         const bool reuse_iso = fs::is_regular_file(iso) && fs::is_regular_file(system_cnf_path) &&
             (cached_only || own_copy || saved_source == requested_source ||
-             (saved_source.empty() && (!linked || fs::equivalent(source, iso, ec))));
+             (saved_source.empty() && !unfinished && (!linked || fs::equivalent(source, iso, ec))));
         bool reuse_disc = false;
         std::string boot_guest;
         fs::path elf;
-        if (reuse_iso && text_file_has_data(game / "boot.txt"))
+        if (reuse_iso && !unfinished && text_file_has_data(game / "boot.txt"))
         {
             try
             {
@@ -2103,6 +2157,11 @@ int port_game(int argc, char** argv, bool cached_only = false)
         {
             std::cout << "Importing disc image...\n" << std::flush;
             normalize_disc_source(source, iso, true);
+        }
+        if (!reuse_disc)
+        {
+            mark_import(game, "disc");
+            std::ofstream(cached_source_path, std::ios::trunc) << (own_copy || cached_only ? saved_source : requested_source) << '\n';
         }
         std::cout << "Reading ISO filesystem...\n" << std::flush;
         ps2ctl::c_disc_image image(iso);
@@ -2233,7 +2292,11 @@ int port_game(int argc, char** argv, bool cached_only = false)
                 for (const auto& module : fs::directory_iterator(modules))
                     has_cached_modules |= module.is_regular_file();
             }
-            if (!has_cached_modules) extract_modules(image, disc_files, modules);
+            if (!has_cached_modules)
+            {
+                mark_import(game, "disc");
+                extract_modules(image, disc_files, modules);
+            }
         }
         else
         {
@@ -2247,11 +2310,16 @@ int port_game(int argc, char** argv, bool cached_only = false)
                 lowercase(file.m_path) == lowercase(boot_guest)) continue;
             if (elf_text_lower.find(lowercase(filename)) == std::string::npos) continue;
             const fs::path program = disc_root / file.m_path;
-            if (!reuse_disc || !fs::is_regular_file(program)) image.extract(file, program);
+            if (!reuse_disc || !fs::is_regular_file(program))
+            {
+                mark_import(game, "disc");
+                image.extract(file, program);
+            }
             programs.push_back(program);
             std::cout << "Found secondary executable " << file.m_path << '\n';
         }
 
+        mark_import(game, "translation");
         std::cout << "Preparing " << name << " from " << source.filename().string() << '\n';
         std::cout << "Building recompiler tools...\n" << std::flush;
         if (build_tools() != 0) return 1;
@@ -2262,7 +2330,6 @@ int port_game(int argc, char** argv, bool cached_only = false)
             ps2ctl::capture_disc_overlays(elf, iso, overlays, windows_extra);
             ps2ctl::seed_overlay_functions(overlays, entries);
         }
-        std::cout << "Translating game code...\n" << std::flush;
         if (translate_game(elf, entries, generated, modules, programs, overlays, templates) != 0) return 1;
         std::cout << "Building native game...\n" << std::flush;
         if (build_native(name, generated, native) != 0) return 1;
@@ -2371,6 +2438,7 @@ int port_game(int argc, char** argv, bool cached_only = false)
                 for (const std::string& token : added) append << token << '\n';
                 append.close();
                 if (translate_game(elf, entries, generated, modules, programs, overlays, templates) != 0) return 1;
+                std::cout << "Building native game...\n" << std::flush;
                 if (build_native(name, generated, native) != 0) return 1;
             }
             fs::remove(start_state, ec);
@@ -2597,6 +2665,31 @@ bool native_runner_windowed(const fs::path& build)
            cache_text(build).find("PS2_SDL3_ENABLED:BOOL=ON") != std::string::npos;
 }
 
+// Playing or building a game whose import or patching was cut short completes
+// that first. A disc that was not read to the end has to be named again.
+int finish_import(const std::string& name)
+{
+    const fs::path game = g_root / "games" / name;
+    const std::string stage = pending_import(game);
+    if (stage.empty() && !fs::exists(game / "patch-pending")) return 0;
+    const bool patched = fs::exists(game / "patches.txt");
+    if (stage == "disc" || !fs::is_regular_file(game / "disc.iso") ||
+        (patched && !fs::is_regular_file(game / "patch-source.pnach")))
+    {
+        std::cerr << "The last import of " << name << " did not finish. Import its disc image again"
+                  << (patched ? " with its patches" : "") << ", or run: ps2ctl port " << name << " <disc-image>\n";
+        return 2;
+    }
+    std::cout << "The last import did not finish. Completing it first...\n" << std::flush;
+    const auto backend = native_backend(native_build_directory(name), {});
+    if (!backend) return 2;
+    std::vector<std::string> args{"ps2ctl", "port", name, (game / "disc.iso").string(), "--native-only", "--no-explore",
+                                  "--gs-backend", std::string(backend_name(*backend))};
+    std::vector<char*> raw;
+    for (auto& arg : args) raw.push_back(arg.data());
+    return port_game(static_cast<int>(raw.size()), raw.data());
+}
+
 bool native_runner_ready(const fs::path& build, e_backend backend)
 {
     if (!native_runner_windowed(build)) return false;
@@ -2648,14 +2741,15 @@ int run_command(int argc, char** argv)
         std::cerr << "Missing game executable. Run: ps2ctl port " << name << " <disc-image> --native-only\n";
         return 2;
     }
-    if (fs::exists(game / "patch-pending"))
+    const bool no_build = argc > 3 && std::string_view(argv[3]) == "--no-build";
+    if (no_build && fs::exists(game / "patch-pending"))
     {
-        std::cerr << "Patch rebuild incomplete. Reapply the selection or use ps2ctl patches " << name << " clear.\n";
+        std::cerr << "Patch rebuild incomplete. Leave out --no-build to complete it.\n";
         return 2;
     }
-    const bool no_build = argc > 3 && std::string_view(argv[3]) == "--no-build";
     if (!no_build)
     {
+        if (const int result = finish_import(name); result != 0) return result;
         const auto backend = native_backend(build, {});
         if (!backend) return 2;
         const bool ready = native_runner_ready(build, *backend);
@@ -2710,6 +2804,8 @@ int run_command(int argc, char** argv)
     }
     auto extra = tail_arguments(argc, argv, no_build ? 4 : 3);
     arguments.insert(arguments.end(), extra.begin(), extra.end());
+    // The launcher goes by this line: what follows is the game's, and no longer a build.
+    std::cout << "Starting " << name << "...\n" << std::flush;
     return run_process(arguments);
 }
 
@@ -3631,6 +3727,7 @@ int main_impl(int argc, char** argv)
             std::cerr << "Game profile or translated code is missing. Run: ps2ctl port " << name << " <disc-image>\n";
             return 2;
         }
+        if (const int result = finish_import(name); result != 0) return result;
         if (native) return build_native(name, generated, options);
         return build_browser(name, *elf, generated);
     }
@@ -3804,5 +3901,8 @@ int main(int argc, char** argv)
 #endif
     // Keep messages in order with the output of the programs started in between.
     std::cout << std::unitbuf;
+    // The launcher asks for this, to be able to cancel.
+    std::optional<c_process_tree> tree;
+    if (environment_value("PS2CTL_PROCESS_TREE")) tree.emplace();
     return main_impl(argc, argv);
 }

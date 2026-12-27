@@ -124,6 +124,22 @@ int main()
     }
 #endif
 
+    // Only what a cancelled command left behind goes.
+    for (const char* folder : {"games/a/.patch-work", "games/a/.disc-archive-12", "backups/a-20260131-235959.zip.partial",
+                               "backups/a-20260131-235959-1.zip.partial", "backups/a-b-20260131-235959.zip.partial"})
+    {
+        fs::create_directories(base / folder);
+        write(base / folder / "file", "x");
+    }
+    write(base / "games/a/disc.iso.partial", "x");
+    write(base / "games/a/disc.iso", "x");
+    write(base / "backups/a-20260131-235959.zip", "x");
+    assert(game_files::remove_unfinished(base, "a"));
+    assert(std::distance(fs::directory_iterator(base / "games/a"), {}) == 1 && fs::exists(base / "games/a/disc.iso"));
+    assert(std::distance(fs::directory_iterator(base / "backups"), {}) == 2 && fs::exists(base / "backups/a-20260131-235959.zip"));
+    assert(fs::exists(base / "backups/a-b-20260131-235959.zip.partial/file"));
+    assert(game_files::remove_unfinished(base, "missing"));
+
     // Play time adds up, and a damaged file starts over.
     const auto played = [&] { return play_time::read(base); };
     assert(played().m_seconds == 0 && played().m_last == 0);

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -60,6 +61,8 @@ private:
 
 // True for an image of 2048-byte sectors, which needs no conversion.
 bool is_plain_image(const std::filesystem::path& path);
-void make_iso(const std::filesystem::path& source, const std::filesystem::path& destination);
+// progress gets the percentage copied, whenever that changes.
+void make_iso(const std::filesystem::path& source, const std::filesystem::path& destination,
+              const std::function<void(int)>& progress = {});
 
 }

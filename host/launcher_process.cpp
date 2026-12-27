@@ -12,6 +12,9 @@
 #ifdef _WIN32
 #include <share.h>
 #include <windows.h>
+#else
+#include <signal.h>
+#include <unistd.h>
 #endif
 
 namespace
@@ -33,6 +36,41 @@ constexpr bool k_can_ask = false;
 #else
 constexpr bool k_can_ask = true;
 #endif
+
+// The group of programs the command made of itself and what it starts, or 0. On
+// Windows ending the command is enough (see c_process_tree).
+int own_group(SDL_Process* process)
+{
+#ifndef _WIN32
+    const auto id = static_cast<pid_t>(SDL_GetNumberProperty(SDL_GetProcessProperties(process), SDL_PROP_PROCESS_PID_NUMBER, 0));
+    if (id > 0 && getpgid(id) == id) { return id; }
+#endif
+    static_cast<void>(process);
+    return 0;
+}
+
+bool group_lives(int group)
+{
+#ifndef _WIN32
+    return group > 0 && kill(-group, 0) == 0;
+#else
+    static_cast<void>(group);
+    return false;
+#endif
+}
+
+void end(SDL_Process* process, int group, bool force)
+{
+#ifndef _WIN32
+    if (group > 0)
+    {
+        kill(-group, force ? SIGKILL : SIGTERM);
+        return;
+    }
+#endif
+    static_cast<void>(group);
+    SDL_KillProcess(process, force);
+}
 
 int exit_code(SDL_Process* process, int reported)
 {
@@ -124,6 +162,8 @@ void c_launcher_process::read(SDL_Process* process, std::FILE* log)
     bool open = output != nullptr;
     bool exited = false;
     bool killed = false;
+    bool forced = false;
+    int group = 0;
     Uint64 next_kill = 0;
     int reported = 1;
     for (;;)
@@ -141,7 +181,9 @@ void c_launcher_process::read(SDL_Process* process, std::FILE* log)
         }
         if (m_stop && !exited && SDL_GetTicks() >= next_kill)
         {
-            SDL_KillProcess(process, killed || !k_can_ask);
+            if (!killed) { group = own_group(process); }
+            forced = killed || !k_can_ask;
+            end(process, group, forced);
             killed = true;
             next_kill = SDL_GetTicks() + 2000;
         }
@@ -150,7 +192,8 @@ void c_launcher_process::read(SDL_Process* process, std::FILE* log)
         // there after the command ends without waiting for that program.
         if (exited) { break; }
         std::fflush(log);
-        exited = SDL_WaitProcess(process, false, &reported);
+        // A build tool takes a moment to clean up, and the next command may need its files.
+        exited = SDL_WaitProcess(process, false, &reported) && (forced || !group_lives(group));
         if (!exited) { SDL_Delay(12); }
     }
     m_result = {exit_code(process, reported), killed, std::fclose(log) == 0 && logged};

@@ -107,7 +107,7 @@ function(ps2_launcher_target target)
 endfunction()
 
 add_executable(ps2launcher WIN32 EXCLUDE_FROM_ALL
-    host/launcher.cpp host/launcher_image.cpp host/launcher_process.cpp host/controls.cpp host/patches.cpp)
+    host/launcher.cpp host/launcher_image.cpp host/launcher_notice.cpp host/launcher_process.cpp host/controls.cpp host/patches.cpp)
 ps2_launcher_target(ps2launcher)
 # For stb_image.h
 target_include_directories(ps2launcher SYSTEM PRIVATE "${PS2_LAUNCHER_WORK}/sdl-source/src/video")

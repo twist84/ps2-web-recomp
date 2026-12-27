@@ -40,6 +40,7 @@ public:
                       const std::vector<std::pair<std::string, std::string>>& environment,
                       const std::filesystem::path& log, std::function<void()> wake);
     bool running() const { return m_reader.joinable(); }
+    // Also ends what the command started, if it has a c_process_tree.
     void stop() { m_stop = true; }
     // Complete lines printed since the last call.
     std::string take() { return m_output.take(m_done); }

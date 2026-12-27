@@ -3,6 +3,8 @@
 #include <filesystem>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <vector>
 
 #ifdef _WIN32
@@ -99,6 +101,36 @@ inline void check_tree(const fs::path& path)
         if (entry.path() == path / "disc.iso" && !fs::is_directory(entry.path())) { continue; }
         require_plain(entry.path());
     }
+}
+
+// Removes the unfinished files that a cancelled ps2ctl left behind, some of them
+// as large as a disc. False if some are still in use.
+inline bool remove_unfinished(const fs::path& root, const std::string& id)
+{
+    std::vector<fs::path> found;
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(root / "games" / id, ec))
+    {
+        const auto name = entry.path().filename().string();
+        if (name == "disc.iso.partial" || name == ".patch-work" || name.starts_with(".disc-archive-")) { found.push_back(entry.path()); }
+    }
+    // <id>-20260131-235959.zip.partial, where another game's ID can begin with this one
+    for (const auto& entry : fs::directory_iterator(root / "backups", ec))
+    {
+        const auto name = entry.path().filename().string();
+        if (name.starts_with(id + "-") && name.ends_with(".zip.partial") &&
+            name.find_first_not_of("0123456789-", id.size() + 1) == name.size() - std::string_view(".zip.partial").size())
+        {
+            found.push_back(entry.path());
+        }
+    }
+    bool removed = true;
+    for (const auto& path : found)
+    {
+        fs::remove_all(path, ec);
+        removed = removed && !ec;
+    }
+    return removed;
 }
 
 inline void erase(const fs::path& root, const std::string& id)

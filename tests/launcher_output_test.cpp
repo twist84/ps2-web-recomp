@@ -15,6 +15,10 @@ int main()
     assert(output.take(false) == "next\nprogress\n");
     assert(output.take(true) == "working");
 
+    // What 7-Zip writes for "4%", "5% + disc.iso" and the end of its progress
+    output.append("  4%\b\b\b\b    \b\b\b\b  5% + disc.iso\b\b\b              \b\b\bDone\n");
+    assert(output.take(false) == "  4%\n  5% + disc.iso\nDone\n");
+
     const std::string text = "Game \xe6\x97\xa5\xe6\x9c\xac\r\n";
     for (size_t split = 0; split <= text.size(); ++split)
     {
