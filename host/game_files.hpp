@@ -103,6 +103,14 @@ inline void check_tree(const fs::path& path)
     }
 }
 
+// A file name to compare with plain ones. string() throws on Windows for names
+// that its code page cannot write.
+inline std::string plain_name(const fs::path& path)
+{
+    const auto name = path.filename().u8string();
+    return {name.begin(), name.end()};
+}
+
 // Removes the unfinished files that a cancelled ps2ctl left behind, some of them
 // as large as a disc. False if some are still in use.
 inline bool remove_unfinished(const fs::path& root, const std::string& id)
@@ -111,13 +119,13 @@ inline bool remove_unfinished(const fs::path& root, const std::string& id)
     std::error_code ec;
     for (const auto& entry : fs::directory_iterator(root / "games" / id, ec))
     {
-        const auto name = entry.path().filename().string();
+        const auto name = plain_name(entry.path());
         if (name == "disc.iso.partial" || name == ".patch-work" || name.starts_with(".disc-archive-")) { found.push_back(entry.path()); }
     }
     // <id>-20260131-235959.zip.partial, where another game's ID can begin with this one
     for (const auto& entry : fs::directory_iterator(root / "backups", ec))
     {
-        const auto name = entry.path().filename().string();
+        const auto name = plain_name(entry.path());
         if (name.starts_with(id + "-") && name.ends_with(".zip.partial") &&
             name.find_first_not_of("0123456789-", id.size() + 1) == name.size() - std::string_view(".zip.partial").size())
         {

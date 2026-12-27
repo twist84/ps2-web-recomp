@@ -3,7 +3,6 @@
 #include "code_windows.hpp"
 #include "core_elf.hpp"
 #include "patches.hpp"
-#include "process_tree.hpp"
 #include "regression.hpp"
 #include "web_server.hpp"
 
@@ -45,7 +44,9 @@
 #include <unistd.h>
 #endif
 
+// These use the Windows headers the way they are set up above.
 #include "game_files.hpp"
+#include "process_tree.hpp"
 
 namespace
 {

@@ -132,10 +132,11 @@ int main()
         write(base / folder / "file", "x");
     }
     write(base / "games/a/disc.iso.partial", "x");
+    write(base / "games/a" / fs::path(u8"\u65e5\u672c.txt"), "x");
     write(base / "games/a/disc.iso", "x");
     write(base / "backups/a-20260131-235959.zip", "x");
     assert(game_files::remove_unfinished(base, "a"));
-    assert(std::distance(fs::directory_iterator(base / "games/a"), {}) == 1 && fs::exists(base / "games/a/disc.iso"));
+    assert(std::distance(fs::directory_iterator(base / "games/a"), {}) == 2 && fs::exists(base / "games/a/disc.iso"));
     assert(std::distance(fs::directory_iterator(base / "backups"), {}) == 2 && fs::exists(base / "backups/a-20260131-235959.zip"));
     assert(fs::exists(base / "backups/a-b-20260131-235959.zip.partial/file"));
     assert(game_files::remove_unfinished(base, "missing"));
