@@ -4,7 +4,9 @@
 #include "game_files.hpp"
 #include "game_move.hpp"
 #include "launcher_image.hpp"
+#include "launcher_notice.hpp"
 #include "launcher_process.hpp"
+#include "launcher_progress.hpp"
 #include "patches.hpp"
 #include "path_text.hpp"
 #include "play_time.hpp"
@@ -57,6 +59,8 @@ constexpr float k_width = 940, k_height = 624, k_margin = 26;
 constexpr float k_normal = 16, k_title = 34, k_small = 14, k_mono = 14;
 constexpr std::size_t k_log_lines = 20000;
 constexpr Uint64 k_output_interval = 40;
+// What takes less than this many seconds is not worth a notice.
+constexpr double k_long_command = 10;
 // How far a stick or trigger goes to be chosen, and to count as let go of.
 constexpr int k_axis_pushed = 20000, k_axis_released = 10000;
 
@@ -128,6 +132,7 @@ struct s_dialog
     // Without one there is nothing to decide and only an OK button.
     std::string m_confirm;
     std::function<void()> m_action;
+    std::string m_dismiss = "Cancel";
 };
 
 // The input a control is about to be given.
@@ -226,6 +231,18 @@ std::string day_text(std::int64_t seconds)
     return std::to_string(date.day) + ' ' + months[static_cast<std::size_t>(std::clamp(date.month, 1, 12) - 1)] + ' ' + std::to_string(date.year);
 }
 
+double clock_now()
+{
+    return static_cast<double>(SDL_GetTicks()) / 1000;
+}
+
+std::string clock_text(double seconds)
+{
+    const auto total = static_cast<long>(seconds);
+    const auto two = [](long value) { return (value < 10 ? "0" : "") + std::to_string(value); };
+    return (total >= 3600 ? std::to_string(total / 3600) + ':' + two(total / 60 % 60) : std::to_string(total / 60)) + ':' + two(total % 60);
+}
+
 // Opens a file or folder with whatever the desktop uses for it.
 bool open_path(const fs::path& path)
 {
@@ -261,6 +278,12 @@ public:
     void scale_changed();
     // False, with an explanation on screen, while something would be lost.
     bool can_close();
+    // Whether the user chose to close it and the command in the way has ended.
+    bool closed() const { return m_closed; }
+    // Whether the command's progress is shown, with its clock and a way to cancel. A game that is played has none.
+    bool measured() const;
+    // The user is looking at the window.
+    void seen() { m_notice.clear(); }
     // Takes the key or gamepad input that the Controls page waits for.
     bool capture(const SDL_Event& event);
     // Holds the gamepads while they are of use here, and lets go of them for a game and for other windows.
@@ -317,6 +340,12 @@ private:
     SDL_Gamepad* first_pad() const { return m_pads.empty() ? nullptr : m_pads.front(); }
 
     void start(const strings& args);
+    void cancel();
+    void cancelled();
+    // Copies the progress to the taskbar.
+    void show_progress();
+    // Tells a user who is looking at another window how a long command ended.
+    void notify(const std::string& text, bool failed);
     void finish(const c_launcher_process::s_result& result);
     void append_log(const std::string& text);
     void clear_log(const std::string& text);
@@ -419,6 +448,17 @@ private:
     std::string m_command;
     std::string m_command_game;
     bool m_browser_setup = false;
+    c_launcher_progress m_progress;
+    c_launcher_notice m_notice;
+    bool m_cancelled = false;
+    // The game itself runs, after what had to be built for it.
+    bool m_playing = false;
+    // Close the window once the command has ended.
+    bool m_closing = false;
+    bool m_closed = false;
+    // What the taskbar shows
+    SDL_ProgressState m_bar_state = SDL_PROGRESS_STATE_NONE;
+    float m_bar_value = -1;
     strings m_next;
     std::future<std::string> m_transfer;
 
@@ -583,7 +623,7 @@ void c_launcher::error(const std::string& message)
 
 void c_launcher::explain(std::string title, std::string text)
 {
-    m_dialog = s_dialog{std::move(title), std::move(text), {}, {}};
+    m_dialog = s_dialog{std::move(title), std::move(text), {}, {}, {}};
 }
 
 void c_launcher::show(e_page page, const char* focus)
@@ -1005,6 +1045,8 @@ void c_launcher::start(const strings& args)
     if (busy() || args.empty()) { return; }
     const auto& command = args.front();
     std::vector<std::pair<std::string, std::string>> environment{{"PATH", m_search_path}};
+    // The server opens the user's browser, which must outlive it.
+    if (command != "serve") { environment.emplace_back("PS2CTL_PROCESS_TREE", "1"); }
     strings line{path_text(m_tool)};
     line.insert(line.end(), args.begin(), args.end());
     if (command == "run" && args.size() > 1)
@@ -1033,6 +1075,9 @@ void c_launcher::start(const strings& args)
         return error(problem);
     }
     m_command = command;
+    m_cancelled = false;
+    m_playing = false;
+    m_progress.start(clock_now());
     m_command_game = args.size() > 1 && !args[1].starts_with("--") ? args[1] : "";
     m_browser_setup = command == "setup" && std::find(args.begin(), args.end(), "--native-only") == args.end();
     clear_log("");
@@ -1062,21 +1107,72 @@ void c_launcher::update()
         results.swap(g_picked);
     }
     for (const auto& result : results) { picked(result); }
+    show_progress();
     if (moving() && m_transfer.wait_for(std::chrono::seconds(0)) == std::future_status::ready) { finish_move(); }
+}
+
+bool c_launcher::measured() const
+{
+    // Half a deletion helps nobody, so it cannot be cancelled either.
+    return m_process.running() && m_command != "serve" && m_command != "delete" &&
+        (m_command != "run" || (!m_playing && (m_progress.total() || !m_progress.stage().empty())));
+}
+
+void c_launcher::cancel()
+{
+    m_cancelled = true;
+    m_process.stop();
+}
+
+void c_launcher::cancelled()
+{
+    m_next.clear();
+    // Windows can take a moment to let go of an ended program's files.
+    for (int i = 0; !m_command_game.empty() && i < 20 && !game_files::remove_unfinished(m_root, m_command_game); ++i) { SDL_Delay(50); }
+    load_library();
+    if (m_page == e_page::patches && !m_selected.empty()) { show_patches(); }
+    report(m_command == "backup" ? "Backup cancelled" :
+           m_command == "setup" ? "Setup cancelled. Start it again to continue." :
+           m_command == "port" ? "Import cancelled. Import again to continue." :
+           "Build cancelled. The next one continues from here.", false);
+    m_closed = m_closing;
+}
+
+void c_launcher::show_progress()
+{
+    const auto state = !measured() ? SDL_PROGRESS_STATE_NONE :
+        m_progress.total() ? SDL_PROGRESS_STATE_NORMAL : SDL_PROGRESS_STATE_INDETERMINATE;
+    if (state != m_bar_state) { SDL_SetWindowProgressState(m_window, m_bar_state = state); }
+    const float value = std::floor(m_progress.fraction() * 100) / 100;
+    if (state == SDL_PROGRESS_STATE_NORMAL && value != m_bar_value) { SDL_SetWindowProgressValue(m_window, m_bar_value = value); }
+}
+
+void c_launcher::notify(const std::string& text, bool failed)
+{
+    if (m_command == "run" || m_command == "serve" || m_command == "delete" || m_progress.elapsed(clock_now()) < k_long_command ||
+        (SDL_GetWindowFlags(m_window) & SDL_WINDOW_INPUT_FOCUS))
+    {
+        return;
+    }
+    m_notice.show(m_window, failed ? "Something went wrong" : "All done", text, failed);
 }
 
 void c_launcher::finish(const c_launcher_process::s_result& result)
 {
     if (!result.m_logged) { explain("Output capture", "The activity log may be incomplete."); }
+    if (m_cancelled) { return cancelled(); }
     if (result.m_exit_code && !result.m_stopped)
     {
         // A game that crashed was still played.
         if (m_command == "run") { select(m_selected); }
+        notify((m_command == "setup" ? "The setup" : m_command == "backup" ? "The backup of " + m_command_game : "Building " + m_command_game) +
+               " failed. The activity log says why.", true);
         return error("Command failed (" + std::to_string(result.m_exit_code) + "). See the activity log.");
     }
     if (!m_next.empty())
     {
         const strings next = std::exchange(m_next, {});
+        notify(m_command_game + (next.front() == "run" ? " is ready and starts now." : " is ready. Its page opens in the browser."), false);
         if (next.front() == "run")
         {
             m_selected = next[1];
@@ -1102,6 +1198,8 @@ void c_launcher::finish(const c_launcher_process::s_result& result)
         if (first_line(recent) == m_command_game) { fs::remove(recent, ec); }
         report("Deleted " + m_command_game, false);
     }
+    notify(m_command == "setup" ? m_status + "." : m_command == "backup" ? "The backup of " + m_command_game + " is saved." :
+           m_command_game + " is ready.", false);
     load_library();
     if (m_page == e_page::patches && !m_selected.empty()) { show_patches(); }
 }
@@ -1122,11 +1220,16 @@ void c_launcher::append_log(const std::string& text)
     {
         const auto end = std::min(text.find('\n', start), text.size());
         auto line = text.substr(start, end - start);
+        // Nothing a game prints may be taken for a build.
+        if (m_command == "run" && line == "Starting " + m_command_game + "...") { m_playing = true; }
+        if (!m_playing) { m_progress.line(line, clock_now()); }
+        const bool percent = c_launcher_progress::is_percent(line);
         // The font has no picture for a tab, and columns should line up.
         for (std::size_t tab; (tab = line.find('\t')) != std::string::npos;) { line.replace(tab, 1, 8 - tab % 8, ' '); }
         m_longest_line = std::max(m_longest_line,
             m_mono->CalcTextSizeA(k_mono, FLT_MAX, 0, line.data(), line.data() + line.size()).x);
-        m_lines.push_back(std::move(line));
+        if (percent && !m_lines.empty() && c_launcher_progress::is_percent(m_lines.back())) { m_lines.back() = std::move(line); }
+        else { m_lines.push_back(std::move(line)); }
         start = end + 1;
     }
     while (m_lines.size() > k_log_lines)
@@ -1407,7 +1510,20 @@ bool c_launcher::can_close()
 {
     // Closing the window also ends the browser server, and nothing else.
     if (!moving() && (!m_process.running() || m_command == "serve")) { return true; }
-    explain("PS2 Web Recomp", "Close the game or wait for the current command to finish.");
+    if (measured())
+    {
+        m_dialog = s_dialog{"PS2 Web Recomp", m_command == "backup" ? "A backup is still being made." :
+            m_command == "setup" ? "The setup is still running. It continues from where it was when you start it again." :
+            "A game is still being built. The next build continues from where this one was.", "Stop and close", [this]
+        {
+            // It may have ended while the question was on screen.
+            if (!m_process.running()) { m_closed = true; return; }
+            m_closing = true;
+            cancel();
+        }, "Keep going"};
+        return false;
+    }
+    explain("PS2 Web Recomp", m_command == "run" && m_playing ? "Close the game first." : "Wait for the current command to finish.");
     return false;
 }
 
@@ -1953,7 +2069,34 @@ void c_launcher::draw_status()
 {
     const bool serving = m_process.running() && m_command == "serve";
     const float edge = right();
-    label(m_status, 27, 403, edge - (serving ? 458 : 312) - 39, 38, k_normal, m_failed ? k_problem : k_mint);
+    const bool measuring = measured();
+    const float width = edge - (serving || measuring ? 458 : 312) - 39;
+    if (measuring)
+    {
+        const auto time = clock_now();
+        // Playing a game whose sources changed builds it without saying so.
+        const auto stage = m_command == "run" && m_progress.stage().empty() ? "Updating the game" : m_progress.stage();
+        label(m_cancelled ? "Cancelling..." : stage.empty() ? m_status : m_command_game.empty() ? stage : m_command_game + "    /    " + stage,
+              27, 401, width, 20, k_normal, k_mint);
+        std::string text;
+        if (m_progress.total())
+        {
+            text = m_progress.percent() ? std::to_string(m_progress.done()) + "%    /    " :
+                std::to_string(m_progress.done()) + " of " + std::to_string(m_progress.total()) + "    /    ";
+        }
+        if (const auto left = m_progress.remaining(time)) { text += c_launcher_progress::remaining_text(*left) + "    /    "; }
+        label(text + clock_text(m_progress.elapsed(time)) + " so far", 27, 420, width, 18, k_small, k_muted);
+        const auto origin = ImGui::GetWindowPos();
+        const auto bar = [&](float from, float to, ImU32 color)
+        {
+            ImGui::GetWindowDrawList()->AddRectFilled({origin.x + px(27 + width * from), origin.y + px(440)},
+                                                      {origin.x + px(27 + width * to), origin.y + px(444)}, color, px(2));
+        };
+        bar(0, 1, k_field);
+        if (m_progress.done()) { bar(0, m_progress.fraction(), k_mint); }
+        if (button("Cancel##command", edge - 458, 403, 136, 36, false, !m_cancelled)) { cancel(); }
+    }
+    else { label(m_status, 27, 403, width, 38, k_normal, m_failed ? k_problem : k_mint); }
     if (serving && button("Stop server", edge - 458, 403, 136, 36)) { m_process.stop(); }
     if (button(m_following ? "Follow output (on)##follow" : "Follow output (off)##follow", edge - 312, 403, 184, 36, m_following))
     {
@@ -2079,7 +2222,7 @@ void c_launcher::draw_dialog()
         }
         // The harmless answer is the one Enter gives.
         if (opened) { ImGui::SetKeyboardFocusHere(); }
-        dismissed = ImGui::Button(decide ? "Cancel" : "OK", size) || ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
+        dismissed = ImGui::Button(decide ? m_dialog->m_dismiss.c_str() : "OK", size) || ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
             ImGui::IsKeyPressed(ImGuiKey_NavGamepadCancel, false);
         if (confirmed || dismissed) { ImGui::CloseCurrentPopup(); }
         ImGui::EndPopup();
@@ -2145,14 +2288,15 @@ int run(SDL_Window* window, SDL_Renderer* renderer, const char* screenshot)
     strings drops;
     for (;;)
     {
-        constexpr Sint32 blink = 250;
+        constexpr Sint32 blink = 250, second = 1000;
         Sint32 timeout = -1;
         if (frames > 0) { timeout = 0; }
         else if (output) { timeout = static_cast<Sint32>(output_due - std::min(output_due, SDL_GetTicks())); }
         else if (ImGui::GetIO().WantTextInput) { timeout = blink; }
+        else if (launcher.measured()) { timeout = second; }
         SDL_Event event;
         bool available = SDL_WaitEventTimeout(&event, timeout);
-        if (!available && timeout == blink) { frames = 1; }
+        if (!available && (timeout == blink || timeout == second)) { frames = 1; }
         for (; available; available = SDL_PollEvent(&event))
         {
             if (event.type == g_wake_event)
@@ -2171,10 +2315,12 @@ int run(SDL_Window* window, SDL_Renderer* renderer, const char* screenshot)
             if (event.type == SDL_EVENT_DROP_FILE) { drops.emplace_back(event.drop.data); }
             if (event.type == SDL_EVENT_DROP_COMPLETE) { launcher.dropped(std::exchange(drops, {})); }
             ImGui_ImplSDL3_ProcessEvent(&event);
+            if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED) { launcher.seen(); }
             if (event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) { launcher.scale_changed(); }
             if ((event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) && launcher.can_close()) { return 0; }
             frames = settle;
         }
+        if (launcher.closed()) { return 0; }
         if (output && SDL_GetTicks() >= output_due)
         {
             launcher.update();

@@ -147,6 +147,7 @@ FAKE_TOOL = r'''#!/usr/bin/env python3
 import os, sys
 name, args = os.path.basename(sys.argv[0]), sys.argv[1:]
 with open(os.environ['PS2_TEST_CALLS'], 'a') as log: log.write(name + '\t' + '\t'.join(args) + '\n')
+if name == os.environ.get('PS2_TEST_CUT'): os.kill(os.getppid(), 9); sys.exit(1)
 if name == 'mgs_stages':
     for file, text in (('load.txt', '1EF600'), ('b.bin', 'b'), ('a.bin', 'a')): open(os.path.join(args[1], file), 'w').write(text)
 if name == 'eetemplates':  # like the real one, it expects its output folder
@@ -425,6 +426,50 @@ class PortTests(Case):
         self.assertIn('ran to the end', result.stdout)
         self.assertTrue((self.game / 'explore.log').exists())
         self.assertEqual(self.translated(calls), ['BOOT.ELF'] * 3)
+
+    def play(self, check=True):
+        self.calls_file.write_text('')
+        result = self.ctl('run', 'mygame', check=check, env=self.env)
+        return result, [line.split('\t') for line in self.calls_file.read_text().splitlines()]
+
+    def test_cut_short_while_translating(self):
+        source = self.disc()
+        # The first build decides how later ones draw.
+        self.port(source)
+        for patched in (False, True):
+            with self.subTest(patched=patched):
+                patch = ['--pnach', self.write('some.pnach', b'patch=1,EE,00100000,word,00000001\n')] if patched else []
+                result, _ = self.port(source, '--no-explore', *patch, check=False, PS2_TEST_CUT='eerecomp')
+                self.assertNotEqual(result.returncode, 0)
+                # Playing completes it, once.
+                result, calls = self.play()
+                self.assertIn('did not finish', result.stdout)
+                self.assertEqual(len(self.translated(calls)), 1)
+                self.assertEqual(calls[-1][0], 'ps2run')
+                self.assertEqual('patched' in calls[-1][1], patched)
+                self.assertIn('-DPS2_SDL_GPU=OFF', self.configured(calls))
+                self.assertEqual(self.translated(self.play()[1]), [])
+
+    def test_cut_short_while_reading_the_disc(self):
+        source = self.disc()
+        self.port(source)
+        # As if another disc had taken its place, with its files half extracted.
+        other = make_elf([(0x100000, b'another program', 15)])
+        another = self.write('another.iso', make_iso({'SYSTEM.CNF': CNF, 'BOOT.ELF': other}))
+        (self.game / 'disc.iso').unlink()
+        (self.game / 'disc.iso').symlink_to(another)
+        (self.game / 'disc-source.txt').write_text('')
+        (self.game / 'disc/BOOT.ELF').write_bytes(other[:20])
+        (self.game / 'import-pending').write_text('disc\n')
+        result, calls = self.play(check=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('Import its disc image again', result.stderr)
+        self.assertEqual(calls, [])
+        self.port(source)
+        self.assertEqual((self.game / 'disc.iso').resolve(), source)
+        self.assertEqual((self.game / 'disc/BOOT.ELF').read_bytes(), BOOT)
+        self.assertFalse((self.game / 'import-pending').exists())
+        self.play()
 
     def configured(self, calls):
         return next(call for call in calls if call[0] == 'cmake' and '-S' in call and 'native-mygame' in '\t'.join(call))
