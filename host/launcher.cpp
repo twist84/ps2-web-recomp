@@ -1729,7 +1729,7 @@ void c_launcher::draw_banner()
         return;
     }
     if (!m_played.empty()) { label(m_played, 297, 202, w, 28, k_normal, k_ink); }
-    label(m_summary, 297, m_played.empty() ? 211 : 234, w, 28, m_played.empty() ? k_normal : k_small, k_muted);
+    label(m_summary, 297, m_played.empty() ? 211.0f : 234.0f, w, 28, m_played.empty() ? k_normal : k_small, k_muted);
 }
 
 void c_launcher::draw_library()
