@@ -1421,7 +1421,7 @@ void c_launcher::draw_dialog()
         ImGui::Dummy({px(560), px(8)});
         const ImVec2 size{px(130), px(38)};
         const bool decide = !m_dialog->m_confirm.empty();
-        ImGui::SetCursorPosX(px(decide ? 580 - 268 : 580 - 130));
+        ImGui::SetCursorPosX(px(decide ? 580.0f - 268 : 580.0f - 130));
         if (decide)
         {
             confirmed = ImGui::Button(m_dialog->m_confirm.c_str(), size);
