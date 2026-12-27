@@ -7,6 +7,11 @@ struct Blit {
     out_width: u32,
     out_height: u32,
     options: u32,
+    overlay_width: u32,
+    overlay_height: u32,
+    overlay_scale: u32,
+    unused: u32,
+    overlay: array<vec4<u32>, 280>,
 }
 
 @group(0) @binding(0) var<storage, read> pixels: array<u32>;
@@ -77,9 +82,24 @@ fn edge_aa(uv: vec2<f32>, center: vec3<f32>) -> vec3<f32> {
     return select(b, a, lb < low || lb > high);
 }
 
+// White text on a darkened box in the top left corner.
+fn draw_overlay(uv: vec2<f32>, picture: vec3<f32>) -> vec3<f32> {
+    let pixel = vec2<i32>(uv * vec2<f32>(f32(blit.out_width), f32(blit.out_height)));
+    let size = vec2<i32>(i32(blit.overlay_width), i32(blit.overlay_height));
+    // Margin of 8 and padding of 5 overlay pixels.
+    let p = pixel / i32(blit.overlay_scale) - vec2<i32>(13);
+    if (any(p < vec2<i32>(-5)) || any(p >= size + vec2<i32>(5))) { return picture; }
+    if (all(p >= vec2<i32>(0)) && all(p < size)) {
+        let word = u32(p.y) * 10u + (u32(p.x) >> 5u);
+        if (((blit.overlay[word >> 2u][word & 3u] >> (u32(p.x) & 31u)) & 1u) != 0u) { return vec3<f32>(1.0); }
+    }
+    return picture * 0.25;
+}
+
 @fragment
 fn fs(in: VertexOut) -> @location(0) vec4<f32> {
     var c = scene(in.uv);
     if ((blit.options & 1u) != 0u) { c = edge_aa(in.uv, c); }
+    if (blit.overlay_height != 0u) { c = draw_overlay(in.uv, c); }
     return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }

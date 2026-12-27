@@ -85,6 +85,8 @@ bool attach_window(int kind, void *display, std::uint64_t window, void *surface,
 void resize_window(std::uint32_t width, std::uint32_t height);
 bool present();
 bool present(const DisplayRegs &regs);
+bool present_again();
+bool capture_frame(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height);
 void start_thread();
 void flush_and_wait();
 void post_present();
