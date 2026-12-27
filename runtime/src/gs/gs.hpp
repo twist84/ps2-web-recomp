@@ -43,6 +43,9 @@ struct State {
     std::uint32_t clut[512];
 };
 
+// Whether the two fields of an interlaced picture are blended. PS2_NO_DEINTERLACE turns it off, unless it is 0.
+bool deinterlacing();
+
 extern State g_state;
 extern std::uint32_t g_setup_generation;
 std::uint8_t *memory();
