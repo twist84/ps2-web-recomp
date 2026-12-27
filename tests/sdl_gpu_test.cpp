@@ -350,6 +350,41 @@ static int run_tests(int argc)
         std::fprintf(stderr, "SDL_GPU antialiasing flat-image parity failed\n");
         return 1;
     }
+    // An overlay darkens a box around its set bits and leaves the rest alone.
+    // At this size it is drawn 1:1, 13 pixels from the corner of the picture.
+    ps2::Overlay mark;
+    mark.width = mark.height = 2;
+    mark.bits[0] = 1u;
+    mark.bits[ps2::kOverlayWidth / 32] = 2u;
+    ps2::set_overlay(mark);
+    std::vector<std::uint32_t> marked;
+    bool overlay_ok = gpu::test_blit(src, 24, marked) && marked.size() == 64 * 24;
+    ps2::set_overlay({});
+    for (int y = 0; overlay_ok && y < 24; ++y)
+    {
+        for (int x = 0; x < 32; ++x)
+        {
+            const int px = x - 13, py = y - 13;
+            const bool box = px >= -5 && px < 7 && py >= -5 && py < 7;
+            const bool set = (px == 0 && py == 0) || (px == 1 && py == 1);
+            const auto actual = marked[y * 64 + 16 + x];
+            const auto expected = 0xff000000u | (set ? 0xffffffu : color);
+            if (box && !set)
+            {
+                for (int shift = 0; shift < 24; shift += 8)
+                {
+                    const int dark = static_cast<int>((color >> shift) & 0xffu) / 4;
+                    overlay_ok = overlay_ok && std::abs(static_cast<int>((actual >> shift) & 0xffu) - dark) <= 1;
+                }
+            }
+            else { overlay_ok = overlay_ok && actual == expected; }
+        }
+    }
+    if (!overlay_ok)
+    {
+        std::fprintf(stderr, "SDL_GPU overlay mismatch\n");
+        return 1;
+    }
     // The queued display registers carry CRT mode and PAL state, rather
     // than reading timing state again on the render thread.
     ps2::gs::DisplayRegs regs{};
@@ -436,6 +471,19 @@ static int run_tests(int argc)
                 ok = false;
             }
             const gpu::DisplaySource progressive{0, 1, 0, 0, 0, 13, 9, false};
+            const auto check_repeat = [&]
+            {
+                // Showing an interlaced frame again must not advance its fields,
+                // here two pages of different colors.
+                std::fill(vram.begin() + 32 * 64, vram.end(), 0x123456u);
+                gpu::write_state(vram, 1, {});
+                std::vector<std::uint32_t> before, after;
+                std::uint32_t w = 0, h = 0;
+                const auto presented = gpu::test_presented_frames();
+                return gpu::present({0, 1, 0, 0, 0, 13, 18, true}) && gpu::present({32, 1, 0, 0, 0, 13, 18, true}) &&
+                       gpu::capture(before, w, h) && w >= 13 && h >= 18 && gpu::present_again() && gpu::present_again() &&
+                       gpu::capture(after, w, h) && before == after && gpu::test_presented_frames() == presented + 4;
+            };
             const auto present_frame = [&]
             {
                 SDL_PumpEvents();
@@ -444,7 +492,7 @@ static int run_tests(int argc)
                 gpu::wait_idle();
                 return gpu::test_presented_frames() > before;
             };
-            ok = ok && present_frame() && SDL_SetWindowSize(window, 480, 270) &&
+            ok = ok && present_frame() && check_repeat() && SDL_SetWindowSize(window, 480, 270) &&
                  SDL_SyncWindow(window);
             int actual_w = 0, actual_h = 0;
             ok = ok && SDL_GetWindowSize(window, &actual_w, &actual_h) &&

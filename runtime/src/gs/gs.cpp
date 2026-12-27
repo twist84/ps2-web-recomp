@@ -1197,6 +1197,23 @@ bool present(const DisplayRegs &r) {
 #endif
 }
 
+bool present_again() {
+#ifdef PS2_GPU
+    return gpu::has_surface() && gpu::present_again();
+#else
+    return false;
+#endif
+}
+
+bool capture_frame(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height) {
+#ifdef PS2_GPU
+    return gpu::has_surface() && gpu::capture(rgba, width, height);
+#else
+    (void)rgba, (void)width, (void)height;
+    return false;
+#endif
+}
+
 bool display(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height) { return display(display_regs(), rgba, width, height); }
 
 bool display(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height) {

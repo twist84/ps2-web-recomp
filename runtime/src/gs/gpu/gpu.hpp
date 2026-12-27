@@ -75,6 +75,10 @@ bool attach_surface(const SurfaceTarget &target);
 void resize_surface(std::uint32_t width, std::uint32_t height);
 bool has_surface();
 bool present(const DisplaySource &src);
+// The last presented source again, without advancing the interlaced fields.
+bool present_again();
+// The last presented picture at the internal resolution, without antialiasing or overlay.
+bool capture(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height);
 double busy_ms();
 void stats();
 

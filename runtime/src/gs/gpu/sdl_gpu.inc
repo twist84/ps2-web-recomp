@@ -870,9 +870,9 @@ bool claim_window(SDL_Window *window)
 }
 
 void encode_blit(SDL_GPUCommandBuffer *cmd, SDL_GPUGraphicsPipeline *pipeline,
-                 SDL_GPUTexture *texture, Uint32 width, Uint32 height, const DisplaySource &src)
+                 SDL_GPUTexture *texture, Uint32 width, Uint32 height, const DisplaySource &src, bool again)
 {
-    const auto blit = queue_display(src, width, height);
+    queue_display(src, width, height, again);
     encode_compute(cmd);
     SDL_GPUColorTargetInfo target{};
     target.texture = texture;
@@ -888,12 +888,12 @@ void encode_blit(SDL_GPUCommandBuffer *cmd, SDL_GPUGraphicsPipeline *pipeline,
     SDL_SetGPUViewport(pass, &viewport);
     SDL_BindGPUGraphicsPipeline(pass, pipeline);
     SDL_BindGPUFragmentStorageBuffers(pass, 0, &g_scratch, 1);
-    SDL_PushGPUFragmentUniformData(cmd, 0, blit.data(), sizeof blit);
+    SDL_PushGPUFragmentUniformData(cmd, 0, &g_blit_values, blit_bytes());
     SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
     SDL_EndGPURenderPass(pass);
 }
 
-bool present_sdl(const DisplaySource &src)
+bool present_sdl(const DisplaySource &src, bool again)
 {
     if ((SDL_GetWindowFlags(g_window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN)) ||
         static_cast<Uint64>(src.width) * src.height * g_scale * g_scale > g_copy_words + 2 * g_field_words)
@@ -963,7 +963,7 @@ bool present_sdl(const DisplaySource &src)
         return true;
     }
 
-    encode_blit(cmd, g_blit, texture, width, height, src);
+    encode_blit(cmd, g_blit, texture, width, height, src, again);
     const Uint64 submit_start = host_start();
     submit_tracked(cmd);
     g_present_time.record(submit_start);
