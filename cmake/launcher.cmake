@@ -41,7 +41,9 @@ set(PS2_LAUNCHER_SDL_OPTIONS
     -DCMAKE_INSTALL_LIBDIR=lib
     -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TESTS=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_EXAMPLES=OFF
     -DSDL_INSTALL_DOCS=OFF
-    -DSDL_AUDIO=OFF -DSDL_GPU=OFF -DSDL_CAMERA=OFF -DSDL_JOYSTICK=OFF -DSDL_HAPTIC=OFF -DSDL_HIDAPI=OFF
+    -DSDL_AUDIO=OFF -DSDL_GPU=OFF -DSDL_CAMERA=OFF -DSDL_HAPTIC=OFF -DSDL_HIDAPI_LIBUSB=OFF
+    # Named although they are the defaults, because build folders from before have them off.
+    -DSDL_JOYSTICK=ON -DSDL_HIDAPI=ON -DSDL_HIDAPI_JOYSTICK=ON
     -DSDL_POWER=OFF -DSDL_SENSOR=OFF -DSDL_TRAY=OFF)
 if(MSVC)
     # This project has no C compiler. A GCC on PATH must not become SDL's.
@@ -73,12 +75,13 @@ target_include_directories(ps2_launcher_sdl SYSTEM INTERFACE "${PS2_LAUNCHER_SDL
 target_link_libraries(ps2_launcher_sdl INTERFACE "${PS2_LAUNCHER_SDL_LIBRARY}")
 if(WIN32)
     target_link_libraries(ps2_launcher_sdl INTERFACE
-        kernel32 user32 gdi32 winmm imm32 ole32 oleaut32 version uuid advapi32 setupapi shell32)
+        kernel32 user32 gdi32 winmm imm32 ole32 oleaut32 version uuid advapi32 setupapi shell32 dinput8)
 elseif(APPLE)
-    foreach(framework IN ITEMS Carbon Cocoa CoreFoundation CoreGraphics CoreMedia CoreVideo Foundation IOKit Metal QuartzCore)
+    foreach(framework IN ITEMS Carbon Cocoa CoreFoundation CoreGraphics CoreMedia CoreVideo Foundation GameController IOKit
+                               Metal QuartzCore)
         target_link_libraries(ps2_launcher_sdl INTERFACE "-framework ${framework}")
     endforeach()
-    target_link_libraries(ps2_launcher_sdl INTERFACE "-weak_framework UniformTypeIdentifiers" iconv)
+    target_link_libraries(ps2_launcher_sdl INTERFACE "-weak_framework UniformTypeIdentifiers" "-weak_framework CoreHaptics" iconv)
 else()
     target_link_libraries(ps2_launcher_sdl INTERFACE Threads::Threads m ${CMAKE_DL_LIBS})
 endif()
@@ -103,7 +106,7 @@ function(ps2_launcher_target target)
     endif()
 endfunction()
 
-add_executable(ps2launcher WIN32 EXCLUDE_FROM_ALL host/launcher.cpp host/launcher_process.cpp host/patches.cpp)
+add_executable(ps2launcher WIN32 EXCLUDE_FROM_ALL host/launcher.cpp host/launcher_process.cpp host/controls.cpp host/patches.cpp)
 ps2_launcher_target(ps2launcher)
 add_dependencies(ps2launcher ps2ctl)
 target_compile_definitions(ps2launcher PRIVATE

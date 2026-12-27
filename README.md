@@ -134,7 +134,7 @@ On Windows, build it in the developer prompt described above and start it with `
 
 **Library** opens your existing profiles and remembers your last selection. Double-click a game or select **Play**. Native launches pick up newly recorded VU1 programs. The library counts recordings on disk and generated programs separately because the compiler also discovers jump targets. Use **Rebuild** after changing runtime sources.
 
-Right-click a game or press **Shift+F10** for launch, patch, graphics, rebuild and folder actions.
+Right-click a game or press **Shift+F10** for launch, patch, graphics, controls, rebuild and folder actions.
 
 - **Rename** (F2) changes the CLI ID, game folder, matching memory card and `generated/<id>` folder together. Use letters, digits, underscores and hyphens. Build caches stay under their original names.
 - **Move** relocates the game folder to `<chosen folder>/<id>`, on Windows on a local drive. Choose the repository's `games` folder to bring it back. A link in `games`, on Windows a directory junction, keeps the CLI path working. A disc image that is only linked stays where it is. Generated code and builds stay in the repository. Close other programs using the game before moving it and keep the destination drive connected.
@@ -144,6 +144,8 @@ Right-click a game or press **Shift+F10** for launch, patch, graphics, rebuild a
 Select a game and open **Options** to choose internal resolution (1x, 2x or 3x), Scale2x texture upscaling, sprite UV clamping and whether the game pauses while another window has the focus. **Save and play** launches immediately. **Save** applies the choices on the next native launch. **Defaults** selects 1x with everything else off. Save to keep those defaults.
 
 Until the first save, the launcher reads `PS2_SCALE`, `PS2_TEXTURE_UPSCALE` and `PS2_SPRITE_CLAMP` from its environment. Saved settings live in `games/<name>/launcher-graphics.txt` and take precedence for native launches from the GUI. Changing them requires no rebuild or PNACH edits.
+
+**Controls** shows the key and the gamepad input of every PS2 button and stick direction. Click one and press the new key or button, or right-click it to clear it. An input that another control already uses changes places with the old one. **Applies to** chooses between one set for all games and one for the selected game; saving for all games also removes the selected game's own set. **Stick deadzone** ignores small stick movements, which stops a worn stick from drifting. Changes apply on the next native launch. The browser page keeps its own fixed keys.
 
 For first-time setup on Windows, choose **Setup**, browse to `clang-cl.exe`, and select **Set up native**. Elsewhere this is optional. Then choose **Add game**, pick a disc image, adjust the suggested profile name if needed, and optionally select a PNACH file. **Import and play** builds the native version and starts it on success.
 
@@ -161,7 +163,7 @@ The keyboard maps the face buttons to Z (cross), X (circle), A (square) and S (t
 
 ## Playing natively
 
-The native runner, `build/native-mygame/ps2run`, plays the game in a window through SDL3, which handles the window, controllers, sound and, on x86-64 Linux and Windows, the GPU. `ps2ctl run mygame` plays a ported game, first building what is missing or compiling newly recorded vector unit programs (`--no-build` skips that), and `ps2ctl port mygame "My Game.iso" --native-only` builds just the native runner. The keyboard uses the page's keys, the arrow keys for the D-pad, I, J, K and L for the left stick and 8, 4, 5 and 6 for the right stick, and any game controller SDL recognizes works too, the Steam Deck's own controls included, with the same trigger pressure and vibration as in the browser.
+The native runner, `build/native-mygame/ps2run`, plays the game in a window through SDL3, which handles the window, controllers, sound and, on x86-64 Linux and Windows, the GPU. `ps2ctl run mygame` plays a ported game, first building what is missing or compiling newly recorded vector unit programs (`--no-build` skips that), and `ps2ctl port mygame "My Game.iso" --native-only` builds just the native runner. The keyboard starts out with the page's keys, the arrow keys for the D-pad, I, J, K and L for the left stick and 8, 4, 5 and 6 for the right stick, plus E and R for L3 and R3, and any game controller SDL recognizes works too, the Steam Deck's own controls included, with the same trigger pressure and vibration as in the browser.
 
 The memory card is `games/mygame/mygame.ps2`. Options after the name go to the runner, which can also be started directly:
 
@@ -184,6 +186,20 @@ These keys work while a native game runs, and F1 lists them on the screen:
 | M | mute |
 
 The quick save is `games/mygame/quicksave.state`, one per game, and screenshots go to `games/mygame/screenshots`. A quick save only loads into the game with the executable and patches it was made with; after applying or disabling patches the runner refuses it. The memory card is not part of it, so loading does not undo a save made in the game. `--pause-unfocused` pauses while another window has the focus. Quick saves, screenshots and the kept volume need the game's folder, which the runner knows from `--disc`.
+
+The launcher's **Controls** page changes the keys, the gamepad buttons and the stick deadzone. It writes `games/controls.txt` for all games or `games/mygame/controls.txt` for one, which then ignores the shared file. Both are plain text and can be written by hand:
+
+```
+deadzone 10
+key cross Z
+pad cross a
+pad l2 lefttrigger
+key right-stick-up 8
+key right-stick-up Keypad 8
+pad right-stick-up -righty
+```
+
+Each line gives a control one key or gamepad input, a control without a line has none, and a stick used for a button needs a push halfway. The names are SDL's. A trigger passes on its pressure whatever button it drives. The deadzone is in percent, up to 50, and 0 passes the sticks on as they are. A key given to the game loses its use in the table above.
 
 `--fullscreen` starts in fullscreen. `--widescreen` is the 16:9 setting, `--aspect 4:3|16:9|21:9|32:9` selects native presentation shape (ultrawide still needs game-specific projection patches), and `--patches games/mygame/patches.txt` writes the patches `ps2ctl port` collected, which `ps2ctl run` passes on its own. `PS2_SCALE=2` or `3` raises the internal resolution. As in the browser, the emulation, vector unit 1 and the GS each run on their own thread, which takes God of War II from 43 to 60 frames per second at the native resolution on the test laptop; `PS2_ONE_THREAD=1` puts everything back on one thread. The memory card file uses the same layout as the page's exported cards. On a Steam Deck the runner can be added to Steam as a non-Steam game, though nobody has tried it on one yet.
 
