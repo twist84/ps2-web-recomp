@@ -26,6 +26,14 @@ std::FILE* open_log(const std::filesystem::path& path)
 #endif
 }
 
+// Whether a command can be asked to end before it is made to. On Windows that is
+// a message for windows, which a console program never sees.
+#ifdef _WIN32
+constexpr bool k_can_ask = false;
+#else
+constexpr bool k_can_ask = true;
+#endif
+
 int exit_code(SDL_Process* process, int reported)
 {
 #ifdef _WIN32
@@ -116,6 +124,7 @@ void c_launcher_process::read(SDL_Process* process, std::FILE* log)
     bool open = output != nullptr;
     bool exited = false;
     bool killed = false;
+    Uint64 next_kill = 0;
     int reported = 1;
     for (;;)
     {
@@ -130,10 +139,11 @@ void c_launcher_process::read(SDL_Process* process, std::FILE* log)
         {
             open = false;
         }
-        if (m_stop && !killed)
+        if (m_stop && !exited && SDL_GetTicks() >= next_kill)
         {
-            SDL_KillProcess(process, false);
+            SDL_KillProcess(process, killed || !k_can_ask);
             killed = true;
+            next_kill = SDL_GetTicks() + 2000;
         }
         if (count) { continue; }
         // A program the command started can keep the pipe open. Take what is

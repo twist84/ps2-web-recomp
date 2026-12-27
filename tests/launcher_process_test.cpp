@@ -7,6 +7,7 @@
 
 #include <cassert>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -33,6 +34,9 @@ int child(int argc, char** argv)
         for (int i = 0; i < 50000; ++i) { std::printf("line %d\n", i); }
         return 0;
     }
+#ifndef _WIN32
+    if (mode == "--stubborn") { std::signal(SIGTERM, SIG_IGN); }
+#endif
     std::printf("waiting\n");
     std::fflush(stdout);
     std::this_thread::sleep_for(std::chrono::seconds(30));
@@ -94,15 +98,23 @@ int main(int argc, char** argv)
     const auto logged = read(log);
     assert(logged.starts_with("line 0") && logged.find("line 25000") != std::string::npos);
 
-    text.clear();
-    assert(process.start({self, "--wait"}, {}, log, wake).empty());
-    while (text.empty())
+    // Stopping works long before the command would end by itself, whether or not
+    // it agrees.
+    for (const char* mode : {"--wait", "--stubborn"})
     {
-        text = process.take();
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        text.clear();
+        assert(process.start({self, mode}, {}, log, wake).empty());
+        for (int i = 0; i < 1000 && text.empty(); ++i)
+        {
+            text = process.take();
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        assert(text == "waiting\n");
+        const auto asked = std::chrono::steady_clock::now();
+        process.stop();
+        assert(wait(process, text).m_stopped);
+        assert(std::chrono::steady_clock::now() - asked < std::chrono::seconds(10));
     }
-    process.stop();
-    assert(wait(process, text).m_stopped);
 
     assert(!process.start({self + "-missing"}, {}, log, wake).empty() || wait(process, text).m_exit_code != 0);
     assert(!process.start({}, {}, log, wake).empty());

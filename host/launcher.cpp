@@ -758,7 +758,16 @@ void c_launcher::pick(e_pick kind)
 void c_launcher::picked(const s_picked& result)
 {
     m_picking = false;
-    if (!result.m_problem.empty()) { return error("Could not open the file dialog: " + result.m_problem); }
+    if (!result.m_problem.empty())
+    {
+#ifdef __linux__
+        SDL_Log("File dialog: %s", result.m_problem.c_str());
+        return error(result.m_kind == e_pick::destination ? "No file dialog found. Install zenity to choose a folder." :
+                     "No file dialog found. Install zenity, or enter the path.");
+#else
+        return error("Could not open the file dialog: " + result.m_problem);
+#endif
+    }
     if (result.m_path.empty()) { return; }
     const auto path = text_path(result.m_path);
     switch (result.m_kind)
