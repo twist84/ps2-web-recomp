@@ -32,6 +32,8 @@ void discard_download();
 // Cumulative measured host API wall time, or -1 when profiling is disabled.
 // Read on the render owner; does not query the GPU or wait for a fence.
 double host_api_ms();
+// Times presentation waited because the browser queue was full.
+std::uint64_t backpressure_waits();
 #ifdef PS2_SDL_GPU_TEST
 bool test_present_mode_policy();
 const char *test_present_mode_name();
@@ -44,6 +46,8 @@ bool test_upload_group_planner();
 bool test_decode_coalescing();
 bool test_scale2x_decode();
 std::uint64_t test_presented_frames();
+std::uint64_t test_backpressure_idle_fallbacks();
+std::size_t test_tracked_submissions();
 bool test_fused_readbacks();
 bool test_uniform_batch_payloads();
 bool test_compact_uniforms_and_data_growth();

@@ -20,9 +20,10 @@ endif()
 if(PS2_SDL_GPU)
     find_package(SDL3 CONFIG REQUIRED)
     include(CheckCXXSourceCompiles)
-    # Probe the imported target's headers, not a version number: stable SDL3
-    # releases can lack the experimental WGSL API.
-    set(CMAKE_REQUIRED_LIBRARIES SDL3::SDL3)
+    # Probe the package's headers, not a version number: stable SDL3 releases
+    # can lack the experimental WGSL API. SDL3::SDL3 itself will not do, a static
+    # package makes it an alias, which try_compile rejects in CMake 3.28.
+    set(CMAKE_REQUIRED_LIBRARIES SDL3::Headers)
     unset(PS2_SDL_HAS_WGSL CACHE)
     check_cxx_source_compiles("
         #include <SDL3/SDL.h>
