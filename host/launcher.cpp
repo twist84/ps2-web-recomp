@@ -1441,8 +1441,10 @@ void c_launcher::draw_control(e_control control, float x, float y)
 {
     constexpr float name = 92, cell = 95, height = 23;
     const auto& binding = m_controls[control];
-    label(controls::control_name(control), x, y, name - 4, height, k_small, k_ink);
     ImGui::PushFont(nullptr, k_small);
+    // The names end next to their buttons.
+    const float width = std::ceil(ImGui::CalcTextSize(controls::control_name(control)).x) / m_scale;
+    label(controls::control_name(control), x + name - 8 - width, y, width + 1, height, k_small, k_ink);
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2{px(4), px(2)});
     for (const bool pad : {false, true})
     {
