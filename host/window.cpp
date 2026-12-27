@@ -1,5 +1,7 @@
 #include "window.hpp"
 
+#include "controls.hpp"
+
 #include "ps2/state_request.hpp"
 #include "ps2/system.hpp"
 #include "ps2/video.hpp"
@@ -33,46 +35,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
 
 namespace {
-
-enum Button : std::uint16_t {
-    kSelect = 1u << 0, kL3 = 1u << 1, kR3 = 1u << 2, kStart = 1u << 3,
-    kUp = 1u << 4, kRight = 1u << 5, kDown = 1u << 6, kLeft = 1u << 7,
-    kL2 = 1u << 8, kR2 = 1u << 9, kL1 = 1u << 10, kR1 = 1u << 11,
-    kTriangle = 1u << 12, kCircle = 1u << 13, kCross = 1u << 14, kSquare = 1u << 15,
-};
-
-struct KeyBinding {
-    SDL_Scancode key;
-    std::uint16_t button;
-};
-
-constexpr KeyBinding kKeys[] = {
-    {SDL_SCANCODE_UP, kUp},         {SDL_SCANCODE_DOWN, kDown},     {SDL_SCANCODE_LEFT, kLeft},
-    {SDL_SCANCODE_RIGHT, kRight},   {SDL_SCANCODE_Z, kCross},       {SDL_SCANCODE_X, kCircle},
-    {SDL_SCANCODE_A, kSquare},      {SDL_SCANCODE_S, kTriangle},    {SDL_SCANCODE_Q, kL1},
-    {SDL_SCANCODE_W, kR1},          {SDL_SCANCODE_1, kL2},          {SDL_SCANCODE_2, kR2},
-    {SDL_SCANCODE_RETURN, kStart},  {SDL_SCANCODE_BACKSPACE, kSelect},
-};
-
-struct PadBinding {
-    SDL_GamepadButton button;
-    std::uint16_t mask;
-};
-
-constexpr PadBinding kPadButtons[] = {
-    {SDL_GAMEPAD_BUTTON_SOUTH, kCross},          {SDL_GAMEPAD_BUTTON_EAST, kCircle},
-    {SDL_GAMEPAD_BUTTON_WEST, kSquare},         {SDL_GAMEPAD_BUTTON_NORTH, kTriangle},
-    {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, kL1},  {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, kR1},
-    {SDL_GAMEPAD_BUTTON_LEFT_STICK, kL3},     {SDL_GAMEPAD_BUTTON_RIGHT_STICK, kR3},
-    {SDL_GAMEPAD_BUTTON_BACK, kSelect},      {SDL_GAMEPAD_BUTTON_START, kStart},
-    {SDL_GAMEPAD_BUTTON_DPAD_UP, kUp},       {SDL_GAMEPAD_BUTTON_DPAD_DOWN, kDown},
-    {SDL_GAMEPAD_BUTTON_DPAD_LEFT, kLeft},   {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, kRight},
-};
 
 SDL_Window *g_window = nullptr;
 SDL_Renderer *g_renderer = nullptr;
@@ -103,6 +71,7 @@ constexpr const char *kHelp =
     "M     Mute";
 
 s_window_options g_window_options;
+controls::s_controls g_controls;
 std::mutex g_message_mutex;
 std::string g_message;
 Uint64 g_message_until = 0;
@@ -215,6 +184,7 @@ void name_window() {
 
 void press_hotkey(const SDL_KeyboardEvent &key) {
     if (key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) return;
+    if (controls::uses_key(g_controls, key.scancode)) return;
     if (key.key == SDLK_MINUS || key.key == SDLK_KP_MINUS) return change_volume(-10);
     if (key.key == SDLK_EQUALS || key.key == SDLK_PLUS || key.key == SDLK_KP_PLUS) return change_volume(10);
     if (key.repeat) return;
@@ -295,11 +265,6 @@ bool attach_gpu() {
 #endif
 }
 
-std::uint8_t axis(SDL_Gamepad *pad, SDL_GamepadAxis a) {
-    const int v = SDL_GetGamepadAxis(pad, a);
-    return static_cast<std::uint8_t>(std::clamp((v + 32768) >> 8, 0, 255));
-}
-
 void rumble(int port) {
     static double last_strong[2] = {};
     static bool last_weak[2] = {};
@@ -346,52 +311,15 @@ void poll_port(int port) {
         plugged[port] = pad != nullptr;
         ps2::set_pad_connected(port, plugged[port]);
     }
-    std::uint16_t pressed = 0;
-    std::uint8_t l2 = 0xFF, r2 = 0xFF;
-    std::uint8_t lx = 0x80, ly = 0x80, rx = 0x80, ry = 0x80;
-    if (port == 0) {
-        const bool *keys = SDL_GetKeyboardState(nullptr);
-        for (const KeyBinding &b : kKeys)
-            if (keys[b.key]) pressed |= b.button;
-        if (keys[SDL_SCANCODE_J]) lx = 0x00;
-        if (keys[SDL_SCANCODE_L]) lx = 0xFF;
-        if (keys[SDL_SCANCODE_I]) ly = 0x00;
-        if (keys[SDL_SCANCODE_K]) ly = 0xFF;
-        if (keys[SDL_SCANCODE_4] || keys[SDL_SCANCODE_KP_4]) rx = 0x00;
-        if (keys[SDL_SCANCODE_6] || keys[SDL_SCANCODE_KP_6]) rx = 0xFF;
-        if (keys[SDL_SCANCODE_8] || keys[SDL_SCANCODE_KP_8]) ry = 0x00;
-        if (keys[SDL_SCANCODE_5] || keys[SDL_SCANCODE_KP_5]) ry = 0xFF;
-    }
-    if (pad) {
-        for (const PadBinding &b : kPadButtons)
-            if (SDL_GetGamepadButton(pad, b.button)) pressed |= b.mask;
-        const auto trigger = [&](SDL_GamepadAxis a, std::uint16_t bit, std::uint8_t &pressure) {
-            const int v = SDL_GetGamepadAxis(pad, a);
-            if (v <= 2000 || (pressed & bit)) return;
-            pressed |= bit;
-            pressure = static_cast<std::uint8_t>(std::max(1, v * 255 / 32767));
-        };
-        trigger(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, kL2, l2);
-        trigger(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, kR2, r2);
-        if (lx == 0x80) lx = axis(pad, SDL_GAMEPAD_AXIS_LEFTX);
-        if (ly == 0x80) ly = axis(pad, SDL_GAMEPAD_AXIS_LEFTY);
-        if (rx == 0x80) rx = axis(pad, SDL_GAMEPAD_AXIS_RIGHTX);
-        if (ry == 0x80) ry = axis(pad, SDL_GAMEPAD_AXIS_RIGHTY);
-    }
+    const auto state = controls::read(g_controls, port == 0 ? SDL_GetKeyboardState(nullptr) : nullptr, pad);
     rumble(port);
-    static std::uint64_t last[2] = {~0ull, ~0ull};
-    if (port == 0 && g_reload_pads.exchange(false)) last[0] = last[1] = ~0ull;
-    const std::uint64_t state = pressed | (static_cast<std::uint64_t>(rx) << 16) | (static_cast<std::uint64_t>(ry) << 24) | (static_cast<std::uint64_t>(lx) << 32) |
-                                (static_cast<std::uint64_t>(ly) << 40) | (static_cast<std::uint64_t>(l2) << 48) | (static_cast<std::uint64_t>(r2) << 56);
+    static std::optional<controls::s_port> last[2];
+    if (port == 0 && g_reload_pads.exchange(false)) last[0] = last[1] = std::nullopt;
     if (state == last[port]) return;
     last[port] = state;
-    ps2::set_pad_pressure(8, l2, port);
-    ps2::set_pad_pressure(9, r2, port);
-    ps2::set_pad_buttons(pressed, port);
-    ps2::set_pad_axis(0, rx, port);
-    ps2::set_pad_axis(1, ry, port);
-    ps2::set_pad_axis(2, lx, port);
-    ps2::set_pad_axis(3, ly, port);
+    for (std::size_t i = 0; i < state.m_pressure.size(); ++i) ps2::set_pad_pressure(static_cast<int>(i), state.m_pressure[i], port);
+    ps2::set_pad_buttons(state.m_pressed, port);
+    for (std::size_t i = 0; i < state.m_sticks.size(); ++i) ps2::set_pad_axis(static_cast<int>(i), state.m_sticks[i], port);
 }
 
 void poll() {
@@ -426,7 +354,8 @@ void poll() {
                 }
     }
     if (refresh_pads) { fill_free_ports(); }
-    const bool fast = SDL_GetKeyboardState(nullptr)[SDL_SCANCODE_TAB] && !(SDL_GetModState() & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI));
+    const bool fast = SDL_GetKeyboardState(nullptr)[SDL_SCANCODE_TAB] && !controls::uses_key(g_controls, SDL_SCANCODE_TAB) &&
+                      !(SDL_GetModState() & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI));
     if (fast != g_fast) g_fast = fast;
     poll_port(0);
     poll_port(1);
@@ -769,6 +698,9 @@ bool open_window(const s_window_options &options)
     }
     g_volume = player::read_volume(options.m_game);
     if (g_audio && g_volume != 100) { set_volume(g_volume, false); }
+    std::vector<std::string> problems;
+    g_controls = controls::for_game(options.m_game.m_folder, problems);
+    for (const auto &problem : problems) std::fprintf(stderr, "[window] controls.txt: %s\n", problem.c_str());
     name_window();
     fill_free_ports();
     if (fullscreen) { SDL_HideCursor(); }

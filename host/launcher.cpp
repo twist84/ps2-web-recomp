@@ -1,5 +1,6 @@
 // A window around ps2ctl. Everything it does to a game runs as a ps2ctl command
 // whose output it shows, apart from moving and renaming the game's folder.
+#include "controls.hpp"
 #include "game_files.hpp"
 #include "game_move.hpp"
 #include "launcher_process.hpp"
@@ -52,10 +53,21 @@ constexpr float k_width = 940, k_height = 624, k_margin = 26;
 constexpr float k_normal = 16, k_title = 34, k_small = 14, k_mono = 14;
 constexpr std::size_t k_log_lines = 20000;
 constexpr Uint64 k_output_interval = 40;
+// How far a stick or trigger goes to be chosen, and to count as let go of.
+constexpr int k_axis_pushed = 20000, k_axis_released = 10000;
 
 constexpr std::array k_graphics_names{"PS2_SCALE", "PS2_TEXTURE_UPSCALE", "PS2_SPRITE_CLAMP"};
 
-enum class e_page { library, add_game, settings, graphics, patches, rename };
+using e_control = controls::e_control;
+constexpr std::array<std::array<e_control, 8>, 3> k_control_columns{{
+    {e_control::up, e_control::down, e_control::left, e_control::right,
+     e_control::cross, e_control::circle, e_control::square, e_control::triangle},
+    {e_control::l1, e_control::r1, e_control::l2, e_control::r2,
+     e_control::l3, e_control::r3, e_control::start, e_control::select},
+    {e_control::left_stick_up, e_control::left_stick_down, e_control::left_stick_left, e_control::left_stick_right,
+     e_control::right_stick_up, e_control::right_stick_down, e_control::right_stick_left, e_control::right_stick_right}}};
+
+enum class e_page { library, add_game, settings, graphics, controls, patches, rename };
 enum class e_pick { disc, import_patch, patch, compiler, destination };
 
 struct s_graphics
@@ -99,6 +111,13 @@ struct s_dialog
     // Without one there is nothing to decide and only an OK button.
     std::string m_confirm;
     std::function<void()> m_action;
+};
+
+// The input a control is about to be given.
+struct s_capture
+{
+    e_control m_control;
+    bool m_pad;
 };
 
 // Other threads wake the window through its event queue.
@@ -187,6 +206,8 @@ public:
     void scale_changed();
     // False, with an explanation on screen, while something would be lost.
     bool can_close();
+    // Takes the key or gamepad input that the Controls page waits for.
+    bool capture(const SDL_Event& event);
     const ImVec4& clear_color() const { return m_clear_color; }
 
 private:
@@ -211,6 +232,15 @@ private:
     fs::path graphics_path(const std::string& game) const { return m_root / "games" / text_path(game) / "launcher-graphics.txt"; }
     s_graphics read_graphics(const std::string& game) const;
     bool save_graphics();
+
+    // Without a selected game this still names the file all games share.
+    fs::path controls_game() const { return m_root / "games" / (m_selected.empty() ? "none" : text_path(m_selected)); }
+    void show_controls();
+    void load_controls(const fs::path& path);
+    bool save_controls();
+    void wait_for(e_control control, bool pad);
+    void stop_waiting();
+    SDL_Gamepad* first_pad() const { return m_pads.empty() ? nullptr : m_pads.front(); }
 
     void start(const strings& args);
     void finish(const c_launcher_process::s_result& result);
@@ -245,6 +275,8 @@ private:
     void draw_add_game();
     void draw_settings();
     void draw_graphics();
+    void draw_controls();
+    void draw_control(e_control control, float x, float y);
     void draw_patches();
     void draw_rename();
     void draw_status();
@@ -286,6 +318,15 @@ private:
     std::string m_llvm;
     std::string m_new_name;
     s_graphics m_graphics;
+
+    controls::s_controls m_controls;
+    // Whether they are the selected game's own.
+    int m_own_controls = 0;
+    std::optional<s_capture> m_capture;
+    // Open only while the Controls page is, so that a game has the gamepads to itself.
+    std::vector<SDL_Gamepad*> m_pads;
+    // Sticks and triggers that were already pushed when the wait began.
+    std::set<std::pair<SDL_JoystickID, int>> m_pushed;
 
     c_launcher_process m_process;
     std::string m_command;
@@ -453,6 +494,13 @@ void c_launcher::explain(std::string title, std::string text)
 
 void c_launcher::show(e_page page, const char* focus)
 {
+    if (m_page == e_page::controls && page != e_page::controls)
+    {
+        stop_waiting();
+        m_pads.clear();
+        // This closes them.
+        SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+    }
     m_page = page;
     m_focus = focus;
 }
@@ -550,6 +598,119 @@ bool c_launcher::save_graphics()
     std::error_code ec;
     fs::rename(temporary, path, ec);
     return !ec;
+}
+
+void c_launcher::show_controls()
+{
+    std::error_code ec;
+    m_own_controls = !m_selected.empty() && fs::is_regular_file(controls::own_file(controls_game()), ec);
+    m_controls = controls::defaults();
+    load_controls(m_own_controls ? controls::own_file(controls_game()) : controls::shared_file(controls_game()));
+    if (m_page == e_page::controls) { return stop_waiting(); }
+    show(e_page::controls, nullptr);
+    // Gamepads that are there already are announced like new ones.
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) { error(std::string("Gamepads are not available: ") + SDL_GetError()); }
+}
+
+void c_launcher::load_controls(const fs::path& path)
+{
+    strings problems;
+    const bool found = controls::load(path, m_controls, problems);
+    if (!found || problems.empty()) { return report("Ready", false); }
+    report(path_text(path.filename()) + ": " + problems.front(), true);
+}
+
+bool c_launcher::save_controls()
+{
+    const auto own = controls::own_file(controls_game());
+    std::error_code ec;
+    if (m_own_controls) { return controls::save(own, m_controls); }
+    fs::create_directories(m_root / "games", ec);
+    if (!controls::save(controls::shared_file(controls_game()), m_controls)) { return false; }
+    // The game goes back to what the others use.
+    if (!m_selected.empty()) { fs::remove(own, ec); }
+    return !ec;
+}
+
+void c_launcher::wait_for(e_control control, bool pad)
+{
+    m_capture = s_capture{control, pad};
+    m_pushed.clear();
+    for (auto* gamepad : m_pads)
+    {
+        for (int axis = 0; axis < SDL_GAMEPAD_AXIS_COUNT; ++axis)
+        {
+            if (std::abs(SDL_GetGamepadAxis(gamepad, static_cast<SDL_GamepadAxis>(axis))) >= k_axis_released)
+            {
+                m_pushed.emplace(SDL_GetGamepadID(gamepad), axis);
+            }
+        }
+    }
+    report(std::string(pad ? "Press a gamepad button for " : "Press a key for ") + controls::control_name(control) +
+           (pad && m_pads.empty() ? ". No gamepad found yet. Esc cancels." : ". Esc cancels."), false);
+}
+
+void c_launcher::stop_waiting()
+{
+    if (!m_capture) { return; }
+    m_capture.reset();
+    report("Ready", false);
+}
+
+bool c_launcher::capture(const SDL_Event& event)
+{
+    if (m_page != e_page::controls) { return false; }
+    if (event.type == SDL_EVENT_GAMEPAD_ADDED)
+    {
+        if (auto* pad = SDL_OpenGamepad(event.gdevice.which)) { m_pads.push_back(pad); }
+        if (m_capture && m_capture->m_pad) { wait_for(m_capture->m_control, true); }
+    }
+    else if (event.type == SDL_EVENT_GAMEPAD_REMOVED)
+    {
+        std::erase_if(m_pads, [&event](SDL_Gamepad* pad)
+        {
+            const bool gone = SDL_GetGamepadID(pad) == event.gdevice.which;
+            if (gone) { SDL_CloseGamepad(pad); }
+            return gone;
+        });
+    }
+    if (!m_capture) { return false; }
+    if (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_ESCAPE)
+    {
+        stop_waiting();
+        return true;
+    }
+    if (m_capture->m_pad)
+    {
+        controls::s_pad_input input;
+        if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) { input = {0, event.gbutton.button}; }
+        else if (event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION)
+        {
+            const std::pair<SDL_JoystickID, int> axis{event.gaxis.which, event.gaxis.axis};
+            const int value = event.gaxis.value;
+            if (std::abs(value) < k_axis_released) { m_pushed.erase(axis); }
+            if (std::abs(value) < k_axis_pushed || m_pushed.contains(axis)) { return false; }
+            input = {value > 0 ? 1 : -1, event.gaxis.axis};
+        }
+        else { return false; }
+        controls::bind_pad(m_controls, m_capture->m_control, input);
+        stop_waiting();
+        return true;
+    }
+    if (event.type != SDL_EVENT_KEY_DOWN) { return false; }
+    // Enter may still be down from choosing the control.
+    if (event.key.repeat) { return true; }
+    if (controls::is_player_key(event.key.key))
+    {
+        report(std::string(SDL_GetKeyName(event.key.key)) + " already does something in the player. Press another key.", true);
+    }
+    else if (!*SDL_GetScancodeName(event.key.scancode)) { report("That key can't be used. Press another key.", true); }
+    else
+    {
+        controls::bind_key(m_controls, m_capture->m_control, event.key.scancode);
+        stop_waiting();
+    }
+    return true;
 }
 
 void c_launcher::start(const strings& args)
@@ -721,7 +882,7 @@ bool c_launcher::append_section(strings& args, const s_sections& sections, const
 
 void c_launcher::show_patches()
 {
-    m_page = e_page::patches;
+    show(e_page::patches, nullptr);
     const auto game = m_root / "games" / text_path(m_selected);
     const auto source = game / "patch-source.pnach";
     std::error_code ec;
@@ -1064,20 +1225,21 @@ void c_launcher::section_combo(const char* id, s_sections& sections, float x, fl
 void c_launcher::draw_header()
 {
     label("PS2", 26, 14, 68, 46, k_title, k_mint);
-    label("Web Recomp", 103, 17, 220, 42, k_normal, k_ink);
+    label("Web Recomp", 103, 17, 180, 42, k_normal, k_ink);
     const float x = m_width - k_width;
-    if (button("Library", x + 386, 18, 122, 40, m_page == e_page::library, !busy()))
+    if (button("Library", x + 296, 18, 110, 40, m_page == e_page::library, !busy()))
     {
         show(e_page::library, "Play");
         load_library();
     }
-    if (button("+ Add game", x + 518, 18, 132, 40, m_page == e_page::add_game, !busy())) { show(e_page::add_game, nullptr); }
-    if (button("Setup", x + 660, 18, 122, 40, m_page == e_page::settings, !busy())) { show(e_page::settings, nullptr); }
-    if (button("Options", x + 792, 18, 122, 40, m_page == e_page::graphics, !busy() && !m_selected.empty()))
+    if (button("+ Add game", x + 416, 18, 124, 40, m_page == e_page::add_game, !busy())) { show(e_page::add_game, nullptr); }
+    if (button("Setup", x + 550, 18, 112, 40, m_page == e_page::settings, !busy())) { show(e_page::settings, nullptr); }
+    if (button("Options", x + 672, 18, 112, 40, m_page == e_page::graphics, !busy() && !m_selected.empty()))
     {
         m_graphics = read_graphics(m_selected);
         show(e_page::graphics, nullptr);
     }
+    if (button("Controls", x + 794, 18, 120, 40, m_page == e_page::controls, !busy())) { show_controls(); }
 }
 
 void c_launcher::draw_games()
@@ -1154,6 +1316,7 @@ void c_launcher::draw_game_menu()
             m_graphics = read_graphics(m_selected);
             show(e_page::graphics, nullptr);
         }
+        if (ImGui::MenuItem("Controls...")) { show_controls(); }
         if (ImGui::MenuItem("Rebuild")) { start({"build", m_selected, "--native"}); }
         ImGui::Separator();
         if (ImGui::MenuItem("Open game folder") && !open_path(m_root / "games" / text_path(m_selected)))
@@ -1271,6 +1434,73 @@ void c_launcher::draw_graphics()
     if (!save_graphics()) { return error("Could not save the options for " + m_selected); }
     report("Options saved for " + m_selected, false);
     show(e_page::library, "Play");
+    if (save_and_play) { play(false); }
+}
+
+void c_launcher::draw_control(e_control control, float x, float y)
+{
+    constexpr float name = 92, cell = 95, height = 23;
+    const auto& binding = m_controls[control];
+    label(controls::control_name(control), x, y, name - 4, height, k_small, k_ink);
+    ImGui::PushFont(nullptr, k_small);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2{px(4), px(2)});
+    for (const bool pad : {false, true})
+    {
+        const bool waiting = m_capture && m_capture->m_control == control && m_capture->m_pad == pad;
+        const auto text = waiting ? "Press..." : pad ? controls::pad_names(binding, first_pad()) : controls::key_names(binding);
+        if (button(text.empty() ? "-" : text.c_str(), x + name + (pad ? cell + 3 : 0), y, cell, height, waiting, !busy()))
+        {
+            wait_for(control, pad);
+        }
+        if (!busy() && ImGui::IsItemClicked(ImGuiMouseButton_Right))
+        {
+            stop_waiting();
+            if (pad) { m_controls[control].m_pad.clear(); }
+            else { m_controls[control].m_keys.clear(); }
+        }
+        if (ImGui::CalcTextSize(text.c_str()).x > px(cell - 8)) { ImGui::SetItemTooltip("%s", text.c_str()); }
+    }
+    ImGui::PopStyleVar();
+    ImGui::PopFont();
+}
+
+void c_launcher::draw_controls()
+{
+    label(m_selected.empty() ? "Controls" : "Controls    /    " + m_selected, 26, 72, 560, 46, k_title, k_ink);
+    label("Click to change, right-click to clear", 625, 84, right() - 625, 30, k_small, k_muted);
+    for (std::size_t i = 0; i < k_control_columns.size(); ++i)
+    {
+        const float x = 27 + static_cast<float>(i) * 299;
+        label("Keyboard", x + 92, 121, 95, 20, k_small, k_muted);
+        label("Gamepad", x + 190, 121, 95, 20, k_small, k_muted);
+        for (std::size_t j = 0; j < k_control_columns[i].size(); ++j) { draw_control(k_control_columns[i][j], x, 142 + static_cast<float>(j) * 25.5f); }
+    }
+    label("Applies to", 27, 357, 74, 32, k_normal, k_ink);
+    const auto scope = [this](int i) { return i ? "Only " + m_selected : std::string("All games"); };
+    if (combo("##scope", m_own_controls, m_selected.empty() ? 1 : 2, scope, 105, 357, 190, !busy()))
+    {
+        stop_waiting();
+        // A game without its own controls starts out with the ones on screen.
+        if (!m_own_controls) { m_controls = controls::defaults(); }
+        load_controls(m_own_controls ? controls::own_file(controls_game()) : controls::shared_file(controls_game()));
+    }
+    label("Stick deadzone", 313, 357, 112, 32, k_normal, k_ink);
+    int deadzone = (m_controls.m_deadzone + 2) / 5;
+    if (combo("##deadzone", deadzone, 11, [](int i) { return std::to_string(i * 5) + "%"; }, 428, 357, 76, !busy()))
+    {
+        m_controls.m_deadzone = deadzone * 5;
+    }
+    if (button("Defaults", right() - 392, 353, 100, 40, false, !busy()))
+    {
+        stop_waiting();
+        m_controls = controls::defaults();
+    }
+    const bool save = button("Save", right() - 284, 353, 90, 40, false, !busy());
+    const bool save_and_play = button("Save and play", right() - 186, 353, 186, 40, true, !busy() && !m_selected.empty());
+    if (!save && !save_and_play) { return; }
+    if (!save_controls()) { return error("Could not save the controls"); }
+    show(e_page::library, "Play");
+    report(m_own_controls ? "Controls saved for " + m_selected : "Controls saved for all games", false);
     if (save_and_play) { play(false); }
 }
 
@@ -1487,6 +1717,7 @@ void c_launcher::draw()
     case e_page::add_game: draw_add_game(); break;
     case e_page::settings: draw_settings(); break;
     case e_page::graphics: draw_graphics(); break;
+    case e_page::controls: draw_controls(); break;
     case e_page::patches: draw_patches(); break;
     case e_page::rename: draw_rename(); break;
     }
@@ -1532,6 +1763,11 @@ int run(SDL_Window* window, SDL_Renderer* renderer, const char* screenshot)
             {
                 g_wake_pending = false;
                 output = true;
+                continue;
+            }
+            if (launcher.capture(event))
+            {
+                frames = settle;
                 continue;
             }
             ImGui_ImplSDL3_ProcessEvent(&event);
@@ -1604,6 +1840,8 @@ int main(int argc, char** argv)
     io.LogFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     ImGui_ImplSDL3_InitForSDLRenderer(window, renderer);
+    // Only the Controls page uses gamepads. It opens and closes them itself.
+    ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_Manual);
     ImGui_ImplSDLRenderer3_Init(renderer);
 
     int result = 1;
