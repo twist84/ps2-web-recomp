@@ -2257,6 +2257,16 @@ std::uint64_t test_presented_frames()
     return g_presented_frames;
 }
 
+std::uint64_t test_backpressure_idle_fallbacks()
+{
+    return g_backpressure_idle_fallbacks;
+}
+
+std::size_t test_tracked_submissions()
+{
+    return g_submission_fences.size();
+}
+
 bool test_pre_dispatch_reordering()
 {
     // Check wrap guards independently of the GPU fixture.
@@ -2787,6 +2797,12 @@ double host_api_ms()
     return (g_upload_time.elapsed_ns + g_readback_time.elapsed_ns +
             g_acquire_time.elapsed_ns + g_present_time.elapsed_ns) / 1e6;
 }
+
+std::uint64_t backpressure_waits()
+{
+    return g_backpressure_waits;
+}
+
 bool display_async(const DisplaySource &src, std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height)
 {
     s_display_readback *newest = nullptr;
