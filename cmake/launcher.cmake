@@ -56,6 +56,10 @@ endforeach()
 ExternalProject_Add(ps2_launcher_sdl_build
     EXCLUDE_FROM_ALL TRUE
     PREFIX "${PS2_LAUNCHER_WORK}/sdl-project"
+    # SDL's own CMake code trips over a build folder whose name merely begins
+    # with the source folder's, as the default names do.
+    SOURCE_DIR "${PS2_LAUNCHER_WORK}/sdl-source"
+    BINARY_DIR "${PS2_LAUNCHER_WORK}/sdl-build"
     URL https://github.com/libsdl-org/SDL/releases/download/release-3.4.8/SDL3-3.4.8.tar.gz
     URL_HASH SHA256=e9fff7467fb60f037e6708da18b25560649e4c63edc2a69bb871b960d9cbfbba
     DOWNLOAD_NO_PROGRESS TRUE
