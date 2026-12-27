@@ -118,20 +118,26 @@ ps2ctl patches mygame clear
 
 Use an x64 Visual Studio developer prompt with CMake and Ninja. The translated code is compiled with `clang-cl`, so name an LLVM SDK root once with `ps2ctl setup --llvm ROOT`. This also builds SDL3 with Dawn and stages its shader compiler DLLs, which each native build copies beside `ps2run.exe`. Vulkan loader warnings can appear where Vulkan is not installed; Direct3D 12 is the intended path. `ps2ctl` then works as described above.
 
-There is also a desktop launcher, which uses the Windows SDK and the MSVC ABI. Building it also builds `ps2ctl`; keep the two side by side.
+The [desktop launcher](#desktop-launcher) does the same from a window.
 
-```cmd
+### Desktop launcher
+
+`ps2launcher` is a window around `ps2ctl` for Linux, macOS and Windows. It needs nothing beyond what the native runner needs. Building it also builds `ps2ctl`; keep the two side by side. The first build downloads [SDL3](https://www.libsdl.org/) and [Dear ImGui](https://github.com/ocornut/imgui) and compiles them for the launcher alone, which takes a minute.
+
+```bash
 cmake -S . -B build/workbench -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build/workbench --target ps2launcher
-start "" ".\build\workbench\ps2launcher.exe"
+build/workbench/ps2launcher
 ```
+
+On Windows, build it in the developer prompt described above and start it with `start "" ".\build\workbench\ps2launcher.exe"`. On Linux, **Browse...** uses the desktop's file dialogs, for which either `zenity` must be installed or `libdbus-1-dev` be present when the launcher is built. Without them, type or paste the paths. **Move** needs the dialog.
 
 **Library** opens your existing profiles and remembers your last selection. Double-click a game or select **Play**. Native launches pick up newly recorded VU1 programs. The library counts recordings on disk and generated programs separately because the compiler also discovers jump targets. Use **Rebuild** after changing runtime sources.
 
 Right-click a game or press **Shift+F10** for launch, patch, graphics, rebuild and folder actions.
 
 - **Rename** (F2) changes the CLI ID, game folder, matching memory card and `generated/<id>` folder together. Use letters, digits, underscores and hyphens. Build caches stay under their original names.
-- **Move** relocates the game folder to `<chosen folder>/<id>` on a local drive. Choose the repository's `games` folder to bring it back. A Windows directory junction keeps the CLI path working. Generated code and builds stay in the repository. Close other programs using the game before moving it and keep the destination drive connected.
+- **Move** relocates the game folder to `<chosen folder>/<id>`, on Windows on a local drive. Choose the repository's `games` folder to bring it back. A link in `games`, on Windows a directory junction, keeps the CLI path working. A disc image that is only linked stays where it is. Generated code and builds stay in the repository. Close other programs using the game before moving it and keep the destination drive connected.
 - **Back up game** (`ps2ctl backup <id>`) creates a verified, timestamped ZIP in `backups/`. It includes `games/<id>/` (including the imported ISO and saves) and `generated/<id>/` when present. Builds are excluded. Install 7-Zip on PATH or use zip and unzip. Allow space for a full disc image.
 - **Delete game** permanently removes the game data, including moved files, saves, generated code and per-game native and browser builds after confirmation. Backups and shared tools remain. The CLI equivalent requires `ps2ctl delete <id> --yes`. Close any other processes using the game first.
 
@@ -139,11 +145,11 @@ Select a game and open **Options** to choose internal resolution (1x, 2x or 3x),
 
 Until the first save, the launcher reads `PS2_SCALE`, `PS2_TEXTURE_UPSCALE` and `PS2_SPRITE_CLAMP` from its environment. Saved settings live in `games/<name>/launcher-graphics.txt` and take precedence for native launches from the GUI. Changing them requires no rebuild or PNACH edits.
 
-For first-time setup, choose **Setup**, browse to `clang-cl.exe`, and select **Set up native**. Then choose **Add game**, pick a disc image, adjust the suggested profile name if needed, and optionally select a PNACH file. **Import and play** builds the native version and starts it on success.
+For first-time setup on Windows, choose **Setup**, browse to `clang-cl.exe`, and select **Set up native**. Elsewhere this is optional. Then choose **Add game**, pick a disc image, adjust the suggested profile name if needed, and optionally select a PNACH file. **Import and play** builds the native version and starts it on success.
 
-For browser play, run **Set up native + browser** once. Setup reuses an installed Emscripten SDK and compiles a small WebAssembly test even when the native tools are up to date. Wait for **Native and browser tools ready**. **Browser** builds the web target and starts its local server. Use **Stop server** when finished. **Open log** shows the full output for the current or most recent command. The launcher streams stdout and stderr through a pipe and appends complete lines in 40 ms batches. The **Follow output** button starts on. Switch it off to read earlier lines and back on to jump to the latest output. Each command replaces its own log in `build/workbench/launcher-*.log`.
+For browser play, run **Set up native + browser** once. Setup reuses an installed Emscripten SDK and compiles a small WebAssembly test even when the native tools are up to date. Wait for **Native and browser tools ready**. **Browser** builds the web target and starts its local server. Use **Stop server** when finished. **Open log** shows the full output for the current or most recent command. The launcher streams stdout and stderr through a pipe and appends complete lines in 40 ms batches. The **Follow output** button starts on. Switch it off to read earlier lines and back on to jump to the latest output. Drag over lines or use Shift and the arrow keys to select them, and Ctrl+C, on macOS Cmd+C, to copy. The window keeps the last 20,000 lines. Each command replaces its own log in `build/workbench/launcher-*.log`.
 
-You can make a Windows shortcut to the launcher. If a build from Explorer cannot find the Visual Studio tools, start the launcher from the developer prompt.
+You can make a desktop shortcut to the launcher. If a build started that way on Windows cannot find the Visual Studio tools, start the launcher from the developer prompt.
 
 **Patches** applies one named section of a PNACH file at a time plus its lines outside any section. **Apply and play** rebuilds the native game and starts a fresh session. **Disable patches** restores the unmodified game and keeps the PNACH copy for later use.
 
@@ -390,7 +396,7 @@ This repository contains only original code and third-party code under its own l
 
 ## Credits
 
-The VLC tables of the MPEG decoder are adapted from [Play!](https://github.com/jpd002/Play-) (BSD 2-clause, notice in `runtime/src/ipu/NOTICE`). PCSX2, Play! and the ps2sdk headers were the references for much of the hardware and system behavior emulated here. wgpu-native and Dawn provide WebGPU natively and in the browser, and Emscripten builds the WebAssembly.
+The VLC tables of the MPEG decoder are adapted from [Play!](https://github.com/jpd002/Play-) (BSD 2-clause, notice in `runtime/src/ipu/NOTICE`). PCSX2, Play! and the ps2sdk headers were the references for much of the hardware and system behavior emulated here. wgpu-native and Dawn provide WebGPU natively and in the browser, and Emscripten builds the WebAssembly. The launcher's window is drawn with Dear ImGui (MIT) on SDL3 (zlib), in Roboto (Apache 2.0) and Cousine (OFL 1.1).
 
 ## Experimental GT3 bring-up
 

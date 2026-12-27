@@ -1,1393 +1,1597 @@
-#define NOMINMAX
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <commdlg.h>
-#include <shellapi.h>
-#include <objbase.h>
-#include <shobjidl.h>
-
-#include "game_move.hpp"
+// A window around ps2ctl. Everything it does to a game runs as a ps2ctl command
+// whose output it shows, apart from moving and renaming the game's folder.
 #include "game_files.hpp"
-#include "launcher_output.hpp"
+#include "game_move.hpp"
+#include "launcher_process.hpp"
 #include "patches.hpp"
+#include "path_text.hpp"
+
+#include <imgui.h>
+#include <imgui_internal.h>
+#include <imgui_impl_sdl3.h>
+#include <imgui_impl_sdlrenderer3.h>
+#include <imgui_stdlib.h>
+
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_main.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
-#include <cwchar>
+#include <cstdio>
+#include <deque>
+#include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
 #include <string>
+#include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace
 {
 namespace fs = std::filesystem;
-using strings = std::vector<std::wstring>;
-const fs::path root = PS2_SOURCE_DIR;
-const fs::path preferences = root / "build/workbench";
-const fs::path recent = preferences / "last-game.txt";
-constexpr COLORREF background = RGB(15, 19, 29), panel = RGB(24, 30, 44), field = RGB(35, 43, 61);
-constexpr COLORREF ink = RGB(241, 245, 255), muted = RGB(162, 178, 204), mint = RGB(98, 235, 204);
-constexpr int width = 940, height = 624;
-enum e_page { library, add_game, settings, graphics, patch_page, rename_page };
-enum e_id
-{
-    home = 100, add, setup, options, games, play, web, rebuild, folder, patches, fullscreen,
-    game_name, image_path, image_pick, patch_path, patch_pick, import_section, import_game,
-    profile_path, profile_pick, profile_section, profile_apply, profile_play, profile_clear,
-    llvm_path, llvm_pick, install, install_web,
-    render_scale, texture_scale, sprite_clamp, defaults, save_options, save_play,
-    new_name, confirm_name, cancel_name,
-    log_view, follow_output, log_open, stop, last, rename_game, move_game, backup_game, delete_game
-};
+using strings = std::vector<std::string>;
 
-HWND window_handle;
-HWND controls[last]{};
-HFONT normal, bold, title, small_font, mono;
-HBRUSH field_brush;
-e_page page = library;
-fs::path cli, log_path;
-std::wstring selected, status = L"Ready", compiled;
-std::wstring active_patch, active_command;
-strings queue_next;
-HANDLE process_handle = nullptr;
-bool moving = false, serving = false, failed = false;
-bool following = true;
-bool browser_setup = false;
-int dpi = 96;
-int px(int value) { return MulDiv(value, dpi, 96); }
+constexpr ImU32 k_background = IM_COL32(15, 19, 29, 255), k_panel = IM_COL32(24, 30, 44, 255);
+constexpr ImU32 k_field = IM_COL32(35, 43, 61, 255), k_hover = IM_COL32(50, 61, 86, 255);
+constexpr ImU32 k_chosen = IM_COL32(30, 68, 72, 255), k_ink = IM_COL32(241, 245, 255, 255);
+constexpr ImU32 k_muted = IM_COL32(162, 178, 204, 255), k_mint = IM_COL32(98, 235, 204, 255);
+constexpr ImU32 k_problem = IM_COL32(255, 141, 130, 255);
 
-std::wstring value(int id)
-{
-    std::wstring text(GetWindowTextLengthW(controls[id]) + 1, L'\0');
-    text.resize(GetWindowTextW(controls[id], text.data(), static_cast<int>(text.size())));
-    return text;
-}
+// Unscaled layout units. The window opens at this size and gets no smaller.
+constexpr float k_width = 940, k_height = 624, k_margin = 26;
+constexpr float k_normal = 16, k_title = 34, k_small = 14, k_mono = 14;
+constexpr std::size_t k_log_lines = 20000;
+constexpr Uint64 k_output_interval = 40;
 
-void set(int id, const std::wstring& text)
-{
-    SetWindowTextW(controls[id], text.c_str());
-}
+constexpr std::array k_graphics_names{"PS2_SCALE", "PS2_TEXTURE_UPSCALE", "PS2_SPRITE_CLAMP"};
 
-void control(int id, const wchar_t* cls, const wchar_t* text, DWORD style,
-             int x, int y, int w, int h, HFONT font)
-{
-    HWND handle = CreateWindowExW(0, cls, text, WS_CHILD | WS_TABSTOP | style,
-        px(x), px(y), px(w), px(h), window_handle, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
-        GetModuleHandleW(nullptr), nullptr);
-    controls[id] = handle;
-    SendMessageW(handle, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
-}
-
-void button(int id, const wchar_t* text, int x, int y, int w, int h = 40)
-{
-    control(id, L"BUTTON", text, BS_OWNERDRAW, x, y, w, h, bold);
-}
-
-void edit(int id, int x, int y, int w)
-{
-    control(id, L"EDIT", L"", ES_AUTOHSCROLL, x, y, w, 30, normal);
-    SendMessageW(controls[id], EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(px(8), px(8)));
-}
-
-void fill(HDC dc, RECT rect, COLORREF color)
-{
-    SetDCBrushColor(dc, color);
-    FillRect(dc, &rect, reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
-}
-
-void label(HDC dc, const std::wstring& text, int x, int y, int w, int h,
-           HFONT font, COLORREF color, UINT align = DT_LEFT)
-{
-    RECT r{px(x), px(y), px(x + w), px(y + h)};
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, color);
-    SelectObject(dc, font);
-    DrawTextW(dc, text.c_str(), -1, &r, align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-}
-
-void draw_item(const DRAWITEMSTRUCT& item)
-{
-    const int id = static_cast<int>(item.CtlID);
-    const bool list = id == games;
-    const bool active = list ? (item.itemState & ODS_SELECTED) != 0 :
-        (id == follow_output && following) ||
-        ((page <= graphics && id == home + static_cast<int>(page)) || id == save_play || id == profile_play || id == play || id == import_game || id == install);
-    const bool disabled = (item.itemState & ODS_DISABLED) != 0;
-    HDC dc = item.hDC;
-    RECT r = item.rcItem;
-    fill(dc, r, disabled ? panel : (item.itemState & ODS_SELECTED) && !list ? muted :
-         active ? (list ? RGB(30, 68, 72) : mint) : list ? panel : field);
-    if (list && item.itemID == static_cast<UINT>(-1)) return;
-    std::wstring text;
-    if (list)
-    {
-        text.resize(1 + static_cast<size_t>(SendMessageW(item.hwndItem, LB_GETTEXTLEN, item.itemID, 0)));
-        SendMessageW(item.hwndItem, LB_GETTEXT, item.itemID, reinterpret_cast<LPARAM>(text.data()));
-        r.left += px(14);
-    }
-    else
-    {
-        text = value(id);
-    }
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, disabled ? muted : active ? (list ? mint : background) : ink);
-    SelectObject(dc, bold);
-    DrawTextW(dc, text.c_str(), -1, &r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS |
-              (list ? DT_LEFT : DT_CENTER));
-    if (item.itemState & ODS_FOCUS)
-    {
-        DrawFocusRect(dc, &item.rcItem);
-    }
-}
-
-void paint(HDC dc)
-{
-    fill(dc, {0, 0, px(width), px(height)}, background);
-    label(dc, L"PS2", 26, 14, 68, 46, title, mint);
-    label(dc, L"Web Recomp", 103, 17, 220, 42, bold, ink);
-    if (page == library)
-    {
-        label(dc, L"YOUR GAMES", 27, 84, 215, 24, small_font, muted);
-        fill(dc, {px(272), px(89), px(914), px(286)}, panel);
-        // Draw a perspective grid on the right of the game banner.
-        for (int i = 0; i < 20; ++i)
-        {
-            HPEN pen = CreatePen(PS_SOLID, 1, RGB(36, 65 + i * 3, 88 + i * 3));
-            HGDIOBJ old = SelectObject(dc, pen);
-            for (int x = 0; x <= 230; ++x)
-            {
-                const double t = x * 0.027 + i * 0.12;
-                const int y = px(166 + i * 4 + static_cast<int>((36 * std::sin(t) + 14 * std::cos(t * 1.6)) * x / 230));
-                if (!x) MoveToEx(dc, px(684), y, nullptr);
-                else LineTo(dc, px(684 + x), y);
-            }
-            SelectObject(dc, old);
-            DeleteObject(pen);
-        }
-        label(dc, L"NATIVE   /   WINDOWS", 296, 108, 365, 23, small_font, mint);
-        label(dc, selected.empty() ? L"Add your first game" : selected, 295, 140, 380, 56, title, ink);
-        label(dc, selected.empty() ? L"Choose Add game to import a disc image." : compiled,
-              297, 211, 380, 28, normal, muted);
-        label(dc, L"Right-click for game actions", 27, 365, 239, 24, small_font, muted);
-    }
-    else if (page == rename_page)
-    {
-        label(dc, L"Rename    /    " + selected, 26, 78, 885, 46, title, ink);
-        label(dc, L"New game ID", 27, 149, 160, 30, bold, ink);
-        label(dc, L"Renames the game folder, generated code folder and memory card. The next play may rebuild.",
-              27, 201, 885, 34, normal, muted);
-    }
-    else if (page == add_game)
-    {
-        label(dc, L"Add a game", 26, 78, 460, 46, title, ink);
-        label(dc, L"Profile name", 27, 138, 190, 28, bold, muted);
-        label(dc, L"Letters, numbers, underscores and hyphens", 530, 138, 390, 28, small_font, muted);
-        label(dc, L"Disc image", 27, 192, 190, 28, bold, muted);
-        label(dc, L"PNACH (optional)", 27, 246, 190, 28, bold, muted);
-        label(dc, L"Section", 27, 300, 180, 30, bold, muted);
-    }
-    else if (page == graphics)
-    {
-        label(dc, L"Graphics    /    " + selected, 26, 78, 885, 46, title, ink);
-        label(dc, L"Internal resolution", 27, 145, 204, 30, bold, ink);
-        label(dc, L"Texture upscaling", 27, 199, 204, 30, bold, ink);
-        label(dc, L"Sprite UV clamp", 27, 253, 204, 30, bold, ink);
-        label(dc, L"Higher scales use more GPU memory.", 480, 145, 434, 30, normal, muted);
-        label(dc, L"Scale2x smooths edges on eligible textures.", 480, 199, 434, 30, normal, muted);
-        label(dc, L"Limits texture bleed at sprite edges.", 480, 253, 434, 30, normal, muted);
-        label(dc, L"Applies on the next native launch. No rebuild required.", 27, 291, 880, 28, normal, muted);
-    }
-    else if (page == patch_page)
-    {
-        label(dc, L"Patches    /    " + selected, 26, 78, 885, 46, title, ink);
-        label(dc, L"Active", 27, 137, 160, 28, bold, muted);
-        label(dc, active_patch, 212, 137, 680, 28, normal, mint);
-        label(dc, L"PNACH file", 27, 183, 160, 30, bold, muted);
-        label(dc, L"Section", 27, 235, 160, 30, bold, muted);
-        label(dc, L"Apply rebuilds the native game from the original executable. Start a fresh session after changing modes.",
-              27, 281, 890, 28, small_font, muted);
-    }
-    else
-    {
-        label(dc, L"Tool setup", 26, 78, 500, 46, title, ink);
-        label(dc, L"LLVM SDK", 27, 148, 180, 30, bold, muted);
-        label(dc, L"Choose clang-cl.exe or enter the SDK root. The workbench saves this location.", 27, 192, 880, 30, normal, muted);
-        label(dc, L"Native setup builds SDL3 WebGPU. Browser setup also builds SDL3 for Emscripten.", 27, 230, 880, 30, normal, muted);
-    }
-    label(dc, status, 27, 403, serving ? 418 : 564, 38, bold, failed ? RGB(255, 141, 130) : mint);
-}
-
-void refresh()
-{
-    for (int id = home; id < last; ++id)
-    {
-        const bool visible = id <= options || (page == graphics && id >= render_scale && id <= save_play) || (page == library && id >= games && id <= fullscreen) ||
-            (page == add_game && id >= game_name && id <= import_game) ||
-            (page == patch_page && id >= profile_path && id <= profile_clear) ||
-            (page == rename_page && id >= new_name && id <= cancel_name) ||
-            (page == settings && id >= llvm_path && id <= install_web) ||
-            id == log_view || id == follow_output || id == log_open || (id == stop && serving);
-        ShowWindow(controls[id], visible ? SW_SHOW : SW_HIDE);
-        const bool needs_game = id == options || (id >= play && id <= fullscreen);
-        const bool enabled = id == log_open ? !log_path.empty() :
-            id >= log_view || (!process_handle && (!needs_game || !selected.empty()));
-        EnableWindow(controls[id], enabled && !moving);
-        InvalidateRect(controls[id], nullptr, TRUE);
-    }
-    InvalidateRect(window_handle, nullptr, FALSE);
-}
-
-void read_selection()
-{
-    const auto index = SendMessageW(controls[games], LB_GETCURSEL, 0, 0);
-    selected.clear();
-    compiled.clear();
-    if (index != LB_ERR)
-    {
-        std::vector<wchar_t> name(1 + static_cast<size_t>(SendMessageW(controls[games], LB_GETTEXTLEN, index, 0)));
-        SendMessageW(controls[games], LB_GETTEXT, index, reinterpret_cast<LPARAM>(name.data()));
-        selected = name.data();
-        std::error_code ec;
-        int count = 0;
-        for (const auto& entry : fs::directory_iterator(root / "games" / selected / "vu1", ec))
-        {
-            if (entry.path().extension() == ".bin") ++count;
-        }
-        compiled = std::to_wstring(count) + L" VU1 recordings";
-        std::ifstream table(root / "generated" / selected / "vu1_table.cpp");
-        int programs = 0;
-        for (std::string line; std::getline(table, line);)
-        {
-            if (line.starts_with("    {0x")) ++programs;
-        }
-        compiled += L"    /    " + std::to_wstring(programs) + L" generated programs";
-    }
-}
-
-void select_game()
-{
-    read_selection();
-    // Switching between rows only changes the title and VU1 counts.
-    const RECT details{px(295), px(140), px(677), px(239)};
-    InvalidateRect(window_handle, &details, FALSE);
-}
-
-void load_library()
-{
-    std::error_code ec;
-    HWND list = controls[games];
-    SendMessageW(list, LB_RESETCONTENT, 0, 0);
-    for (const auto& entry : fs::directory_iterator(root / "games", ec))
-    {
-        if (!entry.is_directory(ec)) continue;
-        const auto name = entry.path().filename().wstring();
-        if (name.ends_with(L".moving-link") || name.ends_with(L".previous-link") || name.ends_with(L".moving-data"))
-        {
-            continue;
-        }
-        SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name.c_str()));
-    }
-    const auto index = SendMessageW(list, LB_FINDSTRINGEXACT, static_cast<WPARAM>(-1),
-                                    reinterpret_cast<LPARAM>(selected.c_str()));
-    SendMessageW(list, LB_SETCURSEL, index == LB_ERR ? 0 : index, 0);
-    read_selection();
-    refresh();
-}
-
-void browse(int id, const wchar_t* filter)
-{
-    std::array<wchar_t, 32768> file{};
-    OPENFILENAMEW dialog{};
-    dialog.lStructSize = sizeof(dialog);
-    dialog.hwndOwner = window_handle;
-    dialog.lpstrFile = file.data();
-    dialog.nMaxFile = static_cast<DWORD>(file.size());
-    dialog.lpstrFilter = filter;
-    dialog.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST;
-    if (!GetOpenFileNameW(&dialog)) return;
-    const fs::path path(file.data());
-    set(id, id == llvm_path ? path.parent_path().parent_path().wstring() : path.wstring());
-    if (id == image_path && value(game_name).empty())
-    {
-        std::wstring name;
-        for (const auto c : path.stem().wstring())
-        {
-            if ((c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9'))
-            {
-                name += c;
-            }
-            else if (!name.empty() && name.back() != L'_') name += L'_';
-        }
-        if (!name.empty() && name.back() == L'_') name.pop_back();
-        set(game_name, name);
-    }
-}
-
-std::wstring quote(const std::wstring& arg)
-{
-    std::wstring result = L"\"";
-    size_t slashes = 0;
-    for (const auto c : arg)
-    {
-        if (c == L'\\')
-        {
-            ++slashes;
-            continue;
-        }
-        result.append(c == L'"' ? 2 * slashes + 1 : slashes, L'\\');
-        result += c;
-        slashes = 0;
-    }
-    result.append(slashes * 2, L'\\');
-    return result + L'"';
-}
-
-std::wstring from_utf8(const std::string& text);
-c_launcher_output activity;
-std::future<bool> reader;
-
-bool stream_output(HANDLE pipe_handle, HANDLE file_handle, HANDLE child_handle)
-{
-    std::array<char, 16384> bytes{};
-    bool ok = true;
-    // A descendant can inherit the writer. Drain available bytes after
-    // ps2ctl exits without waiting indefinitely for that descendant.
-    bool exited = false;
-    for (;;)
-    {
-        DWORD available{};
-        if (!PeekNamedPipe(pipe_handle, nullptr, 0, nullptr, &available, nullptr))
-        {
-            ok = ok && GetLastError() == ERROR_BROKEN_PIPE;
-            break;
-        }
-        if (!available)
-        {
-            if (exited)
-            {
-                break;
-            }
-            exited = WaitForSingleObject(child_handle, 12) == WAIT_OBJECT_0;
-            continue;
-        }
-        DWORD count{};
-        if (!ReadFile(pipe_handle, bytes.data(), std::min(available, static_cast<DWORD>(bytes.size())), &count, nullptr))
-        {
-            ok = false;
-            break;
-        }
-        DWORD written{};
-        if (ok && (!WriteFile(file_handle, bytes.data(), count, &written, nullptr) || written != count))
-        {
-            ok = false;
-        }
-        activity.append({bytes.data(), count});
-    }
-    CloseHandle(pipe_handle);
-    CloseHandle(file_handle);
-    return ok;
-}
-
-void scroll_to_latest()
-{
-    const HWND view_handle = controls[log_view];
-    const auto end = GetWindowTextLengthW(view_handle);
-    SendMessageW(view_handle, EM_SETSEL, end, end);
-    // The read-only log usually lacks focus. Scroll the viewport directly
-    // after redraw is enabled so its scrollbar uses the new line count.
-    SendMessageW(view_handle, WM_VSCROLL, SB_BOTTOM, 0);
-    RedrawWindow(view_handle, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
-}
-
-void append_log(bool finished)
-{
-    const auto text = from_utf8(activity.take(finished));
-    if (text.empty())
-    {
-        return;
-    }
-    const HWND view_handle = controls[log_view];
-    const int length = GetWindowTextLengthW(view_handle);
-    DWORD start{}, end{};
-    LRESULT first = 0;
-    if (!following)
-    {
-        SendMessageW(view_handle, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
-        first = SendMessageW(view_handle, EM_GETFIRSTVISIBLELINE, 0, 0);
-    }
-    SendMessageW(view_handle, WM_SETREDRAW, FALSE, 0);
-    int removed = 0;
-    LRESULT removed_lines = 0;
-    if (length + text.size() > 128000)
-    {
-        const auto line = SendMessageW(view_handle, EM_LINEFROMCHAR, length - 64000, 0);
-        removed_lines = line + 1;
-        removed = static_cast<int>(SendMessageW(view_handle, EM_LINEINDEX, line + 1, 0));
-        if (removed < 0)
-        {
-            removed = length;
-        }
-        SendMessageW(view_handle, EM_SETSEL, 0, removed);
-        SendMessageW(view_handle, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(L""));
-    }
-    SendMessageW(view_handle, EM_SETSEL, length - removed, length - removed);
-    SendMessageW(view_handle, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(text.c_str()));
-    SendMessageW(view_handle, WM_SETREDRAW, TRUE, 0);
-    if (following)
-    {
-        scroll_to_latest();
-    }
-    else
-    {
-        SendMessageW(view_handle, EM_SETSEL, std::max(0, static_cast<int>(start) - removed),
-                     std::max(0, static_cast<int>(end) - removed));
-        const auto current = SendMessageW(view_handle, EM_GETFIRSTVISIBLELINE, 0, 0);
-        SendMessageW(view_handle, EM_LINESCROLL, 0, std::max<LRESULT>(0, first - removed_lines) - current);
-        RedrawWindow(view_handle, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
-    }
-}
-
-void error(const std::wstring& message)
-{
-    failed = true;
-    status = message;
-    queue_next.clear();
-    refresh();
-}
+enum class e_page { library, add_game, settings, graphics, patches, rename };
+enum class e_pick { disc, import_patch, patch, compiler, destination };
 
 struct s_graphics
 {
-    int scale = 1;
-    int upscale = 0;
-    int clamp = 0;
+    int m_scale = 1;
+    int m_upscale = 0;
+    int m_clamp = 0;
 };
 
-constexpr std::array graphics_names{L"PS2_SCALE", L"PS2_TEXTURE_UPSCALE", L"PS2_SPRITE_CLAMP"};
-
-fs::path graphics_path(const std::wstring& game)
+// What a native dialog returned. m_game is the game it was opened for.
+struct s_picked
 {
-    return root / "games" / game / "launcher-graphics.txt";
+    e_pick m_kind;
+    std::string m_game;
+    std::string m_path;
+    std::string m_problem;
+};
+
+// Sections of a PNACH file to choose from.
+struct s_sections
+{
+    // Writes outside any section, which can be applied on their own.
+    bool m_ungrouped = false;
+    strings m_names;
+    int m_choice = -1;
+
+    int count() const { return static_cast<int>(m_names.size()) + (m_ungrouped ? 1 : 0); }
+    std::string label(int index) const
+    {
+        if (m_ungrouped && index == 0) { return "Ungrouped writes only"; }
+        return m_names[static_cast<std::size_t>(index - (m_ungrouped ? 1 : 0))];
+    }
+};
+
+struct s_dialog
+{
+    std::string m_title;
+    std::string m_text;
+    // Without one there is nothing to decide and only an OK button.
+    std::string m_confirm;
+    std::function<void()> m_action;
+};
+
+// Other threads wake the window through its event queue.
+Uint32 g_wake_event = 0;
+std::atomic<bool> g_wake_pending = false;
+std::mutex g_picked_mutex;
+std::vector<s_picked> g_picked;
+
+void wake()
+{
+    if (g_wake_pending.exchange(true)) { return; }
+    SDL_Event event{};
+    event.type = g_wake_event;
+    if (!SDL_PushEvent(&event)) { g_wake_pending = false; }
 }
 
-s_graphics read_graphics(const std::wstring& game)
+void SDLCALL dialog_closed(void* userdata, const char* const* files, int)
+{
+    const std::unique_ptr<s_picked> result(static_cast<s_picked*>(userdata));
+    if (!files) { result->m_problem = SDL_GetError(); }
+    else if (*files) { result->m_path = *files; }
+    {
+        const std::lock_guard lock(g_picked_mutex);
+        g_picked.push_back(*result);
+    }
+    wake();
+}
+
+std::string first_line(const fs::path& path)
+{
+    std::ifstream input(path);
+    std::string line;
+    std::getline(input, line);
+    if (!line.empty() && line.back() == '\r') { line.pop_back(); }
+    return line;
+}
+
+bool valid_id(std::string_view id)
+{
+    return !id.empty() && id.find_first_not_of(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") == std::string_view::npos;
+}
+
+// A game ID made from a file name.
+std::string suggested_id(const fs::path& image)
+{
+    std::string id;
+    for (const char ch : path_text(image.stem()))
+    {
+        if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) { id += ch; }
+        else if (!id.empty() && id.back() != '_') { id += '_'; }
+    }
+    if (!id.empty() && id.back() == '_') { id.pop_back(); }
+    return id;
+}
+
+// Opens a file or folder with whatever the desktop uses for it.
+bool open_path(const fs::path& path)
+{
+#ifdef _WIN32
+    return SDL_OpenURL(path_text(path).c_str());
+#else
+    std::string url = "file://";
+    for (const char ch : path_text(path))
+    {
+        const auto byte = static_cast<unsigned char>(ch);
+        if (SDL_isalnum(byte) || std::string_view("/-_.~").find(ch) != std::string_view::npos) { url += ch; }
+        else
+        {
+            constexpr std::string_view digits = "0123456789ABCDEF";
+            url += {'%', digits[byte >> 4], digits[byte & 15]};
+        }
+    }
+    return SDL_OpenURL(url.c_str());
+#endif
+}
+
+class c_launcher
+{
+public:
+    explicit c_launcher(SDL_Window* window);
+
+    // Takes in what other threads finished: output, dialogs and moves.
+    void update();
+    void draw();
+    void scale_changed();
+    // False, with an explanation on screen, while something would be lost.
+    bool can_close();
+    const ImVec4& clear_color() const { return m_clear_color; }
+
+private:
+    bool moving() const { return m_transfer.valid(); }
+    bool busy() const { return m_process.running() || moving(); }
+    float px(float value) const { return value * m_scale; }
+    float right() const { return m_width - k_margin; }
+
+    void load_fonts();
+    void report(std::string text, bool failed);
+    void error(const std::string& message);
+    void explain(std::string title, std::string text);
+
+    void load_library();
+    void select(const std::string& game);
+    void remember(const std::string& game);
+    void show(e_page page, const char* focus);
+    void show_patches();
+    void load_sections(const std::string& path, s_sections& sections, const std::string& active = {});
+    bool append_section(strings& args, const s_sections& sections, const char* option);
+
+    fs::path graphics_path(const std::string& game) const { return m_root / "games" / text_path(game) / "launcher-graphics.txt"; }
+    s_graphics read_graphics(const std::string& game) const;
+    bool save_graphics();
+
+    void start(const strings& args);
+    void finish(const c_launcher_process::s_result& result);
+    void append_log(const std::string& text);
+    void clear_log(const std::string& text);
+
+    void pick(e_pick kind);
+    void picked(const s_picked& result);
+    void relocate(const std::string& game, const fs::path& parent);
+    void finish_move();
+    void play(bool fullscreen);
+    void play_in_browser();
+    void save_name();
+    void delete_game();
+    void import_game(bool confirmed);
+    void apply_patch(bool then_play);
+    void set_up(bool browser);
+
+    void label(const std::string& text, float x, float y, float w, float h, float size, ImU32 color);
+    bool button(const char* text, float x, float y, float w, float h, bool accent = false, bool enabled = true);
+    bool input(const char* id, std::string& value, float x, float y, float w, bool enabled = true);
+    bool combo(const char* id, int& choice, int count, const std::function<std::string(int)>& text,
+               float x, float y, float w, bool enabled = true);
+    bool row(const std::string& text, bool chosen, float height, ImGuiSelectableFlags flags);
+    void section_combo(const char* id, s_sections& sections, float x, float y, float w);
+
+    void draw_header();
+    void draw_library();
+    void draw_games();
+    void draw_game_menu();
+    void draw_banner();
+    void draw_add_game();
+    void draw_settings();
+    void draw_graphics();
+    void draw_patches();
+    void draw_rename();
+    void draw_status();
+    void draw_log();
+    void draw_dialog();
+
+    SDL_Window* m_window;
+    fs::path m_root;
+    fs::path m_preferences;
+    fs::path m_tool;
+    std::string m_search_path;
+    ImFont* m_font = nullptr;
+    ImFont* m_mono = nullptr;
+    ImVec4 m_clear_color;
+    float m_scale = 0;
+    float m_width = k_width;
+    float m_height = k_height;
+
+    e_page m_page = e_page::library;
+    const char* m_focus = nullptr;
+    strings m_games;
+    std::string m_selected;
+    std::string m_summary;
+    bool m_reveal_selected = false;
+    bool m_open_game_menu = false;
+    ImVec2 m_menu_position;
+    std::string m_status = "Ready";
+    bool m_failed = false;
+    std::optional<s_dialog> m_dialog;
+    bool m_picking = false;
+
+    std::string m_new_id;
+    std::string m_disc;
+    std::string m_import_patch;
+    s_sections m_import_sections;
+    std::string m_patch;
+    s_sections m_patch_sections;
+    std::string m_active_patch;
+    std::string m_llvm;
+    std::string m_new_name;
+    s_graphics m_graphics;
+
+    c_launcher_process m_process;
+    std::string m_command;
+    std::string m_command_game;
+    bool m_browser_setup = false;
+    strings m_next;
+    std::future<std::string> m_transfer;
+
+    fs::path m_log_path;
+    std::deque<std::string> m_lines;
+    // Number of the first line kept, so that lines keep their numbers.
+    ImS64 m_first_line = 0;
+    std::set<ImS64> m_marked;
+    float m_longest_line = 0;
+    bool m_following = true;
+    bool m_to_latest = false;
+};
+
+c_launcher::c_launcher(SDL_Window* window) : m_window(window)
+{
+    // Tests and moved checkouts name the workbench the way ps2ctl takes it.
+    const char* root = SDL_getenv("PS2CTL_ROOT");
+    m_root = root && *root ? fs::absolute(text_path(root)).lexically_normal() : text_path(PS2_SOURCE_DIR);
+    m_preferences = m_root / "build" / "workbench";
+    const char* base = SDL_GetBasePath();
+    m_tool = text_path(base ? base : "") / "ps2ctl";
+#ifdef _WIN32
+    m_tool += ".exe";
+    constexpr char separator = ';';
+#else
+    constexpr char separator = ':';
+#endif
+    // A start from the desktop may not have the same PATH as the build prompt.
+    const char* inherited = SDL_getenv("PATH");
+    m_search_path = path_text(text_path(PS2_CMAKE_PATH).parent_path()) + separator +
+        path_text(text_path(PS2_BUILD_TOOL).parent_path()) + separator + (inherited ? inherited : "");
+    m_clear_color = ImGui::ColorConvertU32ToFloat4(k_background);
+    load_fonts();
+    scale_changed();
+
+    m_llvm = first_line(m_preferences / "llvm-root.txt");
+    m_selected = first_line(m_preferences / "last-game.txt");
+    clear_log("Build and game output will appear here.");
+    load_library();
+    if (!m_selected.empty()) { show(e_page::library, "Play"); }
+#ifdef _WIN32
+    else if (m_llvm.empty()) { show(e_page::settings, "Browse..."); }
+#endif
+    else { show(e_page::add_game, "Browse..."); }
+}
+
+void c_launcher::load_fonts()
+{
+    auto& fonts = *ImGui::GetIO().Fonts;
+    const auto load = [&fonts](const fs::path& path, float size) -> ImFont*
+    {
+        std::error_code ec;
+        return fs::is_regular_file(path, ec) ? fonts.AddFontFromFileTTF(path_text(path).c_str(), size) : nullptr;
+    };
+    // Disc images are often named in Japanese. The fonts above lack the letters,
+    // so borrow them from the system. Only letters in use are ever drawn.
+    const auto borrow = [&fonts]
+    {
+        for (const char* path : {
+#if defined(_WIN32)
+            "C:\\Windows\\Fonts\\YuGothM.ttc", "C:\\Windows\\Fonts\\msgothic.ttc", "C:\\Windows\\Fonts\\meiryo.ttc",
+#elif defined(__APPLE__)
+            "/System/Library/Fonts/ヒラギノ角ゴシック W4.ttc", "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/Library/Fonts/Arial Unicode.ttf",
+#else
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+#endif
+            })
+        {
+            std::error_code ec;
+            if (!fs::is_regular_file(text_path(path), ec)) { continue; }
+            ImFontConfig config;
+            config.MergeMode = true;
+            config.Flags |= ImFontFlags_NoLoadError;
+            if (fonts.AddFontFromFileTTF(path, 0, &config)) { return; }
+        }
+    };
+    const auto folder = text_path(PS2_LAUNCHER_FONTS);
+    m_font = load(folder / "Roboto-Medium.ttf", k_normal);
+    if (!m_font) { m_font = fonts.AddFontDefaultVector(); }
+    borrow();
+    m_mono = load(folder / "Cousine-Regular.ttf", k_mono);
+    if (!m_mono) { m_mono = fonts.AddFontDefaultBitmap(); }
+    borrow();
+}
+
+void c_launcher::scale_changed()
+{
+    // Pixels per window coordinate are the renderer's business. What remains is
+    // how much larger the desktop wants its text, in window coordinates.
+    const float density = SDL_GetWindowPixelDensity(m_window);
+    const float display = SDL_GetWindowDisplayScale(m_window);
+    float scale = density > 0 && display > 0 ? display / density : 1;
+    // A small screen with large text still has to fit the whole window.
+    constexpr float title_bar = 40;
+    SDL_Rect usable;
+    if (SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(m_window), &usable))
+    {
+        scale = std::min({scale, static_cast<float>(usable.w) / k_width, static_cast<float>(usable.h) / (k_height + title_bar)});
+    }
+    scale = std::clamp(scale, 0.5f, 6.0f);
+    if (scale == m_scale) { return; }
+    int w = static_cast<int>(k_width), h = static_cast<int>(k_height);
+    float ratio = scale;
+    const bool opening = m_scale == 0;
+    if (!opening)
+    {
+        SDL_GetWindowSize(m_window, &w, &h);
+        ratio = scale / m_scale;
+    }
+    m_scale = scale;
+    SDL_SetWindowMinimumSize(m_window, static_cast<int>(px(k_width)), static_cast<int>(px(k_height)));
+    SDL_SetWindowSize(m_window, static_cast<int>(std::lround(static_cast<float>(w) * ratio)),
+                      static_cast<int>(std::lround(static_cast<float>(h) * ratio)));
+    if (opening) { SDL_SetWindowPosition(m_window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED); }
+
+    ImGuiStyle style;
+    ImGui::StyleColorsDark(&style);
+    style.WindowPadding = {0, 0};
+    style.WindowBorderSize = 0;
+    style.FramePadding = {8, 6};
+    style.PopupBorderSize = 1;
+    style.PopupRounding = 3;
+    style.FrameRounding = 2;
+    style.DisabledAlpha = 0.45f;
+    const std::pair<ImGuiCol, ImU32> colors[] = {
+        {ImGuiCol_Text, k_ink}, {ImGuiCol_WindowBg, k_background}, {ImGuiCol_ChildBg, k_panel},
+        {ImGuiCol_PopupBg, k_panel}, {ImGuiCol_Border, k_hover}, {ImGuiCol_FrameBg, k_field},
+        {ImGuiCol_FrameBgHovered, k_hover}, {ImGuiCol_FrameBgActive, k_hover}, {ImGuiCol_Button, k_field},
+        {ImGuiCol_ButtonHovered, k_hover}, {ImGuiCol_ButtonActive, k_muted}, {ImGuiCol_Header, k_chosen},
+        {ImGuiCol_HeaderHovered, k_hover}, {ImGuiCol_HeaderActive, k_chosen}, {ImGuiCol_ScrollbarBg, k_panel},
+        {ImGuiCol_ScrollbarGrab, k_hover}, {ImGuiCol_NavCursor, k_mint}, {ImGuiCol_TitleBg, k_field},
+        {ImGuiCol_TitleBgActive, k_field}, {ImGuiCol_ModalWindowDimBg, IM_COL32(0, 0, 0, 120)},
+        {ImGuiCol_InputTextCursor, k_ink}};
+    for (const auto& [slot, color] : colors) { style.Colors[slot] = ImGui::ColorConvertU32ToFloat4(color); }
+    style.ScaleAllSizes(m_scale);
+    style.FontSizeBase = k_normal;
+    style.FontScaleDpi = m_scale;
+    ImGui::GetStyle() = style;
+}
+
+void c_launcher::report(std::string text, bool failed)
+{
+    m_status = std::move(text);
+    m_failed = failed;
+}
+
+void c_launcher::error(const std::string& message)
+{
+    report(message, true);
+    m_next.clear();
+}
+
+void c_launcher::explain(std::string title, std::string text)
+{
+    m_dialog = s_dialog{std::move(title), std::move(text), {}, {}};
+}
+
+void c_launcher::show(e_page page, const char* focus)
+{
+    m_page = page;
+    m_focus = focus;
+}
+
+void c_launcher::load_library()
+{
+    m_games.clear();
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(m_root / "games", ec))
+    {
+        std::error_code entry_error;
+        if (!entry.is_directory(entry_error)) { continue; }
+        const auto name = path_text(entry.path().filename());
+        // Left by a move that was cut short.
+        if (name.ends_with(".moving-link") || name.ends_with(".previous-link") || name.ends_with(".moving-data"))
+        {
+            continue;
+        }
+        m_games.push_back(name);
+    }
+    std::sort(m_games.begin(), m_games.end(), [](const auto& a, const auto& b)
+    {
+        const int order = SDL_strcasecmp(a.c_str(), b.c_str());
+        return order ? order < 0 : a < b;
+    });
+    if (std::find(m_games.begin(), m_games.end(), m_selected) == m_games.end())
+    {
+        m_selected = m_games.empty() ? "" : m_games.front();
+    }
+    select(m_selected);
+    m_reveal_selected = true;
+}
+
+void c_launcher::select(const std::string& game)
+{
+    m_selected = game;
+    m_summary.clear();
+    if (game.empty()) { return; }
+    std::error_code ec;
+    int recordings = 0;
+    for (const auto& entry : fs::directory_iterator(m_root / "games" / text_path(game) / "vu1", ec))
+    {
+        if (entry.path().extension() == ".bin") { ++recordings; }
+    }
+    std::ifstream table(m_root / "generated" / text_path(game) / "vu1_table.cpp");
+    int programs = 0;
+    for (std::string line; std::getline(table, line);)
+    {
+        if (line.starts_with("    {0x")) { ++programs; }
+    }
+    m_summary = std::to_string(recordings) + " VU1 recordings    /    " + std::to_string(programs) + " generated programs";
+}
+
+void c_launcher::remember(const std::string& game)
+{
+    std::error_code ec;
+    fs::create_directories(m_preferences, ec);
+    std::ofstream(m_preferences / "last-game.txt") << game;
+}
+
+s_graphics c_launcher::read_graphics(const std::string& game) const
 {
     s_graphics result;
     std::ifstream input(graphics_path(game));
-    if (!(input >> result.scale >> result.upscale >> result.clamp))
+    if (!(input >> result.m_scale >> result.m_upscale >> result.m_clamp))
     {
         // Use the command prompt's settings until the first explicit save.
-        const auto inherited = [](const wchar_t* name, int fallback)
+        const auto inherited = [](const char* name, int fallback)
         {
-            wchar_t buf[2]{};
-            return GetEnvironmentVariableW(name, buf, 2) == 1 ? int(buf[0] - L'0') : fallback;
+            const char* value = SDL_getenv(name);
+            return value && value[0] && !value[1] ? value[0] - '0' : fallback;
         };
-        result = {inherited(graphics_names[0], 1), inherited(graphics_names[1], 0),
-                  inherited(graphics_names[2], 0)};
+        result = {inherited(k_graphics_names[0], 1), inherited(k_graphics_names[1], 0),
+                  inherited(k_graphics_names[2], 0)};
     }
-    if (result.scale < 1 || result.scale > 3)
-    {
-        result.scale = 1;
-    }
-    result.upscale = result.upscale == 2 ? 2 : 0;
-    result.clamp = result.clamp == 1 ? 1 : 0;
+    if (result.m_scale < 1 || result.m_scale > 3) { result.m_scale = 1; }
+    result.m_upscale = result.m_upscale == 2 ? 2 : 0;
+    result.m_clamp = result.m_clamp == 1 ? 1 : 0;
     return result;
 }
 
-void display_graphics(const s_graphics& config)
+bool c_launcher::save_graphics()
 {
-    SendMessageW(controls[render_scale], CB_SETCURSEL, config.scale - 1, 0);
-    SendMessageW(controls[texture_scale], CB_SETCURSEL, config.upscale / 2, 0);
-    SendMessageW(controls[sprite_clamp], CB_SETCURSEL, config.clamp, 0);
-}
-
-bool save_graphics()
-{
-    const auto index = [](int id)
-    {
-        return static_cast<int>(SendMessageW(controls[id], CB_GETCURSEL, 0, 0));
-    };
-    const int scale = index(render_scale), upscale = index(texture_scale), clamp = index(sprite_clamp);
-    if (scale < 0 || upscale < 0 || clamp < 0)
-    {
-        return false;
-    }
-    const auto path = graphics_path(selected);
-    auto temp = path;
-    temp += L".tmp";
-    std::ofstream output(temp);
-    output << scale + 1 << ' ' << upscale * 2 << ' ' << clamp << '\n';
+    const auto path = graphics_path(m_selected);
+    auto temporary = path;
+    temporary += ".tmp";
+    std::ofstream output(temporary);
+    output << m_graphics.m_scale << ' ' << m_graphics.m_upscale << ' ' << m_graphics.m_clamp << '\n';
     output.close();
-    return output.good() && MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+    if (!output.good()) { return false; }
+    std::error_code ec;
+    fs::rename(temporary, path, ec);
+    return !ec;
 }
 
-// Build a private environment for ps2ctl run, preserving PATH and drive entries.
-bool native_environment(const s_graphics& config, std::vector<wchar_t>& block)
+void c_launcher::start(const strings& args)
 {
-    auto* env = GetEnvironmentStringsW();
-    if (!env)
+    if (busy() || args.empty()) { return; }
+    const auto& command = args.front();
+    std::vector<std::pair<std::string, std::string>> environment{{"PATH", m_search_path}};
+    if (command == "run" && args.size() > 1)
     {
-        return false;
-    }
-    strings entries;
-    for (auto* entry = env; *entry; entry += std::wcslen(entry) + 1)
-    {
-        const auto matches = [entry](const wchar_t* name)
+        const auto config = read_graphics(args[1]);
+        const int values[] = {config.m_scale, config.m_upscale, config.m_clamp};
+        for (std::size_t i = 0; i < k_graphics_names.size(); ++i)
         {
-            const auto length = std::wcslen(name);
-            return _wcsnicmp(entry, name, length) == 0 && entry[length] == L'=';
-        };
-        if (std::none_of(graphics_names.begin(), graphics_names.end(), matches))
-        {
-            entries.emplace_back(entry);
+            environment.emplace_back(k_graphics_names[i], std::to_string(values[i]));
         }
     }
-    FreeEnvironmentStringsW(env);
-    const int values[] = {config.scale, config.upscale, config.clamp};
-    for (size_t i = 0; i < graphics_names.size(); ++i)
-    {
-        entries.emplace_back(std::wstring(graphics_names[i]) + L"=" + std::to_wstring(values[i]));
-    }
-    std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b)
-    {
-        return _wcsicmp(a.c_str(), b.c_str()) < 0;
-    });
-    for (const auto& entry : entries)
-    {
-        block.insert(block.end(), entry.begin(), entry.end());
-        block.push_back(0);
-    }
-    block.push_back(0);
-    return true;
-}
-
-void start(const strings& args)
-{
-    if (process_handle || args.empty()) return;
-    const auto& command = args.front();
-    std::vector<wchar_t> environment;
-    if (command == L"run" && args.size() > 1 && !native_environment(read_graphics(args[1]), environment))
-    {
-        return error(L"Could not prepare native graphics settings.");
-    }
-    std::wstring line = quote(cli.wstring());
-    for (const auto& arg : args) line += L" " + quote(arg);
     std::error_code ec;
-    fs::create_directories(preferences, ec);
-    log_path = preferences / (L"launcher-" + command + L".log");
-    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
-    HANDLE file_handle = CreateFileW(log_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file_handle == INVALID_HANDLE_VALUE) return error(L"Could not open the activity log.");
-    HANDLE pipe_handle{}, output{};
-    if (!CreatePipe(&pipe_handle, &output, &sa, 65536) ||
-        !SetHandleInformation(pipe_handle, HANDLE_FLAG_INHERIT, 0) ||
-        !SetTimer(window_handle, 1, 40, nullptr))
+    fs::create_directories(m_preferences, ec);
+    // The command inherits the folder. A file dialog can have changed ours.
+    fs::current_path(m_root, ec);
+    m_log_path = m_preferences / ("launcher-" + command + ".log");
+    strings line{path_text(m_tool)};
+    line.insert(line.end(), args.begin(), args.end());
+    if (const auto problem = m_process.start(line, environment, m_log_path, wake); !problem.empty())
     {
-        if (pipe_handle) { CloseHandle(pipe_handle); }
-        if (output) { CloseHandle(output); }
-        CloseHandle(file_handle);
-        return error(L"Could not start output streaming.");
+        return error(problem);
     }
-    HANDLE input = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                               &sa, OPEN_EXISTING, 0, nullptr);
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    si.hStdInput = input;
-    si.hStdOutput = output;
-    si.hStdError = output;
-    PROCESS_INFORMATION pi{};
-    const BOOL ok = CreateProcessW(cli.c_str(), line.data(), nullptr, nullptr, TRUE,
-                                    CREATE_NEW_CONSOLE | CREATE_UNICODE_ENVIRONMENT,
-                                    environment.empty() ? nullptr : environment.data(), root.c_str(), &si, &pi);
-    const auto code = GetLastError();
-    CloseHandle(output);
-    if (input != INVALID_HANDLE_VALUE) CloseHandle(input);
-    if (!ok)
-    {
-        KillTimer(window_handle, 1);
-        CloseHandle(pipe_handle);
-        CloseHandle(file_handle);
-        return error(L"Could not start ps2ctl.exe. Windows error " + std::to_wstring(code));
-    }
-    CloseHandle(pi.hThread);
-    try
-    {
-        reader = std::async(std::launch::async, stream_output, pipe_handle, file_handle, pi.hProcess);
-    }
-    catch (const std::exception&)
-    {
-        KillTimer(window_handle, 1);
-        TerminateProcess(pi.hProcess, 1);
-        CloseHandle(pi.hProcess);
-        CloseHandle(pipe_handle);
-        CloseHandle(file_handle);
-        return error(L"Could not start the output reader.");
-    }
-    process_handle = pi.hProcess;
-    active_command = command;
-    browser_setup = command == L"setup" && std::find(args.begin(), args.end(), L"--native-only") == args.end();
-    serving = command == L"serve";
-    failed = false;
-    status = serving ? L"Browser server" : command == L"run" ? L"Native session    /    " + selected :
-             command == L"backup" ? L"Backing up " + selected :
-             command == L"delete" ? L"Deleting " + selected :
-             command == L"port" ? L"Importing " + args[1] :
-             browser_setup ? L"Preparing native and browser tools" : command == L"setup" ? L"Preparing native tools" : L"Building " + selected;
-    set(log_view, L"");
-    refresh();
+    m_command = command;
+    m_command_game = args.size() > 1 && !args[1].starts_with("--") ? args[1] : "";
+    m_browser_setup = command == "setup" && std::find(args.begin(), args.end(), "--native-only") == args.end();
+    clear_log("");
+    report(command == "serve" ? "Browser server    /    " + m_command_game :
+           command == "run" ? "Native session    /    " + m_command_game :
+           command == "backup" ? "Backing up " + m_command_game :
+           command == "delete" ? "Deleting " + m_command_game :
+           command == "port" ? "Importing " + m_command_game :
+           m_browser_setup ? "Preparing native and browser tools" :
+           command == "setup" ? "Preparing native tools" : "Building " + m_command_game, false);
 }
 
-void show_patches();
-
-void poll()
+void c_launcher::update()
 {
-    if (!process_handle) return;
-    const bool finished = WaitForSingleObject(process_handle, 0) == WAIT_OBJECT_0 &&
-        reader.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
-    append_log(finished);
-    if (!finished) { return; }
-    const bool logged = reader.get();
-    KillTimer(window_handle, 1);
-    DWORD exit_code = 1;
-    GetExitCodeProcess(process_handle, &exit_code);
-    CloseHandle(process_handle);
-    process_handle = nullptr;
-    if (!logged)
+    if (m_process.running())
     {
-        MessageBoxW(window_handle, L"The activity log may be incomplete.", L"Output capture", MB_ICONWARNING);
-    }
-    serving = false;
-    if (exit_code)
-    {
-        return error(L"Command failed (" + std::to_wstring(exit_code) + L"). See the activity log.");
-    }
-    if (!queue_next.empty())
-    {
-        const strings next = queue_next;
-        queue_next.clear();
-        if (next.front() == L"run")
+        append_log(m_process.take());
+        if (const auto result = m_process.finish())
         {
-            selected = next[1];
-            std::ofstream(recent) << fs::path(selected).string();
-            page = library;
+            append_log(m_process.take());
+            finish(*result);
+        }
+    }
+    std::vector<s_picked> results;
+    {
+        const std::lock_guard lock(g_picked_mutex);
+        results.swap(g_picked);
+    }
+    for (const auto& result : results) { picked(result); }
+    if (moving() && m_transfer.wait_for(std::chrono::seconds(0)) == std::future_status::ready) { finish_move(); }
+}
+
+void c_launcher::finish(const c_launcher_process::s_result& result)
+{
+    if (!result.m_logged) { explain("Output capture", "The activity log may be incomplete."); }
+    if (result.m_exit_code && !result.m_stopped)
+    {
+        return error("Command failed (" + std::to_string(result.m_exit_code) + "). See the activity log.");
+    }
+    if (!m_next.empty())
+    {
+        const strings next = std::exchange(m_next, {});
+        if (next.front() == "run")
+        {
+            m_selected = next[1];
+            remember(m_selected);
+            show(e_page::library, "Play");
             load_library();
         }
-        start(next);
-        return;
+        return start(next);
     }
-    status = L"Ready";
-    if (active_command == L"setup")
+    report("Ready", false);
+    if (m_command == "setup")
     {
-        status = browser_setup ? L"Native and browser tools ready" : L"Native tools ready";
+        report(m_browser_setup ? "Native and browser tools ready" : "Native tools ready", false);
     }
-    else if (active_command == L"backup")
+    else if (m_command == "backup")
     {
-        status = L"Verified backup saved in backups";
+        report("Verified backup saved in backups", false);
     }
-    else if (active_command == L"delete")
+    else if (m_command == "delete")
     {
         std::error_code ec;
-        std::string last_game;
-        if (std::getline(std::ifstream(recent), last_game) && fs::path(last_game).wstring() == selected)
-        {
-            fs::remove(recent, ec);
-        }
-        selected.clear();
+        const auto recent = m_preferences / "last-game.txt";
+        if (first_line(recent) == m_command_game) { fs::remove(recent, ec); }
+        report("Deleted " + m_command_game, false);
     }
     load_library();
-    if (page == patch_page) show_patches();
+    if (m_page == e_page::patches && !m_selected.empty()) { show_patches(); }
 }
 
-std::wstring from_utf8(const std::string& text)
+void c_launcher::clear_log(const std::string& text)
 {
-    if (text.empty()) return {};
-    std::wstring result(text.size(), 0);
-    result.resize(MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
-                                       result.data(), static_cast<int>(result.size())));
-    return result;
+    m_lines.clear();
+    m_marked.clear();
+    m_first_line = 0;
+    m_longest_line = 0;
+    append_log(text);
 }
 
-void load_sections(int path_id, int combo_id, const std::string& active = {})
+void c_launcher::append_log(const std::string& text)
 {
-    const auto combo = controls[combo_id];
-    SendMessageW(combo, CB_RESETCONTENT, 0, 0);
-    if (value(path_id).empty()) return;
+    if (text.empty()) { return; }
+    for (std::size_t start = 0; start < text.size();)
+    {
+        const auto end = std::min(text.find('\n', start), text.size());
+        auto line = text.substr(start, end - start);
+        // The font has no picture for a tab, and columns should line up.
+        for (std::size_t tab; (tab = line.find('\t')) != std::string::npos;) { line.replace(tab, 1, 8 - tab % 8, ' '); }
+        m_longest_line = std::max(m_longest_line,
+            m_mono->CalcTextSizeA(k_mono, FLT_MAX, 0, line.data(), line.data() + line.size()).x);
+        m_lines.push_back(std::move(line));
+        start = end + 1;
+    }
+    while (m_lines.size() > k_log_lines)
+    {
+        m_lines.pop_front();
+        m_marked.erase(m_first_line++);
+    }
+    if (m_following) { m_to_latest = true; }
+}
+
+void c_launcher::load_sections(const std::string& path, s_sections& sections, const std::string& active)
+{
+    sections = {};
+    if (path.empty()) { return; }
     try
     {
-        const auto parsed = ps2ctl::read_pnach({fs::path(value(path_id))}, {});
-        int choice = -1;
-        if (!parsed.m_patches.empty())
+        auto parsed = ps2ctl::read_pnach({text_path(path)}, {});
+        sections.m_ungrouped = !parsed.m_patches.empty();
+        sections.m_names = std::move(parsed.m_sections);
+        if (sections.m_ungrouped) { sections.m_choice = 0; }
+        for (int i = sections.m_ungrouped ? 1 : 0; i < sections.count(); ++i)
         {
-            SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Ungrouped writes only"));
-            choice = 0;
+            if (sections.label(i) == active) { sections.m_choice = i; }
         }
-        for (const auto& section : parsed.m_sections)
-        {
-            const auto index = SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(from_utf8(section).c_str()));
-            SendMessageW(combo, CB_SETITEMDATA, index, 1);
-            if (section == active) choice = static_cast<int>(index);
-        }
-        if (choice < 0 && SendMessageW(combo, CB_GETCOUNT, 0, 0) == 1) choice = 0;
-        SendMessageW(combo, CB_SETCURSEL, choice, 0);
-        failed = false;
-        status = choice < 0 ? L"Select one patch section." : L"Ready";
-        refresh();
+        if (sections.count() == 1) { sections.m_choice = 0; }
+        if (sections.count() == 0) { return error("No patches for the PS2's main processor in this file."); }
+        report(sections.m_choice < 0 ? "Select one patch section." : "Ready", false);
     }
-    catch (const std::exception& e)
+    catch (const std::exception& ex)
     {
-        error(from_utf8(e.what()));
+        error(ex.what());
     }
 }
 
-bool append_section(strings& args, int id, const wchar_t* option)
+bool c_launcher::append_section(strings& args, const s_sections& sections, const char* option)
 {
-    const auto index = SendMessageW(controls[id], CB_GETCURSEL, 0, 0);
-    if (index == CB_ERR)
+    if (sections.m_choice < 0)
     {
-        error(L"Choose a supported PNACH section first.");
+        error("Choose a supported PNACH section first.");
         return false;
     }
-    if (SendMessageW(controls[id], CB_GETITEMDATA, index, 0) == 1)
+    if (!sections.m_ungrouped || sections.m_choice > 0)
     {
-        args.insert(args.end(), {option, value(id)});
+        args.insert(args.end(), {option, sections.label(sections.m_choice)});
     }
     return true;
 }
 
-void show_patches()
+void c_launcher::show_patches()
 {
-    page = patch_page;
-    const auto game = root / "games" / selected;
+    m_page = e_page::patches;
+    const auto game = m_root / "games" / text_path(m_selected);
     const auto source = game / "patch-source.pnach";
-    set(profile_path, fs::is_regular_file(source) ? source.wstring() : L"");
+    std::error_code ec;
+    m_patch = fs::is_regular_file(source, ec) ? path_text(source) : "";
     std::ifstream selection(game / "patch-selection.txt");
     std::string aspect, section;
     std::getline(selection, aspect);
     std::getline(selection, section);
-    active_patch = fs::exists(game / "patch-pending") ? L"Rebuild incomplete" :
-        !fs::exists(game / "patches.txt") ? L"Off" : section.empty() ? L"Custom writes" : from_utf8(section);
-    load_sections(profile_path, profile_section, section);
-    refresh();
+    m_active_patch = fs::exists(game / "patch-pending", ec) ? "Rebuild incomplete" :
+        !fs::exists(game / "patches.txt", ec) ? "Off" : section.empty() ? "Custom writes" : section;
+    load_sections(m_patch, m_patch_sections, section);
 }
 
-std::future<std::wstring> transfer;
-
-void choose_destination()
+void c_launcher::pick(e_pick kind)
 {
-    IFileOpenDialog* picker{};
-    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&picker))))
+    if (m_picking) { return; }
+    static constexpr SDL_DialogFileFilter k_discs[] = {
+        {"Disc images and archives", "iso;bin;img;cue;zip;7z"}, {"All files", "*"}};
+    static constexpr SDL_DialogFileFilter k_patches[] = {{"PCSX2 patches", "pnach"}, {"All files", "*"}};
+    static constexpr SDL_DialogFileFilter k_compilers[] = {{"LLVM compiler", "exe"}};
+    m_picking = true;
+    auto* request = new s_picked{kind, m_selected, {}, {}};
+    switch (kind)
     {
-        return error(L"Could not open the folder picker.");
-    }
-    picker->SetTitle(L"Choose a parent folder for the game");
-    IShellItem* item{};
-    PWSTR path{};
-    if (SUCCEEDED(picker->SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)) &&
-        SUCCEEDED(picker->Show(window_handle)) && SUCCEEDED(picker->GetResult(&item)))
-    {
-        item->GetDisplayName(SIGDN_FILESYSPATH, &path);
-        item->Release();
-    }
-    picker->Release();
-    if (!path)
-    {
-        return;
-    }
-    const fs::path parent(path);
-    CoTaskMemFree(path);
-    const auto link = root / "games" / selected;
-    const auto prompt = L"Move the disc, saves, patches and recordings to\n" + (parent / selected).wstring() +
-        L"?\n\nGenerated code and builds stay here. Close any other programs using this game first.";
-    if (MessageBoxW(window_handle, prompt.c_str(), L"Move game", MB_OKCANCEL | MB_ICONQUESTION) != IDOK)
-    {
-        return;
-    }
-    if (!SetTimer(window_handle, 2, 150, nullptr))
-    {
-        return error(L"Cannot start the move timer.");
-    }
-    try
-    {
-        transfer = std::async(std::launch::async, game_storage::relocate, link, parent);
-        moving = true;
-        failed = false;
-        status = L"Moving " + selected + L" to " + parent.wstring();
-        refresh();
-    }
-    catch (const std::exception&)
-    {
-        KillTimer(window_handle, 2);
-        error(L"Could not start the move.");
+    case e_pick::disc:
+        SDL_ShowOpenFileDialog(dialog_closed, request, m_window, k_discs, 2, nullptr, false);
+        break;
+    case e_pick::import_patch:
+    case e_pick::patch:
+        SDL_ShowOpenFileDialog(dialog_closed, request, m_window, k_patches, 2, nullptr, false);
+        break;
+    case e_pick::compiler:
+        SDL_ShowOpenFileDialog(dialog_closed, request, m_window, k_compilers, 1, nullptr, false);
+        break;
+    case e_pick::destination:
+        SDL_ShowOpenFolderDialog(dialog_closed, request, m_window, nullptr, false);
+        break;
     }
 }
 
-void finish_move()
+void c_launcher::picked(const s_picked& result)
 {
-    if (!moving || transfer.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+    m_picking = false;
+    if (!result.m_problem.empty()) { return error("Could not open the file dialog: " + result.m_problem); }
+    if (result.m_path.empty()) { return; }
+    const auto path = text_path(result.m_path);
+    switch (result.m_kind)
     {
-        return;
+    case e_pick::disc:
+        m_disc = result.m_path;
+        if (m_new_id.empty()) { m_new_id = suggested_id(path); }
+        break;
+    case e_pick::import_patch:
+        m_import_patch = result.m_path;
+        load_sections(m_import_patch, m_import_sections);
+        break;
+    case e_pick::patch:
+        m_patch = result.m_path;
+        load_sections(m_patch, m_patch_sections);
+        break;
+    case e_pick::compiler:
+        m_llvm = path_text(path.parent_path().parent_path());
+        break;
+    case e_pick::destination:
+        m_dialog = s_dialog{"Move game", "Move the disc, saves, patches and recordings to\n" +
+            path_text(path / text_path(result.m_game)) + "?\n\nGenerated code and builds stay here. "
+            "Close any other programs using this game first.", "Move",
+            [this, game = result.m_game, path] { relocate(game, path); }};
+        break;
     }
-    KillTimer(window_handle, 2);
-    moving = false;
-    std::wstring message;
+}
+
+void c_launcher::relocate(const std::string& game, const fs::path& parent)
+{
+    if (busy()) { return error("Wait for the current command to finish before moving a game."); }
     try
     {
-        message = transfer.get();
+        m_transfer = std::async(std::launch::async, [link = m_root / "games" / text_path(game), parent]
+        {
+            std::string problem;
+            try { problem = game_storage::relocate(link, parent); }
+            catch (const std::exception& ex) { problem = ex.what(); }
+            wake();
+            return problem;
+        });
+        report("Moving " + game + " to " + path_text(parent), false);
+    }
+    catch (const std::system_error&)
+    {
+        error("Could not start the move.");
+    }
+}
+
+void c_launcher::finish_move()
+{
+    const auto problem = m_transfer.get();
+    if (problem.empty()) { report("Moved " + m_selected, false); }
+    else
+    {
+        report("Check game location", true);
+        explain("Move game", problem);
+    }
+    load_library();
+}
+
+void c_launcher::play(bool fullscreen)
+{
+    if (m_selected.empty() || busy()) { return; }
+    remember(m_selected);
+    strings args{"run", m_selected};
+    if (fullscreen) { args.emplace_back("--fullscreen"); }
+    start(args);
+}
+
+void c_launcher::play_in_browser()
+{
+    m_next = {"serve", m_selected};
+    start({"build", m_selected});
+}
+
+void c_launcher::save_name()
+{
+    if (!valid_id(m_new_name)) { return error("Use letters, numbers, underscores and hyphens only."); }
+    if (m_new_name != m_selected)
+    {
+        try
+        {
+            const auto problem = game_storage::rename_game(m_root, m_selected, m_new_name);
+            if (!problem.empty()) { return explain("Rename game", problem); }
+        }
+        catch (const std::exception& ex)
+        {
+            return error(ex.what());
+        }
+        m_selected = m_new_name;
+        remember(m_selected);
+    }
+    report("Ready", false);
+    show(e_page::library, "Play");
+    load_library();
+}
+
+void c_launcher::delete_game()
+{
+    try
+    {
+        const auto data = game_files::data_directory(m_root, m_selected);
+        m_dialog = s_dialog{"Delete game", "Permanently delete " + m_selected + "?\n\n" + path_text(data) +
+            "\n\nThis removes the imported disc, memory cards, patches, recordings, generated code and this "
+            "game's builds. Existing backups are kept, and so is a disc image that is only linked here.\n\n"
+            "This cannot be undone. Close any other programs using the game first.", "Delete",
+            [this, game = m_selected] { start({"delete", game, "--yes"}); }};
     }
     catch (const std::exception& ex)
     {
-        message = from_utf8(ex.what());
-    }
-    failed = !message.empty();
-    status = failed ? L"Check game location" : L"Moved " + selected;
-    load_library();
-    if (failed)
-    {
-        MessageBoxW(window_handle, message.c_str(), L"Move game", MB_ICONWARNING);
+        error(ex.what());
     }
 }
 
-bool valid_id(const std::wstring& id)
+void c_launcher::import_game(bool confirmed)
 {
-    return !id.empty() && id.find_first_not_of(L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") == std::wstring::npos;
+    if (!valid_id(m_new_id)) { return error("Choose a valid profile name."); }
+    if (m_disc.empty()) { return error("Choose a disc image first."); }
+    strings args{"port", m_new_id, m_disc, "--native-only"};
+    if (!m_import_patch.empty())
+    {
+        args.insert(args.end(), {"--pnach", m_import_patch});
+        if (!append_section(args, m_import_sections, "--pnach-section")) { return; }
+    }
+    std::error_code ec;
+    if (!confirmed && fs::exists(m_root / "games" / text_path(m_new_id) / "boot.txt", ec))
+    {
+        m_dialog = s_dialog{"Confirm import", "Reimport the existing profile " + m_new_id +
+            "? Its disc and patches may be replaced.", "Reimport", [this] { import_game(true); }};
+        return;
+    }
+    m_next = {"run", m_new_id};
+    start(args);
 }
 
-void save_name()
+void c_launcher::apply_patch(bool then_play)
 {
-    const auto id = value(new_name);
-    if (!valid_id(id))
+    if (m_patch.empty()) { return error("Choose a PNACH file first."); }
+    strings args{"patches", m_selected, "apply", m_patch};
+    if (!append_section(args, m_patch_sections, "--section")) { return; }
+    if (then_play) { m_next = {"run", m_selected}; }
+    start(args);
+}
+
+void c_launcher::set_up(bool browser)
+{
+    strings args{"setup"};
+    if (!browser) { args.emplace_back("--native-only"); }
+#ifdef _WIN32
+    auto sdk = text_path(m_llvm);
+    if (sdk.filename() == "clang-cl.exe") { sdk = sdk.parent_path(); }
+    if (sdk.filename() == "bin") { sdk = sdk.parent_path(); }
+    if (!sdk.empty()) { args.insert(args.end(), {"--llvm", path_text(sdk)}); }
+#endif
+    start(args);
+}
+
+bool c_launcher::can_close()
+{
+    // Closing the window also ends the browser server, and nothing else.
+    if (!moving() && (!m_process.running() || m_command == "serve")) { return true; }
+    explain("PS2 Web Recomp", "Close the game or wait for the current command to finish.");
+    return false;
+}
+
+// Widgets take unscaled layout units.
+
+void c_launcher::label(const std::string& text, float x, float y, float w, float h, float size, ImU32 color)
+{
+    ImGui::PushFont(nullptr, size);
+    const auto origin = ImGui::GetWindowPos();
+    const auto extent = ImGui::CalcTextSize(text.data(), text.data() + text.size());
+    const ImVec2 from{origin.x + px(x), origin.y + px(y) + std::max(0.0f, std::floor((px(h) - extent.y) / 2))};
+    const ImVec2 to{origin.x + px(x + w), origin.y + px(y + h)};
+    ImGui::PushStyleColor(ImGuiCol_Text, color);
+    ImGui::RenderTextEllipsis(ImGui::GetWindowDrawList(), from, to, to.x, text.data(), text.data() + text.size(), &extent);
+    ImGui::PopStyleColor();
+    ImGui::PopFont();
+    if (extent.x > px(w) && ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(from, to))
     {
-        return error(L"Use letters, numbers, underscores and hyphens only.");
-    }
-    if (id != selected)
-    {
-        try
+        ImGui::SetNextWindowSizeConstraints({0, 0}, {px(600), FLT_MAX});
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2{px(8), px(6)});
+        if (ImGui::BeginTooltip())
         {
-            const auto problem = game_storage::rename_game(root, selected, id);
-            if (!problem.empty())
+            ImGui::PushTextWrapPos(px(584));
+            ImGui::TextUnformatted(text.data(), text.data() + text.size());
+            ImGui::PopTextWrapPos();
+            ImGui::EndTooltip();
+        }
+        ImGui::PopStyleVar();
+    }
+}
+
+bool c_launcher::button(const char* text, float x, float y, float w, float h, bool accent, bool enabled)
+{
+    ImGui::SetCursorPos({px(x), px(y)});
+    ImGui::BeginDisabled(!enabled);
+    if (m_focus && enabled && std::string_view(m_focus) == text)
+    {
+        ImGui::SetKeyboardFocusHere();
+        m_focus = nullptr;
+    }
+    if (accent)
+    {
+        ImGui::PushStyleColor(ImGuiCol_Button, k_mint);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(150, 245, 222, 255));
+        ImGui::PushStyleColor(ImGuiCol_Text, k_background);
+    }
+    // Two buttons with one text share a page but never a place.
+    ImGui::PushID(static_cast<int>(x));
+    ImGui::PushID(static_cast<int>(y));
+    const bool pressed = ImGui::Button(text, {px(w), px(h)});
+    ImGui::PopID();
+    ImGui::PopID();
+    if (accent) { ImGui::PopStyleColor(3); }
+    ImGui::EndDisabled();
+    return pressed;
+}
+
+bool c_launcher::input(const char* id, std::string& value, float x, float y, float w, bool enabled)
+{
+    ImGui::SetCursorPos({px(x), px(y)});
+    ImGui::SetNextItemWidth(px(w));
+    ImGui::BeginDisabled(!enabled);
+    if (m_focus && enabled && std::string_view(m_focus) == id)
+    {
+        ImGui::SetKeyboardFocusHere();
+        m_focus = nullptr;
+    }
+    const bool entered = ImGui::InputText(id, &value, ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll);
+    ImGui::EndDisabled();
+    return entered;
+}
+
+bool c_launcher::row(const std::string& text, bool chosen, float height, ImGuiSelectableFlags flags)
+{
+    const auto from = ImGui::GetCursorScreenPos();
+    const bool pressed = ImGui::Selectable("##row", chosen, flags, {0, height});
+    const auto* font = ImGui::GetFont();
+    const ImVec2 at{from.x + px(8), from.y + std::floor((height - ImGui::GetFontSize()) / 2)};
+    ImGui::GetWindowDrawList()->AddText(const_cast<ImFont*>(font), ImGui::GetFontSize(), at,
+        ImGui::GetColorU32(chosen ? k_mint : k_ink), text.data(), text.data() + text.size());
+    return pressed;
+}
+
+bool c_launcher::combo(const char* id, int& choice, int count, const std::function<std::string(int)>& text,
+                       float x, float y, float w, bool enabled)
+{
+    ImGui::SetCursorPos({px(x), px(y)});
+    ImGui::SetNextItemWidth(px(w));
+    ImGui::BeginDisabled(!enabled || count == 0);
+    bool changed = false;
+    const auto preview = choice >= 0 && choice < count ? text(choice) : std::string();
+    if (ImGui::BeginCombo(id, preview.c_str()))
+    {
+        for (int i = 0; i < count; ++i)
+        {
+            ImGui::PushID(i);
+            if (row(text(i), i == choice, px(28), 0))
             {
-                MessageBoxW(window_handle, problem.c_str(), L"Rename game", MB_ICONWARNING);
-                return;
+                choice = i;
+                changed = true;
             }
+            if (i == choice) { ImGui::SetItemDefaultFocus(); }
+            ImGui::PopID();
         }
-        catch (const std::exception& ex)
-        {
-            return error(from_utf8(ex.what()));
-        }
-        selected = id;
-        std::ofstream(recent) << fs::path(id).string();
+        ImGui::EndCombo();
     }
-    failed = false;
-    status = L"Ready";
-    page = library;
-    load_library();
-    SetFocus(controls[games]);
+    ImGui::EndDisabled();
+    return changed;
 }
 
-void action(int id)
+void c_launcher::section_combo(const char* id, s_sections& sections, float x, float y, float w)
 {
-    if (moving)
+    combo(id, sections.m_choice, sections.count(), [&sections](int i) { return sections.label(i); }, x, y, w, !busy());
+}
+
+void c_launcher::draw_header()
+{
+    label("PS2", 26, 14, 68, 46, k_title, k_mint);
+    label("Web Recomp", 103, 17, 220, 42, k_normal, k_ink);
+    const float x = m_width - k_width;
+    if (button("Library", x + 386, 18, 122, 40, m_page == e_page::library, !busy()))
     {
-        return;
-    }
-    if (id == follow_output)
-    {
-        following = !following;
-        set(follow_output, following ? L"Follow output (on)" : L"Follow output (off)");
-        InvalidateRect(controls[follow_output], nullptr, TRUE);
-        if (following)
-        {
-            scroll_to_latest();
-        }
-        return;
-    }
-    if (id == log_open)
-    {
-        if (!log_path.empty()) ShellExecuteW(window_handle, L"open", L"notepad.exe", quote(log_path.wstring()).c_str(), nullptr, SW_SHOW);
-        return;
-    }
-    if (process_handle)
-    {
-        if (id == stop && serving) TerminateProcess(process_handle, 0);
-        return;
-    }
-    switch (id)
-    {
-    case rename_game:
-        page = rename_page;
-        set(new_name, selected);
-        refresh();
-        SetFocus(controls[new_name]);
-        SendMessageW(controls[new_name], EM_SETSEL, 0, -1);
-        break;
-    case confirm_name:
-        save_name();
-        break;
-    case backup_game:
-        start({L"backup", selected});
-        break;
-    case delete_game:
-    {
-        try
-        {
-            const auto data = game_files::data_directory(root, fs::path(selected).string());
-            const auto prompt = L"Permanently delete " + selected + L"?\n\n" +
-                data.wstring() + L"\n\nThis removes the imported disc, memory cards, patches, recordings, "
-                L"generated code and this game's builds. Existing backups are kept.\n\n"
-                L"This cannot be undone. Close any other programs using the game first.";
-            if (MessageBoxW(window_handle, prompt.c_str(), L"Delete game", MB_YESNO | MB_DEFBUTTON2 |
-                            MB_ICONWARNING) == IDYES)
-            {
-                start({L"delete", selected, L"--yes"});
-            }
-        }
-        catch (const std::exception& ex)
-        {
-            error(from_utf8(ex.what()));
-        }
-        break;
-    }
-    case move_game:
-        choose_destination();
-        break;
-    case cancel_name:
-        failed = false;
-        status = L"Ready";
-        [[fallthrough]];
-    case home:
-        page = library;
+        show(e_page::library, "Play");
         load_library();
-        break;
-    case add:
-    case setup:
-        page = id == add ? add_game : settings;
-        refresh();
-        break;
-    case options:
-        page = graphics;
-        display_graphics(read_graphics(selected));
-        refresh();
-        SetFocus(controls[render_scale]);
-        break;
-    case defaults:
-        display_graphics({});
-        break;
-    case save_options:
-    case save_play:
-        if (!save_graphics())
-        {
-            return error(L"Could not save graphics options for " + selected);
-        }
-        page = library;
-        failed = false;
-        status = L"Graphics options saved for " + selected;
-        refresh();
-        SetFocus(controls[play]);
-        if (id == save_play)
-        {
-            action(play);
-        }
-        break;
-    case image_pick:
-        browse(image_path, L"Disc images and archives\0*.iso;*.bin;*.img;*.cue;*.zip;*.7z\0\0");
-        break;
-    case patches:
-        show_patches();
-        break;
-    case profile_pick:
-        browse(profile_path, L"PCSX2 patches\0*.pnach\0\0");
-        load_sections(profile_path, profile_section);
-        break;
-    case profile_apply:
-    case profile_play:
-    {
-        if (value(profile_path).empty()) return error(L"Choose a PNACH file first.");
-        strings args{L"patches", selected, L"apply", value(profile_path)};
-        if (!append_section(args, profile_section, L"--section")) return;
-        if (id == profile_play) queue_next = {L"run", selected};
-        start(args);
-        break;
     }
-    case profile_clear:
-        start({L"patches", selected, L"clear"});
-        break;
-    case patch_pick:
-        browse(patch_path, L"PCSX2 patches\0*.pnach\0\0");
-        load_sections(patch_path, import_section);
-        break;
-    case llvm_pick:
-        browse(llvm_path, L"LLVM compiler\0clang-cl.exe\0\0");
-        break;
-    case install:
-    case install_web:
+    if (button("+ Add game", x + 518, 18, 132, 40, m_page == e_page::add_game, !busy())) { show(e_page::add_game, nullptr); }
+    if (button("Setup", x + 660, 18, 122, 40, m_page == e_page::settings, !busy())) { show(e_page::settings, nullptr); }
+    if (button("Options", x + 792, 18, 122, 40, m_page == e_page::graphics, !busy() && !m_selected.empty()))
     {
-        strings args{L"setup"};
-        if (id == install) args.push_back(L"--native-only");
-        fs::path sdk(value(llvm_path));
-        if (sdk.filename() == L"clang-cl.exe") sdk = sdk.parent_path();
-        if (sdk.filename() == L"bin") sdk = sdk.parent_path();
-        if (!sdk.empty()) args.insert(args.end(), {L"--llvm", sdk.wstring()});
-        start(args);
-        break;
-    }
-    case import_game:
-    {
-        const auto name = value(game_name);
-        if (!valid_id(name))
-            return error(L"Choose a valid profile name.");
-        if (value(image_path).empty()) return error(L"Choose a disc image first.");
-        if (fs::exists(root / "games" / name / "boot.txt") &&
-            MessageBoxW(window_handle, L"Reimport this existing profile? Its disc and patches may be replaced.",
-                        L"Confirm import", MB_OKCANCEL | MB_ICONWARNING) != IDOK) return;
-        strings args{L"port", name, value(image_path), L"--native-only"};
-        if (!value(patch_path).empty())
-        {
-            args.insert(args.end(), {L"--pnach", value(patch_path)});
-            if (!append_section(args, import_section, L"--pnach-section")) return;
-        }
-        queue_next = {L"run", name};
-        start(args);
-        break;
-    }
-    case play:
-    case fullscreen:
-        if (!selected.empty())
-        {
-            std::error_code ec;
-            fs::create_directories(preferences, ec);
-            std::ofstream(recent) << fs::path(selected).string();
-            strings args{L"run", selected};
-            if (id == fullscreen) args.push_back(L"--fullscreen");
-            start(args);
-        }
-        break;
-    case rebuild:
-        start({L"build", selected, L"--native"});
-        break;
-    case web:
-        queue_next = {L"serve", selected};
-        start({L"build", selected});
-        break;
-    case folder:
-        ShellExecuteW(window_handle, L"open", (root / "games" / selected).c_str(), nullptr, nullptr, SW_SHOW);
-        break;
+        m_graphics = read_graphics(m_selected);
+        show(e_page::graphics, nullptr);
     }
 }
 
-void game_menu(LPARAM coordinates)
+void c_launcher::draw_games()
 {
-    if (page != library || moving || process_handle)
+    ImGui::SetCursorPos({px(k_margin), px(116)});
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
+    ImGui::BeginChild("games", {px(224), px(240)}, ImGuiChildFlags_NavFlattened);
+    ImGui::BeginDisabled(busy());
+    for (std::size_t i = 0; i < m_games.size(); ++i)
     {
-        return;
-    }
-    const HWND list_handle = controls[games];
-    POINT point{static_cast<short>(LOWORD(coordinates)), static_cast<short>(HIWORD(coordinates))};
-    RECT row{};
-    if (point.x == -1 && point.y == -1)
-    {
-        const auto index = SendMessageW(list_handle, LB_GETCURSEL, 0, 0);
-        if (index == LB_ERR || SendMessageW(list_handle, LB_GETITEMRECT, index, reinterpret_cast<LPARAM>(&row)) == LB_ERR)
+        const auto& game = m_games[i];
+        const bool chosen = game == m_selected;
+        ImGui::PushID(game.c_str());
+        if (row(game, chosen, px(40), ImGuiSelectableFlags_SelectOnNav | ImGuiSelectableFlags_AllowDoubleClick) && !chosen)
         {
-            return;
+            select(game);
         }
-        point = {row.left + px(18), row.bottom};
-        ClientToScreen(list_handle, &point);
-    }
-    else
-    {
-        POINT client = point;
-        ScreenToClient(list_handle, &client);
-        const auto hit = SendMessageW(list_handle, LB_ITEMFROMPOINT, 0, MAKELPARAM(client.x, client.y));
-        if (HIWORD(hit) || SendMessageW(list_handle, LB_GETITEMRECT, LOWORD(hit), reinterpret_cast<LPARAM>(&row)) == LB_ERR ||
-            !PtInRect(&row, client))
+        const bool focused = ImGui::IsItemFocused();
+        const bool hovered = ImGui::IsItemHovered();
+        if (chosen && m_reveal_selected)
         {
-            return;
+            ImGui::SetScrollHereY();
+            m_reveal_selected = false;
         }
-        if (SendMessageW(list_handle, LB_GETCURSEL, 0, 0) != LOWORD(hit))
+        if (hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) { play(false); }
+        if (focused && !busy())
         {
-            SendMessageW(list_handle, LB_SETCURSEL, LOWORD(hit), 0);
-            select_game();
-            UpdateWindow(list_handle);
-            UpdateWindow(window_handle);
+            if (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false)) { play(false); }
+            if (ImGui::IsKeyPressed(ImGuiKey_F2, false))
+            {
+                m_new_name = m_selected;
+                show(e_page::rename, "##name");
+            }
+            if (ImGui::IsKeyPressed(ImGuiKey_Menu, false) ||
+                (ImGui::GetIO().KeyShift && ImGui::IsKeyPressed(ImGuiKey_F10, false)))
+            {
+                m_menu_position = {ImGui::GetItemRectMin().x + px(18), ImGui::GetItemRectMax().y};
+                m_open_game_menu = true;
+            }
         }
+        if (hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right))
+        {
+            if (!chosen) { select(game); }
+            m_menu_position = ImGui::GetMousePos();
+            m_open_game_menu = true;
+        }
+        ImGui::PopID();
     }
-    SetFocus(list_handle);
-    HMENU menu = CreatePopupMenu();
-    if (!menu)
+    ImGui::EndDisabled();
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+}
+
+void c_launcher::draw_game_menu()
+{
+    if (m_open_game_menu)
     {
-        return;
+        ImGui::OpenPopup("game menu");
+        ImGui::SetNextWindowPos(m_menu_position);
+        m_open_game_menu = false;
     }
-    AppendMenuW(menu, MF_STRING, play, L"&Play\tEnter");
-    AppendMenuW(menu, MF_STRING, fullscreen, L"Play &fullscreen");
-    AppendMenuW(menu, MF_STRING, web, L"Play in &browser");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, patches, L"Pa&tches...");
-    AppendMenuW(menu, MF_STRING, options, L"&Options...");
-    AppendMenuW(menu, MF_STRING, rebuild, L"Reb&uild");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, folder, L"Open game fol&der");
-    AppendMenuW(menu, MF_STRING, rename_game, L"&Rename...\tF2");
-    AppendMenuW(menu, MF_STRING, move_game, L"&Move...");
-    AppendMenuW(menu, MF_STRING, backup_game, L"Bac&k up game");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, delete_game, L"&Delete game...");
-    SetMenuDefaultItem(menu, play, FALSE);
-    const int command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-                                      point.x, point.y, 0, window_handle, nullptr);
-    DestroyMenu(menu);
-    if (command)
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2{px(10), px(8)});
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{px(8), px(8)});
+    if (ImGui::BeginPopup("game menu"))
     {
-        action(command);
+        if (busy()) { ImGui::CloseCurrentPopup(); }
+        if (ImGui::MenuItem("Play", "Enter")) { play(false); }
+        if (ImGui::MenuItem("Play fullscreen")) { play(true); }
+        if (ImGui::MenuItem("Play in browser")) { play_in_browser(); }
+        ImGui::Separator();
+        if (ImGui::MenuItem("Patches...")) { show_patches(); }
+        if (ImGui::MenuItem("Options..."))
+        {
+            m_graphics = read_graphics(m_selected);
+            show(e_page::graphics, nullptr);
+        }
+        if (ImGui::MenuItem("Rebuild")) { start({"build", m_selected, "--native"}); }
+        ImGui::Separator();
+        if (ImGui::MenuItem("Open game folder") && !open_path(m_root / "games" / text_path(m_selected)))
+        {
+            error(std::string("Could not open the folder: ") + SDL_GetError());
+        }
+        if (ImGui::MenuItem("Rename...", "F2"))
+        {
+            m_new_name = m_selected;
+            show(e_page::rename, "##name");
+        }
+        if (ImGui::MenuItem("Move...", nullptr, false, !m_picking)) { pick(e_pick::destination); }
+        if (ImGui::MenuItem("Back up game")) { start({"backup", m_selected}); }
+        ImGui::Separator();
+        if (ImGui::MenuItem("Delete game...")) { delete_game(); }
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleVar(2);
+}
+
+void c_launcher::draw_banner()
+{
+    const auto origin = ImGui::GetWindowPos();
+    auto* list = ImGui::GetWindowDrawList();
+    const auto at = [&](float x, float y) { return ImVec2{origin.x + px(x), origin.y + px(y)}; };
+    list->AddRectFilled(at(272, 89), at(right(), 286), k_panel);
+    // Draw a perspective grid on the right of the game banner.
+    const float left = right() - 230;
+    list->PushClipRect(at(272, 89), at(right(), 286));
+    for (int i = 0; i < 20; ++i)
+    {
+        std::array<ImVec2, 116> points;
+        for (std::size_t j = 0; j < points.size(); ++j)
+        {
+            const auto x = static_cast<float>(j) * 2;
+            const float t = x * 0.027f + static_cast<float>(i) * 0.12f;
+            points[j] = at(left + x, 166 + static_cast<float>(i) * 4 +
+                           (36 * std::sin(t) + 14 * std::cos(t * 1.6f)) * x / 230);
+        }
+        list->AddPolyline(points.data(), static_cast<int>(points.size()), IM_COL32(36, 65 + i * 3, 88 + i * 3, 255),
+                          px(1));
+    }
+    list->PopClipRect();
+    std::string platform = std::string("NATIVE   /   ") + SDL_GetPlatform();
+    std::transform(platform.begin(), platform.end(), platform.begin(), [](char ch) { return static_cast<char>(SDL_toupper(ch)); });
+    const float w = left - 300;
+    label(platform, 296, 108, w, 23, k_small, k_mint);
+    label(m_selected.empty() ? "Add your first game" : m_selected, 295, 140, w, 56, k_title, k_ink);
+    label(m_selected.empty() ? "Choose Add game to import a disc image." : m_summary, 297, 211, w, 28, k_normal, k_muted);
+}
+
+void c_launcher::draw_library()
+{
+    label("YOUR GAMES", 27, 84, 215, 24, k_small, k_muted);
+    draw_games();
+    label("Right-click for game actions", 27, 365, 239, 24, k_small, k_muted);
+    draw_banner();
+    const bool ready = !busy() && !m_selected.empty();
+    if (button("Play", 272, 301, 118, 52, true, ready)) { play(false); }
+    if (button("Fullscreen", 398, 301, 110, 52, false, ready)) { play(true); }
+    if (button("Patches", 516, 301, 100, 52, false, ready)) { show_patches(); }
+    if (button("Browser", 624, 301, 94, 52, false, ready)) { play_in_browser(); }
+    if (button("Rebuild", 726, 301, 92, 52, false, ready)) { start({"build", m_selected, "--native"}); }
+    if (button("Folder", 826, 301, 88, 52, false, ready) && !open_path(m_root / "games" / text_path(m_selected)))
+    {
+        error(std::string("Could not open the folder: ") + SDL_GetError());
     }
 }
 
-HFONT font(int size, int weight, const wchar_t* face = L"Segoe UI")
+void c_launcher::draw_add_game()
 {
-    return CreateFontW(-px(size), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                      OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, face);
+    const float edge = right();
+    label("Add a game", 26, 78, 460, 46, k_title, k_ink);
+    label("Profile name", 27, 138, 180, 30, k_normal, k_muted);
+    label("Letters, numbers, underscores and hyphens", 530, 138, edge - 530, 30, k_small, k_muted);
+    input("##id", m_new_id, 212, 138, 302, !busy());
+    label("Disc image", 27, 192, 180, 30, k_normal, k_muted);
+    input("##disc", m_disc, 212, 192, edge - 340, !busy());
+    if (button("Browse...", edge - 116, 187, 116, 40, false, !busy() && !m_picking)) { pick(e_pick::disc); }
+    label("PNACH (optional)", 27, 246, 180, 30, k_normal, k_muted);
+    input("##import patch", m_import_patch, 212, 246, edge - 340, !busy());
+    if (ImGui::IsItemDeactivatedAfterEdit()) { load_sections(m_import_patch, m_import_sections); }
+    if (button("Browse...", edge - 116, 241, 116, 40, false, !busy() && !m_picking)) { pick(e_pick::import_patch); }
+    label("Section", 27, 300, 180, 30, k_normal, k_muted);
+    section_combo("##import section", m_import_sections, 212, 300, edge - 459);
+    if (button("Import and play", edge - 216, 300, 216, 50, true, !busy())) { import_game(false); }
 }
 
-void initialize()
+void c_launcher::draw_graphics()
 {
-    normal = font(16, FW_NORMAL);
-    bold = font(16, FW_SEMIBOLD);
-    title = font(34, FW_BOLD);
-    small_font = font(14, FW_SEMIBOLD);
-    mono = font(14, FW_NORMAL, L"Consolas");
-    field_brush = CreateSolidBrush(field);
-    button(home, L"Library", 386, 18, 122);
-    button(add, L"+ Add game", 518, 18, 132);
-    button(setup, L"Setup", 660, 18, 122);
-    button(options, L"Options", 792, 18, 122);
-    control(games, L"LISTBOX", L"", LBS_NOTIFY | LBS_SORT | LBS_HASSTRINGS | LBS_OWNERDRAWFIXED |
-            LBS_NOINTEGRALHEIGHT | WS_VSCROLL, 26, 116, 224, 240, normal);
-    SendMessageW(controls[games], LB_SETITEMHEIGHT, 0, px(40));
-    button(play, L"Play", 272, 301, 118, 52);
-    button(fullscreen, L"Fullscreen", 398, 301, 110, 52);
-    button(patches, L"Patches", 516, 301, 100, 52);
-    button(web, L"Browser", 624, 301, 94, 52);
-    button(rebuild, L"Rebuild", 726, 301, 92, 52);
-    button(folder, L"Folder", 826, 301, 88, 52);
-    const auto dropdown = [](int id, int y, const strings& choices)
+    label("Graphics    /    " + m_selected, 26, 78, right() - 26, 46, k_title, k_ink);
+    label("Internal resolution", 27, 145, 204, 30, k_normal, k_ink);
+    label("Texture upscaling", 27, 199, 204, 30, k_normal, k_ink);
+    label("Sprite UV clamp", 27, 253, 204, 30, k_normal, k_ink);
+    const float w = right() - 480;
+    label("Higher scales use more GPU memory.", 480, 145, w, 30, k_normal, k_muted);
+    label("Scale2x smooths edges on eligible textures.", 480, 199, w, 30, k_normal, k_muted);
+    label("Limits texture bleed at sprite edges.", 480, 253, w, 30, k_normal, k_muted);
+    label("Applies on the next native launch. No rebuild required.", 27, 291, 880, 28, k_normal, k_muted);
+    int scale = m_graphics.m_scale - 1, upscale = m_graphics.m_upscale / 2;
+    combo("##scale", scale, 3, [](int i) { return std::string(i == 0 ? "1x (Native)" : i == 1 ? "2x" : "3x"); }, 240, 146, 215);
+    combo("##upscale", upscale, 2, [](int i) { return std::string(i ? "2x (Scale2x)" : "Off"); }, 240, 200, 215);
+    combo("##clamp", m_graphics.m_clamp, 2, [](int i) { return std::string(i ? "On" : "Off"); }, 240, 254, 215);
+    m_graphics.m_scale = scale + 1;
+    m_graphics.m_upscale = upscale * 2;
+    if (button("Defaults", 27, 327, 140, 46, false, !busy())) { m_graphics = {}; }
+    const bool save = button("Save", right() - 336, 327, 125, 46, false, !busy());
+    const bool save_and_play = button("Save and play", right() - 199, 327, 199, 46, true, !busy());
+    if (!save && !save_and_play) { return; }
+    if (!save_graphics()) { return error("Could not save graphics options for " + m_selected); }
+    report("Graphics options saved for " + m_selected, false);
+    show(e_page::library, "Play");
+    if (save_and_play) { play(false); }
+}
+
+void c_launcher::draw_patches()
+{
+    const float edge = right();
+    label("Patches    /    " + m_selected, 26, 78, edge - 26, 46, k_title, k_ink);
+    label("Active", 27, 137, 160, 28, k_normal, k_muted);
+    label(m_active_patch, 212, 137, edge - 212, 28, k_normal, k_mint);
+    label("PNACH file", 27, 183, 160, 30, k_normal, k_muted);
+    input("##patch", m_patch, 212, 183, edge - 340, !busy());
+    if (ImGui::IsItemDeactivatedAfterEdit()) { load_sections(m_patch, m_patch_sections); }
+    if (button("Browse...", edge - 116, 178, 116, 40, false, !busy() && !m_picking)) { pick(e_pick::patch); }
+    label("Section", 27, 235, 160, 30, k_normal, k_muted);
+    section_combo("##section", m_patch_sections, 212, 235, edge - 212);
+    label("Apply rebuilds the native game from the original executable. Start a fresh session after changing modes.",
+          27, 281, edge - 27, 28, k_small, k_muted);
+    if (button("Disable patches", 27, 327, 180, 46, false, !busy())) { start({"patches", m_selected, "clear"}); }
+    if (button("Apply", edge - 336, 327, 125, 46, false, !busy())) { apply_patch(false); }
+    if (button("Apply and play", edge - 199, 327, 199, 46, true, !busy())) { apply_patch(true); }
+}
+
+void c_launcher::draw_rename()
+{
+    const float edge = right();
+    label("Rename    /    " + m_selected, 26, 78, edge - 26, 46, k_title, k_ink);
+    label("New game ID", 27, 149, 160, 30, k_normal, k_ink);
+    const bool entered = input("##name", m_new_name, 196, 149, edge - 196, !busy());
+    label("Renames the game folder, generated code folder and memory card. The next play may rebuild.",
+          27, 201, edge - 27, 34, k_normal, k_muted);
+    const bool cancel = button("Cancel", edge - 308, 276, 148, 40, false, !busy());
+    if (cancel || (!m_dialog && ImGui::IsKeyPressed(ImGuiKey_Escape, false)))
     {
-        control(id, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 240, y, 215, 145, normal);
-        for (const auto& choice : choices)
+        report("Ready", false);
+        return show(e_page::library, "Play");
+    }
+    if (button("Rename", edge - 148, 276, 148, 40, true, !busy()) || entered) { save_name(); }
+}
+
+void c_launcher::draw_settings()
+{
+    const float edge = right();
+    label("Tool setup", 26, 78, 500, 46, k_title, k_ink);
+#ifdef _WIN32
+    label("LLVM SDK", 27, 148, 180, 30, k_normal, k_muted);
+    input("##llvm", m_llvm, 212, 148, edge - 340, !busy());
+    if (button("Browse...", edge - 116, 143, 116, 40, false, !busy() && !m_picking)) { pick(e_pick::compiler); }
+    label("Choose clang-cl.exe or enter the SDK root. The workbench saves this location.", 27, 192, edge - 27, 30, k_normal, k_muted);
+#else
+    label("Uses clang when it is installed, or the compiler named by CXX.", 27, 148, edge - 27, 30, k_normal, k_muted);
+    label("Adding a game sets up what it needs, so this is optional.", 27, 186, edge - 27, 30, k_normal, k_muted);
+#endif
+    label("Native setup prepares SDL3 and the GPU backend. Browser setup also installs Emscripten and builds SDL3 for it.",
+          27, 230, edge - 27, 30, k_normal, k_muted);
+    if (button("Set up native", 26, 296, 202, 50, true, !busy())) { set_up(false); }
+    if (button("Set up native + browser", 240, 296, 244, 50, false, !busy())) { set_up(true); }
+}
+
+void c_launcher::draw_status()
+{
+    const bool serving = m_process.running() && m_command == "serve";
+    const float edge = right();
+    label(m_status, 27, 403, edge - (serving ? 458 : 312) - 39, 38, k_normal, m_failed ? k_problem : k_mint);
+    if (serving && button("Stop server", edge - 458, 403, 136, 36)) { m_process.stop(); }
+    if (button(m_following ? "Follow output (on)##follow" : "Follow output (off)##follow", edge - 312, 403, 184, 36, m_following))
+    {
+        m_following = !m_following;
+        m_to_latest = m_following;
+    }
+    if (button("Open log", edge - 118, 403, 118, 36, false, !m_log_path.empty()) && !open_path(m_log_path))
+    {
+        error(std::string("Could not open the log: ") + SDL_GetError());
+    }
+}
+
+void c_launcher::draw_log()
+{
+    ImGui::SetCursorPos({px(k_margin), px(449)});
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, k_field);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2{px(6), px(4)});
+    ImGui::PushFont(m_mono, k_mono);
+    // Rows reach across the box even when the text does not.
+    const float inside = right() - k_margin - 12 - ImGui::GetStyle().ScrollbarSize / m_scale;
+    ImGui::SetNextWindowContentSize({px(std::max(m_longest_line + 8, inside)), 0});
+    ImGui::BeginChild("log", {px(right() - k_margin), px(m_height - 449 - 25)}, ImGuiChildFlags_AlwaysUseWindowPadding,
+                      ImGuiWindowFlags_HorizontalScrollbar);
+    const auto count = static_cast<int>(m_lines.size());
+    // Lines are chosen whole, with the mouse or Shift and the arrow keys.
+    const auto choose = [this, count](const ImGuiMultiSelectIO* io)
+    {
+        for (const auto& request : io->Requests)
         {
-            SendMessageW(controls[id], CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(choice.c_str()));
+            const bool all = request.Type == ImGuiSelectionRequestType_SetAll;
+            if (all) { m_marked.clear(); }
+            const ImS64 first = all ? m_first_line : std::max<ImS64>(request.RangeFirstItem, m_first_line);
+            const ImS64 last = all ? m_first_line + count - 1 : static_cast<ImS64>(request.RangeLastItem);
+            for (ImS64 line = first; line <= last; ++line)
+            {
+                if (request.Selected) { m_marked.insert(line); }
+                else { m_marked.erase(line); }
+            }
         }
     };
-    dropdown(render_scale, 146, {L"1x (Native)", L"2x", L"3x"});
-    dropdown(texture_scale, 200, {L"Off", L"2x (Scale2x)"});
-    dropdown(sprite_clamp, 254, {L"Off", L"On"});
-    button(defaults, L"Defaults", 27, 327, 140, 46);
-    button(save_options, L"Save", 578, 327, 125, 46);
-    button(save_play, L"Save and play", 715, 327, 199, 46);
-    edit(game_name, 212, 138, 302);
-    edit(image_path, 212, 192, 574);
-    button(image_pick, L"Browse...", 798, 187, 116);
-    edit(patch_path, 212, 246, 574);
-    button(patch_pick, L"Browse...", 798, 241, 116);
-    control(import_section, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 212, 300, 455, 200, normal);
-    button(import_game, L"Import and play", 698, 300, 216, 50);
-    edit(profile_path, 212, 183, 574);
-    SendMessageW(controls[profile_path], EM_SETREADONLY, TRUE, 0);
-    button(profile_pick, L"Browse...", 798, 178, 116);
-    control(profile_section, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 212, 235, 702, 220, normal);
-    button(profile_clear, L"Disable patches", 27, 327, 180, 46);
-    button(profile_apply, L"Apply", 578, 327, 125, 46);
-    button(profile_play, L"Apply and play", 715, 327, 199, 46);
-    edit(new_name, 196, 149, 718);
-    button(cancel_name, L"Cancel", 606, 276, 148);
-    button(confirm_name, L"Rename", 766, 276, 148);
-    edit(llvm_path, 212, 148, 574);
-    button(llvm_pick, L"Browse...", 798, 143, 116);
-    button(install, L"Set up native", 26, 296, 202, 50);
-    button(install_web, L"Set up native + browser", 240, 296, 244, 50);
-    control(log_view, L"EDIT", L"", ES_MULTILINE | ES_READONLY | WS_VSCROLL |
-            ES_AUTOVSCROLL, 26, 449, 888, 150, mono);
-    SendMessageW(controls[log_view], EM_SETLIMITTEXT, 160000, 0);
-    button(follow_output, L"Follow output (on)", 602, 403, 184, 36);
-    button(log_open, L"Open log", 796, 403, 118, 36);
-    button(stop, L"Stop server", 456, 403, 136, 36);
-    std::string line;
-    if (std::getline(std::ifstream(preferences / "llvm-root.txt"), line)) set(llvm_path, fs::path(line).wstring());
-    if (std::getline(std::ifstream(recent), line)) selected = fs::path(line).wstring();
-    set(log_view, L"Build and game output will appear here.");
-    load_library();
-    if (selected.empty())
+    auto* io = ImGui::BeginMultiSelect(ImGuiMultiSelectFlags_BoxSelect1d | ImGuiMultiSelectFlags_ClearOnEscape |
+                                       ImGuiMultiSelectFlags_ClearOnClickVoid | ImGuiMultiSelectFlags_NoSelectOnRightClick,
+                                       static_cast<int>(m_marked.size()), count);
+    choose(io);
+    ImGuiListClipper clipper;
+    clipper.Begin(count, ImGui::GetTextLineHeight());
+    if (io->RangeSrcItem >= m_first_line && io->RangeSrcItem < m_first_line + count)
     {
-        page = value(llvm_path).empty() ? settings : add_game;
-        refresh();
+        clipper.IncludeItemByIndex(static_cast<int>(io->RangeSrcItem - m_first_line));
     }
-    SetFocus(controls[selected.empty() ? (page == settings ? llvm_pick : image_pick) : play]);
+    while (clipper.Step())
+    {
+        for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i)
+        {
+            const auto& line = m_lines[static_cast<std::size_t>(i)];
+            const ImS64 number = m_first_line + i;
+            const auto from = ImGui::GetCursorScreenPos();
+            ImGui::PushID(reinterpret_cast<const void*>(static_cast<std::intptr_t>(number)));
+            ImGui::SetNextItemSelectionUserData(number);
+            ImGui::Selectable("##line", m_marked.contains(number), 0, {0, ImGui::GetTextLineHeight()});
+            ImGui::PopID();
+            ImGui::GetWindowDrawList()->AddText(from, k_ink, line.data(), line.data() + line.size());
+        }
+    }
+    choose(ImGui::EndMultiSelect());
+    const auto copy = [this]
+    {
+        std::string text;
+        for (const auto line : m_marked) { text += m_lines[static_cast<std::size_t>(line - m_first_line)] + '\n'; }
+        ImGui::SetClipboardText(text.c_str());
+    };
+    if (!m_marked.empty() && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_C)) { copy(); }
+    if (m_to_latest)
+    {
+        ImGui::SetScrollHereY(1);
+        ImGui::SetScrollX(0);
+        m_to_latest = false;
+    }
+    ImGui::PopFont();
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2{px(10), px(8)});
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{px(8), px(8)});
+    if (ImGui::BeginPopupContextWindow("log menu"))
+    {
+        if (ImGui::MenuItem("Copy", ImGui::GetIO().ConfigMacOSXBehaviors ? "Cmd+C" : "Ctrl+C", false, !m_marked.empty())) { copy(); }
+        if (ImGui::MenuItem("Select all"))
+        {
+            for (int i = 0; i < count; ++i) { m_marked.insert(m_first_line + i); }
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleVar(2);
+    ImGui::EndChild();
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor();
 }
 
-LRESULT CALLBACK window_proc(HWND handle, UINT message, WPARAM w, LPARAM l)
+void c_launcher::draw_dialog()
 {
-    switch (message)
+    if (!m_dialog) { return; }
+    const auto id = m_dialog->m_title + "###dialog";
+    const bool opened = !ImGui::IsPopupOpen("###dialog");
+    if (opened) { ImGui::OpenPopup("###dialog"); }
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, {0.5f, 0.5f});
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2{px(20), px(16)});
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, px(1));
+    bool confirmed = false, dismissed = false;
+    if (ImGui::BeginPopupModal(id.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove |
+                               ImGuiWindowFlags_NoSavedSettings))
     {
-    case WM_CREATE:
-        window_handle = handle;
-        initialize();
-        return 0;
-    case WM_CONTEXTMENU:
-        if (reinterpret_cast<HWND>(w) == controls[games])
+        ImGui::PushTextWrapPos(px(580));
+        ImGui::TextUnformatted(m_dialog->m_text.c_str());
+        ImGui::PopTextWrapPos();
+        ImGui::Dummy({px(560), px(8)});
+        const ImVec2 size{px(130), px(38)};
+        const bool decide = !m_dialog->m_confirm.empty();
+        ImGui::SetCursorPosX(px(decide ? 580 - 268 : 580 - 130));
+        if (decide)
         {
-            game_menu(l);
-            return 0;
+            confirmed = ImGui::Button(m_dialog->m_confirm.c_str(), size);
+            ImGui::SameLine(0, px(8));
         }
-        break;
-    case WM_COMMAND:
-        if (LOWORD(w) == patch_path && HIWORD(w) == EN_CHANGE)
-        {
-            SendMessageW(controls[import_section], CB_RESETCONTENT, 0, 0);
-        }
-        else if (LOWORD(w) == patch_path && HIWORD(w) == EN_KILLFOCUS)
-        {
-            load_sections(patch_path, import_section);
-        }
-        else if (LOWORD(w) == games)
-        {
-            if (HIWORD(w) == LBN_SELCHANGE) select_game();
-            else if (HIWORD(w) == LBN_DBLCLK) action(play);
-        }
-        else if (HIWORD(w) == BN_CLICKED) action(LOWORD(w));
-        return 0;
-    case WM_TIMER:
-        if (w == 2) { finish_move(); }
-        else { poll(); }
-        return 0;
-    case WM_DRAWITEM:
-        draw_item(*reinterpret_cast<DRAWITEMSTRUCT*>(l));
-        return TRUE;
-    case WM_MEASUREITEM:
-        reinterpret_cast<MEASUREITEMSTRUCT*>(l)->itemHeight = px(40);
-        return TRUE;
-    case WM_CTLCOLOREDIT:
-    case WM_CTLCOLORLISTBOX:
-    case WM_CTLCOLORSTATIC:
-        SetTextColor(reinterpret_cast<HDC>(w), ink);
-        SetBkColor(reinterpret_cast<HDC>(w), field);
-        return reinterpret_cast<LRESULT>(field_brush);
-    case WM_ERASEBKGND:
-        return 1;
-    case WM_PAINT:
+        // The harmless answer is the one Enter gives.
+        if (opened) { ImGui::SetKeyboardFocusHere(); }
+        dismissed = ImGui::Button(decide ? "Cancel" : "OK", size) || ImGui::IsKeyPressed(ImGuiKey_Escape, false);
+        if (confirmed || dismissed) { ImGui::CloseCurrentPopup(); }
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleVar(2);
+    if (!confirmed && !dismissed) { return; }
+    // The action may well open the next dialog.
+    const auto action = std::exchange(m_dialog, std::nullopt)->m_action;
+    if (confirmed && action) { action(); }
+}
+
+void c_launcher::draw()
+{
+    const auto* viewport = ImGui::GetMainViewport();
+    m_width = std::max(k_width, viewport->WorkSize.x / m_scale);
+    m_height = std::max(k_height, viewport->WorkSize.y / m_scale);
+    ImGui::SetNextWindowPos(viewport->WorkPos);
+    ImGui::SetNextWindowSize(viewport->WorkSize);
+    ImGui::PushFont(m_font, k_normal);
+    ImGui::Begin("launcher", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                 ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoScrollWithMouse);
+    draw_header();
+    // The page a frame starts with is the page it finishes.
+    switch (m_page)
     {
-        PAINTSTRUCT ps{};
-        HDC dc = BeginPaint(handle, &ps);
-        // Present the background and text together, even during popup animation.
-        const RECT& area = ps.rcPaint;
-        const int w_px = area.right - area.left;
-        const int h_px = area.bottom - area.top;
-        HDC buffer = CreateCompatibleDC(dc);
-        HBITMAP bitmap = buffer ? CreateCompatibleBitmap(dc, w_px, h_px) : nullptr;
-        if (bitmap)
-        {
-            const auto previous = SelectObject(buffer, bitmap);
-            SetViewportOrgEx(buffer, -area.left, -area.top, nullptr);
-            paint(buffer);
-            BitBlt(dc, area.left, area.top, w_px, h_px, buffer, area.left, area.top, SRCCOPY);
-            SelectObject(buffer, previous);
-            DeleteObject(bitmap);
-        }
-        else
-        {
-            paint(dc);
-        }
-        if (buffer) { DeleteDC(buffer); }
-        EndPaint(handle, &ps);
-        return 0;
+    case e_page::library: draw_library(); break;
+    case e_page::add_game: draw_add_game(); break;
+    case e_page::settings: draw_settings(); break;
+    case e_page::graphics: draw_graphics(); break;
+    case e_page::patches: draw_patches(); break;
+    case e_page::rename: draw_rename(); break;
     }
-    case WM_CLOSE:
-        if (moving || (process_handle && !serving))
+    draw_status();
+    draw_log();
+    draw_game_menu();
+    draw_dialog();
+    ImGui::End();
+    ImGui::PopFont();
+}
+
+bool save_screenshot(SDL_Renderer* renderer, const char* path)
+{
+    SDL_Surface* surface = SDL_RenderReadPixels(renderer, nullptr);
+    const bool saved = surface && SDL_SaveBMP(surface, path);
+    SDL_DestroySurface(surface);
+    return saved;
+}
+
+int run(SDL_Window* window, SDL_Renderer* renderer, const char* screenshot)
+{
+    c_launcher launcher(window);
+    SDL_ShowWindow(window);
+    // The interface settles over a few frames after each event, the longest being
+    // the fade behind a dialog. It then stays as it is until the next one.
+    constexpr int settle = 12;
+    int frames = settle;
+    bool output = false;
+    Uint64 output_due = 0;
+    for (;;)
+    {
+        constexpr Sint32 blink = 250;
+        Sint32 timeout = -1;
+        if (frames > 0) { timeout = 0; }
+        else if (output) { timeout = static_cast<Sint32>(output_due - std::min(output_due, SDL_GetTicks())); }
+        else if (ImGui::GetIO().WantTextInput) { timeout = blink; }
+        SDL_Event event;
+        bool available = SDL_WaitEventTimeout(&event, timeout);
+        if (!available && timeout == blink) { frames = 1; }
+        for (; available; available = SDL_PollEvent(&event))
         {
-            MessageBoxW(handle, L"Close the game or wait for the current command to finish.", L"PS2 Web Recomp", MB_OK);
-            return 0;
+            if (event.type == g_wake_event)
+            {
+                g_wake_pending = false;
+                output = true;
+                continue;
+            }
+            ImGui_ImplSDL3_ProcessEvent(&event);
+            if (event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) { launcher.scale_changed(); }
+            if ((event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) && launcher.can_close()) { return 0; }
+            frames = settle;
         }
-        if (serving) TerminateProcess(process_handle, 0);
-        DestroyWindow(handle);
-        return 0;
-    case WM_DESTROY:
-        if (reader.valid()) { reader.wait(); }
-        if (process_handle) { CloseHandle(process_handle); }
-        for (HFONT f : {normal, bold, title, small_font, mono}) DeleteObject(f);
-        DeleteObject(field_brush);
-        PostQuitMessage(0);
-        return 0;
+        if (output && SDL_GetTicks() >= output_due)
+        {
+            launcher.update();
+            output = false;
+            output_due = SDL_GetTicks() + k_output_interval;
+            frames = std::max(frames, 2);
+        }
+        if (frames <= 0) { continue; }
+        --frames;
+        ImGui_ImplSDLRenderer3_NewFrame();
+        ImGui_ImplSDL3_NewFrame();
+        ImGui::NewFrame();
+        launcher.draw();
+        ImGui::Render();
+        const auto& scale = ImGui::GetIO().DisplayFramebufferScale;
+        SDL_SetRenderScale(renderer, scale.x, scale.y);
+        const auto& clear = launcher.clear_color();
+        SDL_SetRenderDrawColorFloat(renderer, clear.x, clear.y, clear.z, 1);
+        SDL_RenderClear(renderer);
+        ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
+        if (screenshot && frames == 0)
+        {
+            const bool saved = save_screenshot(renderer, screenshot);
+            if (!saved) { SDL_Log("Could not save %s: %s", screenshot, SDL_GetError()); }
+            return saved ? 0 : 1;
+        }
+        SDL_RenderPresent(renderer);
     }
-    return DefWindowProcW(handle, message, w, l);
+}
+
+int fail(const char* what)
+{
+    const auto message = std::string(what) + ": " + SDL_GetError();
+    SDL_Log("%s", message.c_str());
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "PS2 Web Recomp", message.c_str(), nullptr);
+    return 1;
 }
 }
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
+int main(int argc, char** argv)
 {
-    // Explorer launches may not have the same PATH as the build prompt.
-    const DWORD length = GetEnvironmentVariableW(L"PATH", nullptr, 0);
-    std::wstring inherited(length, L'\0');
-    if (length) inherited.resize(GetEnvironmentVariableW(L"PATH", inherited.data(), length));
-    const auto tools = fs::path(PS2_CMAKE_PATH).parent_path().wstring() + L";" +
-                       fs::path(PS2_BUILD_TOOL).parent_path().wstring() + L";" + inherited;
-    SetEnvironmentVariableW(L"PATH", tools.c_str());
-    SetProcessDPIAware();
-    HDC screen = GetDC(nullptr);
-    dpi = GetDeviceCaps(screen, LOGPIXELSX);
-    ReleaseDC(nullptr, screen);
-    std::array<wchar_t, 32768> path{};
-    GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
-    cli = fs::path(path.data()).parent_path() / "ps2ctl.exe";
-    WNDCLASSW wc{};
-    wc.lpfnWndProc = window_proc;
-    wc.hInstance = instance;
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-    wc.lpszClassName = L"PS2WebRecompLauncher";
-    if (!RegisterClassW(&wc)) return 1;
-    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-    RECT rect{0, 0, px(width), px(height)};
-    AdjustWindowRect(&rect, style, FALSE);
-    HWND handle = CreateWindowExW(0, wc.lpszClassName, L"PS2 Web Recomp \u2014 SDL3 WebGPU testing", style,
-        CW_USEDEFAULT, CW_USEDEFAULT, rect.right - rect.left, rect.bottom - rect.top,
-        nullptr, nullptr, instance, nullptr);
-    if (!handle) return 1;
-    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    ShowWindow(handle, show);
-    MSG msg{};
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0)
+    // Draws the window once into a BMP file, which checks that it can start.
+    const char* screenshot = argc == 3 && std::string_view(argv[1]) == "--screenshot" ? argv[2] : nullptr;
+    if (argc > 1 && !screenshot)
     {
-        if (msg.message == WM_KEYDOWN && !moving && !process_handle)
-        {
-            if (msg.wParam == VK_F2 && GetFocus() == controls[games] && !selected.empty())
-            {
-                action(rename_game);
-                continue;
-            }
-            if (page == rename_page && msg.wParam == VK_ESCAPE)
-            {
-                action(cancel_name);
-                continue;
-            }
-        }
-        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN && !process_handle && !moving)
-        {
-            HWND focused = GetFocus();
-            if (focused == controls[games]) { action(play); }
-            else if (focused == controls[new_name]) { action(confirm_name); }
-            else if (focused && (GetWindowLongPtrW(focused, GWL_STYLE) & BS_TYPEMASK) == BS_OWNERDRAW)
-                SendMessageW(focused, BM_CLICK, 0, 0);
-            continue;
-        }
-        if (!IsDialogMessageW(handle, &msg))
-        {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+        SDL_Log("Usage: ps2launcher [--screenshot FILE.bmp]");
+        return 2;
     }
-    if (SUCCEEDED(com)) { CoUninitialize(); }
-    return 0;
+    SDL_SetAppMetadata("PS2 Web Recomp", nullptr, "ps2-web-recomp-launcher");
+    if (!SDL_Init(SDL_INIT_VIDEO)) { return fail("Could not start SDL"); }
+    g_wake_event = SDL_RegisterEvents(1);
+    SDL_Window* window = SDL_CreateWindow("PS2 Web Recomp", static_cast<int>(k_width), static_cast<int>(k_height),
+        SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN);
+    if (!window) { return fail("Could not create the window"); }
+    SDL_Renderer* renderer = SDL_CreateRenderer(window, nullptr);
+    if (!renderer) { return fail("Could not create a renderer"); }
+    SDL_SetRenderVSync(renderer, 1);
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    auto& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.LogFilename = nullptr;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    ImGui_ImplSDL3_InitForSDLRenderer(window, renderer);
+    ImGui_ImplSDLRenderer3_Init(renderer);
+
+    int result = 1;
+    try
+    {
+        result = run(window, renderer, screenshot);
+    }
+    catch (const std::exception& ex)
+    {
+        SDL_SetError("%s", ex.what());
+        result = fail("The launcher has to close");
+    }
+    ImGui_ImplSDLRenderer3_Shutdown();
+    ImGui_ImplSDL3_Shutdown();
+    ImGui::DestroyContext();
+    SDL_DestroyRenderer(renderer);
+    SDL_DestroyWindow(window);
+    SDL_Quit();
+    return result;
 }
