@@ -1,7 +1,9 @@
 #!/bin/bash
 # Builds the web version of a recompiled game into build/web-<game>.
 # usage: scripts/build_web.sh <game folder under games/> [emsdk dir]
-# PS2_WEB_GS_BACKEND=sdl selects SDL_GPU; PS2_WEB_SDL3_DIR is the wasm SDL package.
+# The page draws through SDL_GPU, with a wasm SDL package built on first use or
+# taken from PS2_WEB_SDL3_DIR. PS2_WEB_GS_BACKEND=wgpu builds the older direct
+# WebGPU renderer instead.
 set -e
 here=$(cd "$(dirname "$0")/.." && pwd)
 game=${1:-gt4}
@@ -17,11 +19,11 @@ fi
 mkdir -p "$out"
 printf '%s\n' "$boot" > "$out/boot.txt"
 source "$emsdk/emsdk_env.sh" > /dev/null 2>&1
-case "${PS2_WEB_GS_BACKEND:-wgpu}" in
-    sdl) gpu_flags=(-DPS2_SDL_GPU=ON -DPS2_NATIVE_WGPU=OFF)
-         if [ -n "${PS2_WEB_SDL3_DIR:-}" ]; then
-             gpu_flags+=(-DSDL3_DIR="$PS2_WEB_SDL3_DIR")
-         fi ;;
+case "${PS2_WEB_GS_BACKEND:-sdl}" in
+    sdl) ROOT="$here"
+         . "$here/scripts/sdl.sh"
+         web_sdl_flags "$emsdk"
+         gpu_flags=(-DPS2_SDL_GPU=ON -DPS2_NATIVE_WGPU=OFF "${sdl_flags[@]}") ;;
     wgpu) gpu_flags=(-DPS2_SDL_GPU=OFF -DPS2_NATIVE_WGPU=OFF) ;;
     *) echo "invalid PS2_WEB_GS_BACKEND (expected sdl or wgpu)" >&2; exit 2 ;;
 esac

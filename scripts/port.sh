@@ -21,7 +21,9 @@ options:
   --no-explore       translate and build without running the game
   --native-only      skip the browser build and the Emscripten SDK it needs
   --gs-backend NAME  native GS backend: sdl (SDL_GPU WebGPU), wgpu (legacy),
-                     or software; defaults to PS2_NATIVE_GS_BACKEND or wgpu
+                     or software; defaults to PS2_NATIVE_GS_BACKEND, else sdl
+                     on x86-64 Linux and wgpu elsewhere. The page's backend is
+                     PS2_WEB_GS_BACKEND: sdl (default) or wgpu
   --quick            compile the native runner's game code with -O1: it builds
                      in about two thirds of the time and runs about a sixth
                      slower, for work on a port rather than for playing
@@ -41,7 +43,7 @@ EOF
 [ $# -ge 2 ] || { usage; exit 2; }
 name="$1"; source_path="$2"; shift 2
 frames=3600; rounds=8; explore=1; web=1; presses=(); pnach=(); state=""; game_flags=""
-backend="${PS2_NATIVE_GS_BACKEND:-wgpu}"
+backend=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --frames) frames="$2"; shift ;;
@@ -59,6 +61,9 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+. "$here/cxx.sh"
+. "$here/sdl.sh"
+[ -n "$backend" ] || backend=$(default_native_backend)
 case "$backend" in
   sdl) sdl_gpu=ON; native_wgpu=OFF ;;
   wgpu) sdl_gpu=OFF; native_wgpu=ON ;;
@@ -81,6 +86,14 @@ if { [ "$web" = 1 ] && [ ! -f "$EMSDK/emsdk_env.sh" ]; } || [ ! -x "$tools/eerec
   "$here/setup.sh" "${setup[@]}"
 elif [ "$backend" = wgpu ] && [ ! -f "$ROOT/third_party/wgpu-native/lib/libwgpu_native.a" ]; then
   "$here/fetch_wgpu.sh"
+fi
+# wgpu-native and the Dawn inside a managed SDL define the same symbols, so a
+# build that leaves SDL_GPU must look for the system's SDL again.
+sdl_flags=(-USDL3_DIR -UDawn_DIR)
+sdl_dir=""
+if [ "$backend" = sdl ]; then
+  native_sdl_flags
+  sdl_dir="${sdl_flags[0]#*=}"
 fi
 mkdir -p "$game/disc" "$game/vu1" "$game/shots" "$generated"
 
@@ -162,12 +175,12 @@ translate
 build_native() {
   local gpu_flags=(-DPS2_SDL_GPU="$sdl_gpu" -DPS2_NATIVE_WGPU="$native_wgpu")
   if [ ! -f "$native/build.ninja" ]; then
-    . "$here/cxx.sh"
-    cmake -S "$ROOT" -B "$native" -G Ninja -DCMAKE_BUILD_TYPE=Release "${cxx_flags[@]}" "${gpu_flags[@]}" -DPS2_GENERATED="$generated" -DPS2_GAME_FLAGS="$game_flags" > /dev/null
+    cmake -S "$ROOT" -B "$native" -G Ninja -DCMAKE_BUILD_TYPE=Release "${cxx_flags[@]}" "${gpu_flags[@]}" "${sdl_flags[@]}" -DPS2_GENERATED="$generated" -DPS2_GAME_FLAGS="$game_flags" > /dev/null
   elif [ "$(sed -n 's/^PS2_GAME_FLAGS:STRING=//p' "$native/CMakeCache.txt")" != "$game_flags" ] ||
        [ "$(sed -n 's/^PS2_SDL_GPU:BOOL=//p' "$native/CMakeCache.txt")" != "$sdl_gpu" ] ||
-       [ "$(sed -n 's/^PS2_NATIVE_WGPU:BOOL=//p' "$native/CMakeCache.txt")" != "$native_wgpu" ]; then
-    cmake -S "$ROOT" -B "$native" "${gpu_flags[@]}" -DPS2_GAME_FLAGS="$game_flags" > /dev/null
+       [ "$(sed -n 's/^PS2_NATIVE_WGPU:BOOL=//p' "$native/CMakeCache.txt")" != "$native_wgpu" ] ||
+       { [ -n "$sdl_dir" ] && [ "$(sed -n 's/^SDL3_DIR:[A-Z]*=//p' "$native/CMakeCache.txt")" != "$sdl_dir" ]; }; then
+    cmake -S "$ROOT" -B "$native" "${gpu_flags[@]}" "${sdl_flags[@]}" -DPS2_GAME_FLAGS="$game_flags" > /dev/null
   fi
   ninja -C "$native" ps2run > "$native/ninja.log" 2>&1 || { tail -30 "$native/ninja.log"; exit 1; }
 }

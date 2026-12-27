@@ -4,7 +4,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 EMSDK="${EMSDK:-$ROOT/tools/emsdk}"
 EMSDK_VERSION="6.0.11"
 web=1
-backend="${PS2_NATIVE_GS_BACKEND:-wgpu}"
+backend=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --native-only) web=0 ;;
@@ -13,6 +13,9 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+. "$ROOT/scripts/cxx.sh"
+. "$ROOT/scripts/sdl.sh"
+[ -n "$backend" ] || backend=$(default_native_backend)
 case "$backend" in
   sdl|wgpu|software) ;;
   *) echo "invalid native GS backend: $backend (expected sdl, wgpu or software)" >&2; exit 2 ;;
@@ -30,8 +33,8 @@ if [ "$backend" = wgpu ] && [ ! -f "$ROOT/third_party/wgpu-native/lib/libwgpu_na
   echo "== fetching wgpu-native for the native runner"
   "$ROOT/scripts/fetch_wgpu.sh"
 fi
+[ "$backend" != sdl ] || native_sdl_flags
 
-. "$ROOT/scripts/cxx.sh"
 # Translation tools do not need a native GPU library.
 cmake -S "$ROOT" -B "$ROOT/build/tools" -G Ninja -DCMAKE_BUILD_TYPE=Release "${cxx_flags[@]}" -DPS2_SDL_GPU=OFF -DPS2_NATIVE_WGPU=OFF > /dev/null
 ninja -C "$ROOT/build/tools" eerecomp vurecomp
