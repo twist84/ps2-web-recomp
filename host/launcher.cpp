@@ -232,7 +232,7 @@ private:
     bool input(const char* id, std::string& value, float x, float y, float w, bool enabled = true);
     bool combo(const char* id, int& choice, int count, const std::function<std::string(int)>& text,
                float x, float y, float w, bool enabled = true);
-    bool row(const std::string& text, bool chosen, float height, ImGuiSelectableFlags flags);
+    bool row(const std::string& text, bool chosen, float height, float indent, ImGuiSelectableFlags flags);
     void section_combo(const char* id, s_sections& sections, float x, float y, float w);
 
     void draw_header();
@@ -1003,12 +1003,12 @@ bool c_launcher::input(const char* id, std::string& value, float x, float y, flo
     return entered;
 }
 
-bool c_launcher::row(const std::string& text, bool chosen, float height, ImGuiSelectableFlags flags)
+bool c_launcher::row(const std::string& text, bool chosen, float height, float indent, ImGuiSelectableFlags flags)
 {
     const auto from = ImGui::GetCursorScreenPos();
     const bool pressed = ImGui::Selectable("##row", chosen, flags, {0, height});
     const auto* font = ImGui::GetFont();
-    const ImVec2 at{from.x + px(8), from.y + std::floor((height - ImGui::GetFontSize()) / 2)};
+    const ImVec2 at{from.x + px(indent), from.y + std::floor((height - ImGui::GetFontSize()) / 2)};
     ImGui::GetWindowDrawList()->AddText(const_cast<ImFont*>(font), ImGui::GetFontSize(), at,
         ImGui::GetColorU32(chosen ? k_mint : k_ink), text.data(), text.data() + text.size());
     return pressed;
@@ -1022,12 +1022,15 @@ bool c_launcher::combo(const char* id, int& choice, int count, const std::functi
     ImGui::BeginDisabled(!enabled || count == 0);
     bool changed = false;
     const auto preview = choice >= 0 && choice < count ? text(choice) : std::string();
-    if (ImGui::BeginCombo(id, preview.c_str()))
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2{px(4), px(4)});
+    if (ImGui::BeginCombo(id, preview.c_str(), ImGuiComboFlags_HeightLarge))
     {
+        // Rows without gaps, their text right below that in the box.
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{px(8), 0});
         for (int i = 0; i < count; ++i)
         {
             ImGui::PushID(i);
-            if (row(text(i), i == choice, px(28), 0))
+            if (row(text(i), i == choice, px(28), 0, 0))
             {
                 choice = i;
                 changed = true;
@@ -1035,15 +1038,20 @@ bool c_launcher::combo(const char* id, int& choice, int count, const std::functi
             if (i == choice) { ImGui::SetItemDefaultFocus(); }
             ImGui::PopID();
         }
+        ImGui::PopStyleVar();
         ImGui::EndCombo();
     }
+    ImGui::PopStyleVar();
     ImGui::EndDisabled();
     return changed;
 }
 
 void c_launcher::section_combo(const char* id, s_sections& sections, float x, float y, float w)
 {
-    combo(id, sections.m_choice, sections.count(), [&sections](int i) { return sections.label(i); }, x, y, w, !busy());
+    if (combo(id, sections.m_choice, sections.count(), [&sections](int i) { return sections.label(i); }, x, y, w, !busy()))
+    {
+        report("Ready", false);
+    }
 }
 
 void c_launcher::draw_header()
@@ -1076,7 +1084,7 @@ void c_launcher::draw_games()
         const auto& game = m_games[i];
         const bool chosen = game == m_selected;
         ImGui::PushID(game.c_str());
-        if (row(game, chosen, px(40), ImGuiSelectableFlags_SelectOnNav | ImGuiSelectableFlags_AllowDoubleClick) && !chosen)
+        if (row(game, chosen, px(40), 8, ImGuiSelectableFlags_SelectOnNav | ImGuiSelectableFlags_AllowDoubleClick) && !chosen)
         {
             select(game);
         }
