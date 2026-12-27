@@ -1,18 +1,46 @@
 #pragma once
 
-#include <windows.h>
-#include <winioctl.h>
+#include "game_files.hpp"
+#include "path_text.hpp"
+
 #include <filesystem>
-#include <iterator>
-#include <utility>
 #include <string>
+#include <system_error>
+#include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#include <iterator>
+#include <windows.h>
+#include <winioctl.h>
+#endif
+
+// Moves and renames a game's folder. A game kept elsewhere leaves a link in
+// games/: a directory junction on Windows, which needs no privileges, and a
+// symbolic link on other systems.
 namespace game_storage
 {
 namespace fs = std::filesystem;
 
-inline bool create_junction(const fs::path& link, const fs::path& target)
+inline bool present(const fs::path& path)
+{
+    std::error_code ec;
+    return fs::exists(fs::symlink_status(path, ec));
+}
+
+inline bool same_letters(const std::string& a, const std::string& b)
+{
+    const auto lower = [](char ch) { return ch >= 'A' && ch <= 'Z' ? static_cast<char>(ch + ('a' - 'A')) : ch; };
+    if (a.size() != b.size()) { return false; }
+    for (std::size_t i = 0; i < a.size(); ++i)
+    {
+        if (lower(a[i]) != lower(b[i])) { return false; }
+    }
+    return true;
+}
+
+#ifdef _WIN32
+inline bool make_link(const fs::path& link, const fs::path& target)
 {
     // Mount-point reparse data uses byte offsets relative to the first path.
     struct s_mount_point
@@ -51,20 +79,65 @@ inline bool create_junction(const fs::path& link, const fs::path& target)
     return ok;
 }
 
-inline bool under(fs::path path, const fs::path& ancestor)
+// Removes the link itself and never what it points to.
+inline bool remove_link(const fs::path& link)
 {
-    for (;;)
+    return RemoveDirectoryW(link.c_str()) != FALSE;
+}
+
+// Renames without replacing anything.
+inline bool move(const fs::path& from, const fs::path& to, std::error_code& ec)
+{
+    ec.clear();
+    if (MoveFileW(from.c_str(), to.c_str())) { return true; }
+    ec.assign(static_cast<int>(GetLastError()), std::system_category());
+    return false;
+}
+
+// Junctions reach local drives only.
+inline bool can_link_to(const fs::path& directory)
+{
+    return directory.root_name().wstring().size() == 2 && GetDriveTypeW(directory.root_path().c_str()) != DRIVE_REMOTE;
+}
+#else
+inline bool make_link(const fs::path& link, const fs::path& target)
+{
+    std::error_code ec;
+    fs::create_directory_symlink(target, link, ec);
+    return !ec;
+}
+
+inline bool remove_link(const fs::path& link)
+{
+    std::error_code ec;
+    return fs::is_symlink(link) && fs::remove(link, ec);
+}
+
+inline bool move(const fs::path& from, const fs::path& to, std::error_code& ec)
+{
+    // rename() replaces files and empty folders. Only a new spelling of the
+    // same name, where the file system ignores case, may find something there.
+    const bool respelled = from != to && from.parent_path() == to.parent_path() &&
+        same_letters(from.filename().string(), to.filename().string()) && present(to) && fs::equivalent(from, to, ec);
+    if (!respelled && present(to))
     {
-        if (fs::equivalent(path, ancestor))
-        {
-            return true;
-        }
-        if (path == path.root_path())
-        {
-            return false;
-        }
-        path = path.parent_path();
+        ec = std::make_error_code(std::errc::file_exists);
+        return false;
     }
+    fs::rename(from, to, ec);
+    return !ec;
+}
+
+inline bool can_link_to(const fs::path&)
+{
+    return true;
+}
+#endif
+
+inline bool move(const fs::path& from, const fs::path& to)
+{
+    std::error_code ec;
+    return move(from, to, ec);
 }
 
 // Only clean up files we copied. Never recursively delete a user-selected folder.
@@ -78,47 +151,84 @@ inline bool cleanup(const fs::path& base, const std::vector<fs::path>& copied)
     return fs::remove(base, ec);
 }
 
-inline std::wstring relocate(const fs::path& link, const fs::path& parent)
+// Copies the folder's contents to an existing empty one, listing what was made.
+inline std::string copy_contents(const fs::path& source, const fs::path& staging, std::vector<fs::path>& copied)
+{
+    for (const auto& entry : fs::recursive_directory_iterator(source))
+    {
+        const auto relative = entry.path().lexically_relative(source);
+        const auto output = staging / relative;
+        if (game_files::is_link(entry.path()))
+        {
+            // The linked disc image stays where it is; only the link moves.
+            if (relative != "disc.iso" || !fs::is_symlink(entry.path()) || fs::is_directory(entry.path()))
+            {
+                return "Cannot move nested links:\n" + path_text(entry.path());
+            }
+            const auto image = fs::read_symlink(entry.path());
+            fs::create_symlink(image.is_absolute() ? image : entry.path().parent_path() / image, output);
+            copied.push_back(relative);
+            continue;
+        }
+        if (entry.is_directory())
+        {
+            fs::create_directory(output);
+            copied.push_back(relative);
+            continue;
+        }
+        copied.push_back(relative);
+        fs::copy_file(entry.path(), output);
+        if (fs::file_size(output) != entry.file_size())
+        {
+            return "Copy size mismatch:\n" + path_text(entry.path());
+        }
+        fs::last_write_time(output, entry.last_write_time());
+    }
+    return {};
+}
+
+// Moves the game behind link, games/<id>, to parent/<id>. Moving it back to
+// games/ replaces the link. The text describes a problem, if there was one.
+inline std::string relocate(const fs::path& link, const fs::path& parent)
 {
     const auto source = fs::canonical(link);
     const auto directory = fs::canonical(parent);
     const auto destination = directory / link.filename();
-    const bool linked = (GetFileAttributesW(link.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    const bool linked = game_files::is_link(link);
     const bool restoring = linked && fs::equivalent(directory, link.parent_path());
-    if (directory.root_name().wstring().size() != 2 || GetDriveTypeW(directory.root_path().c_str()) == DRIVE_REMOTE ||
-        under(directory, source) || (!restoring && under(directory, link.parent_path())) ||
-        (linked && (_wcsicmp(source.filename().c_str(), link.filename().c_str()) != 0 ||
+    if (!can_link_to(directory) || game_files::contains(source, directory) ||
+        (!restoring && game_files::contains(link.parent_path(), directory)) ||
+        (linked && (!fs::equivalent(source, source.parent_path() / link.filename()) ||
                     !fs::is_regular_file(source / "boot.txt"))))
     {
-        return L"Choose a local folder outside the game and library folders. Only imported game folders can be relocated.";
+        return "Choose a local folder outside the game and library folders. Only imported game folders can be relocated.";
     }
-    if (!restoring && GetFileAttributesW(destination.c_str()) != INVALID_FILE_ATTRIBUTES)
+    if (!restoring && present(destination))
     {
-        return L"Destination already exists:\n" + destination.wstring();
+        return "Destination already exists:\n" + path_text(destination);
     }
 
-    const fs::path pending = link.wstring() + L".moving-link";
-    const fs::path previous = link.wstring() + L".previous-link";
-    const fs::path staging = destination.wstring() + L".moving-data";
+    const auto beside = [](fs::path path, const char* suffix) { return path += suffix; };
+    const fs::path pending = beside(link, ".moving-link");
+    const fs::path previous = beside(link, ".previous-link");
+    const fs::path staging = beside(destination, ".moving-data");
     std::vector<fs::path> copied;
-    if (!restoring && !create_junction(pending, destination))
+    if (!restoring && !make_link(pending, destination))
     {
-        return L"Could not create a directory junction in the library. Check permissions and NTFS support.";
+        return "Could not create a link to the new folder in the library. Check permissions and the file system.";
     }
-    if (linked && !MoveFileW(link.c_str(), previous.c_str()))
+    if (linked && !move(link, previous))
     {
-        if (!restoring)
-        {
-            RemoveDirectoryW(pending.c_str());
-        }
-        return L"Could not detach the existing game junction.";
+        if (!restoring) { remove_link(pending); }
+        return "Could not detach the existing game link.";
     }
 
     bool staged = false;
-    bool transferred = MoveFileW(source.c_str(), destination.c_str()) != FALSE;
-    const bool cross_volume = !transferred && (GetLastError() == ERROR_NOT_SAME_DEVICE ||
+    std::error_code ec;
+    bool transferred = move(source, destination, ec);
+    const bool cross_volume = !transferred && (ec == std::errc::cross_device_link ||
         source.root_name() != directory.root_name());
-    std::wstring problem;
+    std::string problem;
     if (cross_volume)
     {
         try
@@ -126,92 +236,71 @@ inline std::wstring relocate(const fs::path& link, const fs::path& parent)
             staged = fs::create_directory(staging);
             if (staged)
             {
-                for (const auto& entry : fs::recursive_directory_iterator(source))
-                {
-                    const auto relative = entry.path().lexically_relative(source);
-                    const auto output = staging / relative;
-                    if ((GetFileAttributesW(entry.path().c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
-                    {
-                        problem = L"Cannot move nested links:\n" + entry.path().wstring();
-                        break;
-                    }
-                    if (entry.is_directory())
-                    {
-                        fs::create_directory(output);
-                    }
-                    else
-                    {
-                        fs::copy_file(entry.path(), output);
-                    }
-                    copied.push_back(relative);
-                    if (!entry.is_directory() && fs::file_size(output) != entry.file_size())
-                    {
-                        problem = L"Copy size mismatch:\n" + entry.path().wstring();
-                        break;
-                    }
-                }
-                transferred = problem.empty() && MoveFileW(staging.c_str(), destination.c_str());
+                problem = copy_contents(source, staging, copied);
+                transferred = problem.empty() && move(staging, destination);
             }
         }
         catch (const fs::filesystem_error& ex)
         {
-            problem = L"Copy failed at " + ex.path1().wstring() + L"\nError " + std::to_wstring(ex.code().value());
+            problem = "Copy failed at " + path_text(ex.path1()) + "\nError " + std::to_string(ex.code().value());
         }
     }
-    if (!transferred || (!restoring && !MoveFileW(pending.c_str(), link.c_str())))
+    // After a copy the original still stands where the link belongs. Keep it
+    // beside the link until that is in place.
+    const bool aside = transferred && cross_volume && !linked && move(link, previous);
+    if (!transferred || (!restoring && !move(pending, link)))
     {
-        if (transferred && !cross_volume && !MoveFileW(destination.c_str(), source.c_str()))
+        if (transferred && !cross_volume && !move(destination, source))
         {
-            problem = L"Could not restore the original location. Your files are at:\n" + destination.wstring();
+            problem = "Could not restore the original location. Your files are at:\n" + path_text(destination);
         }
         if (staged && !cleanup(transferred ? destination : staging, copied))
         {
-            problem += L"\nCheck for a remaining copy at " + (transferred ? destination : staging).wstring();
+            problem += "\nCheck for a remaining copy at " + path_text(transferred ? destination : staging);
         }
-        if (linked && !MoveFileW(previous.c_str(), link.c_str()))
+        if ((linked || aside) && !move(previous, link))
         {
-            problem += L"\nPrevious junction remains at " + previous.wstring();
+            problem += "\nThe game's previous entry in the library remains at " + path_text(previous);
         }
-        if (!restoring)
-        {
-            RemoveDirectoryW(pending.c_str());
-        }
-        return problem.empty() ? L"Could not move the game to:\n" + destination.wstring() : problem;
+        if (!restoring) { remove_link(pending); }
+        return problem.empty() ? "Could not move the game to:\n" + path_text(destination) : problem;
     }
-    if (linked && !RemoveDirectoryW(previous.c_str()))
+    if (linked && !remove_link(previous))
     {
-        problem = L"Moved. Old junction remains at " + previous.wstring();
+        problem = "Moved. Old link remains at " + path_text(previous);
     }
-    if (cross_volume && !cleanup(source, copied))
+    const auto& original = aside ? previous : source;
+    if (cross_volume && !cleanup(original, copied))
     {
-        problem += L"\nMoved. Some original files remain at " + source.wstring();
+        problem += "\nMoved. Some original files remain at " + path_text(original);
     }
     return problem;
 }
 
-inline std::wstring rename_game(const fs::path& root, const std::wstring& old_id, const std::wstring& id)
+inline std::string rename_game(const fs::path& root, const std::string& old_id, const std::string& id)
 {
-    const auto link = root / "games" / old_id;
-    const auto next = root / "games" / id;
-    const bool linked = (GetFileAttributesW(link.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    const auto link = root / "games" / text_path(old_id);
+    const auto next = root / "games" / text_path(id);
+    const bool linked = game_files::is_link(link);
     const auto source = linked ? fs::canonical(link) : link;
-    const auto target = source.parent_path() / id;
-    const auto generated = root / "generated" / old_id;
-    const auto output = root / "generated" / id;
-    const auto card = source / (old_id + L".ps2");
-    const auto new_card = source / (id + L".ps2");
-    if (linked && (_wcsicmp(source.filename().c_str(), old_id.c_str()) != 0 ||
+    const auto target = source.parent_path() / text_path(id);
+    const auto generated = root / "generated" / text_path(old_id);
+    const auto output = root / "generated" / text_path(id);
+    const auto card = source / text_path(old_id + ".ps2");
+    const auto new_card = source / text_path(id + ".ps2");
+    if (linked && (!fs::equivalent(source, source.parent_path() / text_path(old_id)) ||
                    !fs::is_regular_file(source / "boot.txt")))
     {
-        return L"Cannot rename an unrelated directory junction.";
+        return "Cannot rename an unrelated folder link.";
     }
-    const bool case_only = _wcsicmp(old_id.c_str(), id.c_str()) == 0;
-    if (!case_only && (fs::exists(next) || fs::exists(target) || fs::exists(output) || fs::exists(new_card)))
+    // Where the file system ignores case, a new spelling finds the game itself.
+    const bool case_only = same_letters(old_id, id) && fs::exists(next) && fs::equivalent(link, next);
+    if (!case_only && (present(next) || present(target) || present(output) || present(new_card)))
     {
-        return L"That name is already in use by a game, generated folder or memory card.";
+        return "That name is already in use by a game, generated folder or memory card.";
     }
 
-    // MoveFileW refuses to replace existing destinations. Undo in reverse order.
+    // move refuses to replace existing destinations. Undo in reverse order.
     std::vector<std::pair<fs::path, fs::path>> moves;
     if (fs::exists(card))
     {
@@ -223,13 +312,18 @@ inline std::wstring rename_game(const fs::path& root, const std::wstring& old_id
     }
     // An earlier game with this ID may have left a runnable, stale binary.
     // CMake caches contain absolute paths, so never transplant them.
-    const auto runner = root / "build" / (L"native-" + id + L"-llvm") / "ps2run.exe";
+#ifdef _WIN32
+    const auto runner = root / "build" / text_path("native-" + id + "-llvm") / "ps2run.exe";
+#else
+    const auto runner = root / "build" / text_path("native-" + id) / "ps2run";
+#endif
     if (!case_only && fs::is_regular_file(runner))
     {
         auto backup = runner;
-        for (unsigned suffix = 1; fs::exists(backup); ++suffix)
+        for (unsigned suffix = 1; present(backup); ++suffix)
         {
-            backup = runner.wstring() + L".previous-" + std::to_wstring(suffix);
+            backup = runner;
+            backup += ".previous-" + std::to_string(suffix);
         }
         moves.emplace_back(runner, backup);
     }
@@ -239,35 +333,26 @@ inline std::wstring rename_game(const fs::path& root, const std::wstring& old_id
         moves.emplace_back(link, next);
     }
     const bool replace_link = linked && !case_only;
-    if (replace_link && !create_junction(next, target))
+    if (replace_link && !make_link(next, target))
     {
-        return L"Cannot create the new library junction.";
+        return "Cannot create the new library link.";
     }
-    size_t done = 0;
-    for (; done < moves.size(); ++done)
-    {
-        if (!MoveFileW(moves[done].first.c_str(), moves[done].second.c_str()))
-        {
-            break;
-        }
-    }
-    if (done == moves.size() && (!replace_link || RemoveDirectoryW(link.c_str())))
+    std::size_t done = 0;
+    while (done < moves.size() && move(moves[done].first, moves[done].second)) { ++done; }
+    if (done == moves.size() && (!replace_link || remove_link(link)))
     {
         return {};
     }
-    std::wstring message = L"Rename failed. Check permissions and close any programs using the game.";
+    std::string message = "Rename failed. Check permissions and close any programs using the game.";
     for (; done > 0; --done)
     {
         const auto& [before, after] = moves[done - 1];
-        if (!MoveFileW(after.c_str(), before.c_str()))
+        if (!move(after, before))
         {
-            message += L"\nCould not restore " + before.wstring() + L" from " + after.wstring();
+            message += "\nCould not restore " + path_text(before) + " from " + path_text(after);
         }
     }
-    if (replace_link)
-    {
-        RemoveDirectoryW(next.c_str());
-    }
+    if (replace_link) { remove_link(next); }
     return message;
 }
 }
