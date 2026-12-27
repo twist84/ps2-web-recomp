@@ -9,12 +9,14 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <ctime>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <iterator>
@@ -24,6 +26,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #ifdef PS2CTL_HAS_ZLIB
@@ -48,8 +51,7 @@ namespace
 
 namespace fs = std::filesystem;
 
-const fs::path g_root = PS2_SOURCE_DIR;
-fs::path g_cli_executable;
+fs::path g_root = PS2_SOURCE_DIR;
 
 std::optional<std::string> environment_value(const char* name)
 {
@@ -75,14 +77,15 @@ void print_usage()
         "Commands:\n"
         "  games                                      List configured games\n"
         "  port <name> <disc-image> [port-options]    Prepare and build a game\n"
-        "  build <name> [--native]                    Rebuild a game version\n"
-        "  serve <name> [port] [--host ADDRESS] [--game DIR] [--record DIR]\n"
-        "  serve --build DIR --disc IMAGE [port] [--host ADDRESS] [--game DIR] [--record DIR]\n"
+        "  build <name> [--native [native-options]]   Rebuild a game version\n"
+        "  serve <name> [port] [--host ADDRESS] [--game DIR] [--record DIR] [--no-open]\n"
+        "  serve --build DIR --disc IMAGE [port] [--host ADDRESS] [--game DIR] [--record DIR] [--no-open]\n"
         "  run <name> [--no-build] [runtime-options]  Update VU1 programs and play\n"
         "  backup <name>                              Create and verify a game ZIP\n"
         "  delete <name> --yes                        Permanently remove a game and its builds\n"
         "  doctor                                     Check local build tools\n"
-        "  setup [--native-only] [--llvm ROOT]         Prepare the toolchain\n"
+        "  setup [--native-only] [--gs-backend NAME] [--llvm ROOT]\n"
+        "                                             Prepare the toolchain\n"
         "  disc <info|list|extract|modules|iso> ...   Inspect and extract disc images\n"
         "  core convert <CORE.GT3/GT4> <output.elf>  Convert a GT CORE image\n"
         "  core dump <ram.bin> <start> <end> <entry> <output.elf>\n"
@@ -95,9 +98,8 @@ void print_usage()
         "  pnach <crc|apply> ...                     Inspect or apply PCSX2 patches\n"
         "  templates build <game>                    Build MGS2/MGS3 code templates\n"
         "  help                                       Show this help\n\n"
-        "Port options: --frames N, --rounds N, --press F:BUTTON, --state FILE,\n"
-        "             --no-explore, --native-only, --quick, --pnach FILE,\n"
-        "             --pnach-section NAME.\n";
+        "Run ps2ctl port without arguments for its options. Native options: --quick,\n"
+        "--gs-backend sdl|wgpu|software.\n";
 }
 
 std::string lowercase(std::string value)
@@ -126,20 +128,30 @@ std::string unquote_path(std::string value)
     return value;
 }
 
-#ifdef _WIN32
-fs::path llvm_root_setting()
-{
-    return g_root / "build" / "workbench" / "llvm-root.txt";
-}
-
+// Each platform keeps its own names, so a checkout shared between a Windows and
+// another build never mixes their compilers.
 fs::path tool_build_directory()
 {
+#ifdef _WIN32
     return g_root / "build" / "tools-llvm";
+#else
+    return g_root / "build" / "tools";
+#endif
 }
 
 fs::path native_build_directory(const std::string& name)
 {
+#ifdef _WIN32
     return g_root / "build" / ("native-" + name + "-llvm");
+#else
+    return g_root / "build" / ("native-" + name);
+#endif
+}
+
+#ifdef _WIN32
+fs::path llvm_root_setting()
+{
+    return g_root / "build" / "workbench" / "llvm-root.txt";
 }
 
 std::optional<fs::path> configured_llvm_root()
@@ -182,16 +194,6 @@ std::optional<fs::path> find_program(std::string_view name)
         begin = end + 1;
     }
     return std::nullopt;
-}
-
-bool has_cxx_compiler()
-{
-#ifdef _WIN32
-    return find_program("cl").has_value() || find_program("clang++").has_value() ||
-           find_program("c++").has_value();
-#else
-    return find_program("c++").has_value();
-#endif
 }
 
 #ifdef _WIN32
@@ -444,11 +446,16 @@ private:
     std::vector<std::pair<std::string, std::optional<std::string>>> m_previous;
 };
 
-int run_with_environment(const std::vector<std::string>& arguments,
-                         const std::map<std::string, std::string>& environment)
+void print_log_tail(const fs::path& path, std::size_t count)
 {
-    c_environment_scope scope(environment);
-    return run_process(arguments);
+    std::ifstream input(path);
+    std::vector<std::string> lines;
+    for (std::string line; std::getline(input, line);)
+    {
+        lines.push_back(std::move(line));
+        if (lines.size() > count) lines.erase(lines.begin());
+    }
+    for (const auto& line : lines) std::cerr << line << '\n';
 }
 
 int run_with_environment_to_file(const std::vector<std::string>& arguments,
@@ -467,6 +474,28 @@ std::string executable_suffix()
     return {};
 #endif
 }
+
+class c_temporary_directory
+{
+public:
+    explicit c_temporary_directory(fs::path path) : m_path(std::move(path))
+    {
+        std::error_code ec;
+        fs::remove_all(m_path, ec);
+        fs::create_directories(m_path);
+    }
+
+    ~c_temporary_directory()
+    {
+        std::error_code ec;
+        fs::remove_all(m_path, ec);
+    }
+
+    const fs::path& path() const { return m_path; }
+
+private:
+    fs::path m_path;
+};
 
 int cmake_configure(const fs::path& build, const std::vector<std::string>& options)
 {
@@ -545,38 +574,110 @@ void open_browser(const std::string& url)
     static_cast<void>(run_process(command));
 }
 
-int build_tools(const std::optional<fs::path>& llvm_override = std::nullopt)
+#ifndef _WIN32
+// Compiler versions on PATH such as clang++-19, newest first.
+std::vector<std::string> versioned_clang()
+{
+    std::map<unsigned long, std::string, std::greater<>> found;
+    std::istringstream paths(environment_value("PATH").value_or(""));
+    for (std::string directory; std::getline(paths, directory, ':');)
+    {
+        std::error_code ec;
+        for (const auto& entry : fs::directory_iterator(directory, ec))
+        {
+            const std::string name = entry.path().filename().string();
+            constexpr std::string_view prefix = "clang++-";
+            if (!name.starts_with(prefix) || name.size() == prefix.size() || name.size() > prefix.size() + 4 ||
+                name.find_first_not_of("0123456789", prefix.size()) != std::string::npos) continue;
+            found.emplace(std::stoul(name.substr(prefix.size())), name);
+        }
+    }
+    std::vector<std::string> result;
+    for (auto& [version, name] : found) result.push_back(std::move(name));
+    return result;
+}
+
+struct s_cxx_compiler
+{
+    std::string m_path;
+    bool m_libcxx = false;
+};
+
+// The translated code needs a C++20 compiler with <format>. $CXX wins when it
+// works; otherwise the newest clang++ (with its own libc++ if the system
+// libstdc++ predates GCC 13), then g++.
+const std::optional<s_cxx_compiler>& project_compiler()
+{
+    static const std::optional<s_cxx_compiler> chosen = []() -> std::optional<s_cxx_compiler>
+    {
+        std::vector<std::string> candidates;
+        if (const auto wanted = environment_value("CXX"); wanted && !wanted->empty()) candidates.push_back(*wanted);
+        for (auto& name : versioned_clang()) candidates.push_back(std::move(name));
+        candidates.insert(candidates.end(), {"clang++", "g++"});
+        const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
+        const c_temporary_directory probe(g_root / "build" / "workbench" / ("check-cxx-" + std::to_string(nonce)));
+        const fs::path source = probe.path() / "probe.cpp";
+        std::ofstream(source) << "#include <format>\nint main() { return std::format(\"{}\", 1).size() != 1; }\n";
+        for (const auto& candidate : candidates)
+        {
+            const auto path = candidate.find('/') == std::string::npos ? find_program(candidate) : fs::path(candidate);
+            if (!path) continue;
+            for (const bool libcxx : {false, true})
+            {
+                std::vector<std::string> command{path->string(), "-std=c++20"};
+                if (libcxx) command.emplace_back("-stdlib=libc++");
+                command.insert(command.end(), {source.string(), "-o", (probe.path() / "probe").string()});
+                if (run_process_to_file(command, probe.path() / "log.txt") == 0) return s_cxx_compiler{path->string(), libcxx};
+            }
+        }
+        std::cerr << "No C++ compiler here has <format>. Install clang 17 or newer with libc++ (such as clang-19 and\n"
+                     "libc++-19-dev) or GCC 13 or newer, or point CXX at one.\n";
+        return std::nullopt;
+    }();
+    return chosen;
+}
+#endif
+
+// A build folder keeps the compiler it was first configured with: CMake drops
+// every other setting when that changes.
+bool add_compiler(std::vector<std::string>& options, const fs::path& build)
 {
 #ifdef _WIN32
-    const auto llvm_root = llvm_override ? llvm_override : configured_llvm_root();
+    static_cast<void>(build);
+    const auto llvm_root = configured_llvm_root();
     if (!llvm_root)
     {
-        std::cerr << "Set the LLVM SDK root with setup --llvm ROOT before building the tools.\n";
-        return 1;
+        std::cerr << "Set the LLVM SDK root with setup --llvm ROOT first.\n";
+        return false;
     }
     const fs::path compiler = *llvm_root / "bin" / "clang-cl.exe";
     if (!fs::is_regular_file(compiler))
     {
         std::cerr << "clang-cl.exe was not found under " << llvm_root->string() << "\\bin.\n";
-        return 1;
+        return false;
     }
-    const fs::path build = tool_build_directory();
-    if (cmake_configure(build, {"-DCMAKE_CXX_COMPILER=" + compiler.string(), "-DPS2_SDL_GPU=OFF", "-DPS2_NATIVE_WGPU=OFF"}) != 0) return 1;
-    std::vector<std::string> targets{"eerecomp", "vurecomp", "eetemplates"};
-#ifdef PS2CTL_HAS_ZLIB
-    targets.emplace_back("mgs_stages");
-#endif
-    return cmake_build(build, targets);
+    options.emplace_back("-DCMAKE_CXX_COMPILER=" + compiler.string());
 #else
-    static_cast<void>(llvm_override);
-    const fs::path build = g_root / "build" / "tools";
-    if (cmake_configure(build, {"-DPS2_SDL_GPU=OFF", "-DPS2_NATIVE_WGPU=OFF"}) != 0) return 1;
+    if (fs::is_regular_file(build / "build.ninja")) return true;
+    const auto& compiler = project_compiler();
+    if (!compiler) return false;
+    options.emplace_back("-DCMAKE_CXX_COMPILER=" + compiler->m_path);
+    if (compiler->m_libcxx) options.emplace_back("-DCMAKE_CXX_FLAGS=-stdlib=libc++");
+#endif
+    return true;
+}
+
+int build_tools()
+{
+    const fs::path build = tool_build_directory();
+    // The translation tools need no native GPU library.
+    std::vector<std::string> options{"-DPS2_SDL_GPU=OFF", "-DPS2_NATIVE_WGPU=OFF"};
+    if (!add_compiler(options, build) || cmake_configure(build, options) != 0) return 1;
     std::vector<std::string> targets{"eerecomp", "vurecomp", "eetemplates"};
 #ifdef PS2CTL_HAS_ZLIB
     targets.emplace_back("mgs_stages");
 #endif
     return cmake_build(build, targets);
-#endif
 }
 
 // Track the input recordings separately for each native build. The shared
@@ -608,11 +709,7 @@ int translate_recorded_vu1(const std::string& name, const fs::path& generated, c
     const auto captures = g_root / "games" / name / "vu1";
     if (manifest.empty()) return 0;
     const auto count = std::count(manifest.begin(), manifest.end(), '\n');
-#ifdef _WIN32
     const fs::path tools = tool_build_directory();
-#else
-    const fs::path tools = g_root / "build" / "tools";
-#endif
     std::cout << "Translating " << count << " recorded VU1 programs...\n" << std::flush;
     if (fs::is_regular_file(tools / "CMakeCache.txt"))
     {
@@ -642,28 +739,71 @@ bool has_sdl_package(const std::optional<fs::path>& path)
                     fs::is_regular_file(*path / "sdl3-config.cmake"));
 }
 
-bool setup_sdl_package(bool browser, const fs::path& emsdk);
-
 bool managed_sdl(bool browser)
 {
     const auto supplied = environment_value(browser ? "PS2_WEB_SDL3_DIR" : "PS2_NATIVE_SDL3_DIR");
     return !supplied || supplied->empty();
 }
 
-fs::path sdl_manifest(bool browser)
+fs::path emsdk_directory()
 {
-    return g_root / "build" / "workbench" / "sdl3-webgpu" /
-        (browser ? "web-install" : "native-install") / "ps2-sdl.manifest";
+    const auto configured = environment_value("EMSDK");
+    return configured && !configured->empty() ? fs::path(*configured) : g_root / "tools" / "emsdk";
 }
 
+fs::path emsdk_toolchain()
+{
+    return emsdk_directory() / "upstream" / "emscripten" / "cmake" / "Modules" / "Platform" / "Emscripten.cmake";
+}
+
+int setup_managed_sdl(bool browser, bool check_only)
+{
+    std::vector<std::string> args{"cmake", "-DPS2_ROOT=" + g_root.string(),
+        std::string("-DPS2_WASM=") + (browser ? "ON" : "OFF")};
+    if (browser) args.emplace_back("-DPS2_EMSDK=" + emsdk_directory().string());
+    if (check_only)
+    {
+        args.emplace_back("-DPS2_CHECK_ONLY=ON");
+    }
+#ifdef _WIN32
+    else if (!browser)
+    {
+        const auto llvm = configured_llvm_root();
+        if (!llvm)
+        {
+            std::cerr << "Set the LLVM SDK root with setup --llvm ROOT first.\n";
+            return 1;
+        }
+        args.emplace_back("-DPS2_CLANG_CL=" + (*llvm / "bin" / "clang-cl.exe").string());
+    }
+#else
+    else if (!browser)
+    {
+        const auto& compiler = project_compiler();
+        if (!compiler) return 1;
+        args.emplace_back("-DPS2_CXX_COMPILER=" + compiler->m_path);
+    }
+#endif
+    args.emplace_back("-P");
+    args.emplace_back((g_root / "cmake" / "setup_launcher_sdl.cmake").string());
+    if (!check_only) return run_process(args);
+    fs::create_directories(g_root / "build" / "workbench");
+    return run_process_to_file(args, g_root / "build" / "workbench" / "sdl-check.log");
+}
+
+// Asks the setup script itself, so a changed SDL pin or patch, or another
+// Emscripten release, needs no rebuilt ps2ctl to be noticed.
 bool sdl_package_current(bool browser)
 {
-    std::ifstream input(sdl_manifest(browser));
-    std::string id;
-    return std::getline(input, id) && id == (browser ? PS2_SDL_WEB_ID : PS2_SDL_NATIVE_ID);
+    return setup_managed_sdl(browser, true) == 0;
 }
 
 #ifdef _WIN32
+fs::path native_sdl_manifest()
+{
+    return g_root / "build" / "workbench" / "sdl3-webgpu" / "native-install" / "ps2-sdl.manifest";
+}
+
 fs::path dawn_runtime_directory()
 {
     return g_root / "build" / "workbench" / "sdl3-webgpu" / "native-runtime";
@@ -698,70 +838,165 @@ bool ensure_dawn_runtime()
 }
 #endif
 
-bool select_sdl_backend(std::vector<std::string>& options, bool browser)
+// Makes the SDL package for SDL_GPU ready: checks one named in the environment,
+// builds or refreshes the managed one.
+bool ensure_sdl_package(bool browser)
 {
-#ifdef _WIN32
-    if (!browser && managed_sdl(false) && !sdl_package_current(false))
+    const char* variable = browser ? "PS2_WEB_SDL3_DIR" : "PS2_NATIVE_SDL3_DIR";
+    if (!managed_sdl(browser))
     {
-        std::cout << "Refreshing managed SDL3 for Windows WebGPU fixes and optimisations...\n" << std::flush;
-        if (!setup_sdl_package(false, {}) || !sdl_package_current(false))
+        const auto supplied = configured_gpu_package(variable, "");
+        if (!has_sdl_package(supplied))
         {
-            std::cerr << "SDL3 Windows WebGPU fix installation failed.\n";
+            std::cerr << variable << " holds no SDL3 CMake package: " << supplied->string() << '\n';
             return false;
         }
     }
-#endif
-    const auto sdl = configured_gpu_package(browser ? "PS2_WEB_SDL3_DIR" : "PS2_NATIVE_SDL3_DIR",
-                                            browser ? "sdl3-web-dir.txt" : "sdl3-native-dir.txt");
-    if (!has_sdl_package(sdl))
+    else if (!sdl_package_current(browser))
     {
-        std::cerr << "SDL3 WebGPU package missing. Run launcher Setup or set "
-                  << (browser ? "PS2_WEB_SDL3_DIR" : "PS2_NATIVE_SDL3_DIR") << ".\n";
-        return false;
-    }
-    options.emplace_back("-DPS2_SDL_GPU=ON");
-    options.emplace_back("-DPS2_NATIVE_WGPU=OFF");
-    options.emplace_back("-DSDL3_DIR=" + sdl->string());
-    if (!browser)
-    {
-        if (const auto dawn = configured_gpu_package("PS2_DAWN_DIR", "dawn-dir.txt"))
-            options.emplace_back("-DDawn_DIR=" + dawn->string());
-#ifdef _WIN32
-        if (!ensure_dawn_runtime())
+        std::cout << "Preparing pinned SDL3 WebGPU package (" << (browser ? "wasm" : "native") << ")...\n" << std::flush;
+        std::optional<c_environment_scope> scope;
+        if (browser) scope.emplace(emsdk_environment(emsdk_directory()));
+        if (setup_managed_sdl(browser, false) != 0)
         {
+            std::cerr << "Building SDL3 failed. " << (browser ? "PS2_WEB_GS_BACKEND=wgpu builds the page" :
+                "--gs-backend wgpu or software builds the native runner") << " without it.\n";
             return false;
         }
-        options.emplace_back("-DPS2_DAWN_RUNTIME_DIR=" + dawn_runtime_directory().string());
-#endif
     }
+#ifdef _WIN32
+    if (!browser) return ensure_dawn_runtime();
+#endif
     return true;
 }
 
-int build_native(const std::string& name, const fs::path& generated, bool quick)
+// The library the legacy backend links. CMake falls back to software rendering
+// without it, so a missing one has to be an error here.
+bool ensure_wgpu_native()
+{
+#ifdef _WIN32
+    const fs::path library = g_root / "third_party" / "wgpu-native" / "lib" / "wgpu_native.dll.lib";
+#else
+    const fs::path library = g_root / "third_party" / "wgpu-native" / "lib" / "libwgpu_native.a";
+#endif
+    if (fs::is_regular_file(library)) return true;
+    std::cout << "Fetching wgpu-native...\n" << std::flush;
+    return run_process({"cmake", "-DPS2_ROOT=" + g_root.string(), "-P",
+                        (g_root / "cmake" / "setup_wgpu_native.cmake").string()}) == 0 && fs::is_regular_file(library);
+}
+
+enum class e_backend { sdl, wgpu, software };
+
+std::string_view backend_name(e_backend backend)
+{
+    return backend == e_backend::sdl ? "sdl" : backend == e_backend::wgpu ? "wgpu" : "software";
+}
+
+std::optional<e_backend> parse_backend(std::string_view name)
+{
+    for (const auto backend : {e_backend::sdl, e_backend::wgpu, e_backend::software})
+        if (name == backend_name(backend)) return backend;
+    std::cerr << "Invalid native GS backend: " << name << " (expected sdl, wgpu or software).\n";
+    return std::nullopt;
+}
+
+struct s_native_options
+{
+    std::optional<e_backend> m_backend;
+    std::optional<bool> m_quick;
+    // Rebuilds keep what the last port or build chose; those two start over from the default.
+    bool m_keep_backend = true;
+};
+
+std::string cache_text(const fs::path& build)
+{
+    std::ifstream cache(build / "CMakeCache.txt");
+    return {std::istreambuf_iterator<char>(cache), std::istreambuf_iterator<char>()};
+}
+
+// SDL_GPU is the default wherever cmake/setup_sdl_webgpu.cmake can build its SDL.
+// SDL turns its WebGPU driver off on macOS, Dawn has no Linux package for other
+// processors, and that package needs the libstdc++ of GCC 13, which
+// project_compiler replaces with libc++ on older systems. Those keep wgpu-native.
+std::optional<e_backend> native_backend(const fs::path& build, const s_native_options& options)
+{
+    if (options.m_backend) return options.m_backend;
+    if (const auto wanted = environment_value("PS2_NATIVE_GS_BACKEND"); wanted && !wanted->empty())
+        return parse_backend(*wanted);
+    if (options.m_keep_backend)
+    {
+        std::ifstream receipt(build / "gs-backend.txt");
+        std::string name;
+        if (std::getline(receipt, name)) return parse_backend(name);
+        // Builds without the receipt predate SDL_GPU as the default, so only that choice counts.
+        if (cache_text(build).find("PS2_SDL_GPU:BOOL=ON") != std::string::npos) return e_backend::sdl;
+    }
+    if (!managed_sdl(false)) return e_backend::sdl;
+#ifdef _WIN32
+    return e_backend::sdl;
+#elif defined(__linux__) && defined(__x86_64__)
+    const auto& compiler = project_compiler();
+    if (!compiler) return std::nullopt;
+    return compiler->m_libcxx ? e_backend::wgpu : e_backend::sdl;
+#else
+    return e_backend::wgpu;
+#endif
+}
+
+bool ensure_native_backend(e_backend backend)
+{
+    return backend == e_backend::sdl ? ensure_sdl_package(false) : backend == e_backend::wgpu ? ensure_wgpu_native() : true;
+}
+
+std::vector<std::string> native_backend_flags(e_backend backend)
+{
+    // wgpu-native and the Dawn inside a managed SDL define the same symbols, so a
+    // build that leaves SDL_GPU must look for the system's SDL again.
+    if (backend != e_backend::sdl)
+        return {"-DPS2_SDL_GPU=OFF", std::string("-DPS2_NATIVE_WGPU=") + (backend == e_backend::wgpu ? "ON" : "OFF"),
+                "-USDL3_DIR", "-UDawn_DIR"};
+    std::vector<std::string> options{"-DPS2_SDL_GPU=ON", "-DPS2_NATIVE_WGPU=OFF"};
+    if (const auto sdl = configured_gpu_package("PS2_NATIVE_SDL3_DIR", "sdl3-native-dir.txt"))
+        options.emplace_back("-DSDL3_DIR=" + sdl->string());
+    const auto own_dawn = environment_value("PS2_DAWN_DIR");
+    if (managed_sdl(false) || (own_dawn && !own_dawn->empty()))
+    {
+        if (const auto dawn = configured_gpu_package("PS2_DAWN_DIR", "dawn-dir.txt"))
+            options.emplace_back("-DDawn_DIR=" + dawn->string());
+    }
+#ifdef _WIN32
+    options.emplace_back("-DPS2_DAWN_RUNTIME_DIR=" + dawn_runtime_directory().string());
+#endif
+    return options;
+}
+
+// The page draws through SDL_GPU unless PS2_WEB_GS_BACKEND asks for the older
+// direct WebGPU renderer.
+std::optional<e_backend> web_backend()
+{
+    const auto wanted = environment_value("PS2_WEB_GS_BACKEND");
+    if (!wanted || wanted->empty() || *wanted == "sdl") return e_backend::sdl;
+    if (*wanted == "wgpu") return e_backend::wgpu;
+    std::cerr << "Invalid PS2_WEB_GS_BACKEND: " << *wanted << " (expected sdl or wgpu).\n";
+    return std::nullopt;
+}
+
+int build_native(const std::string& name, const fs::path& generated, const s_native_options& choice = {})
 {
     const auto manifest = vu1_manifest(g_root / "games" / name);
-#ifdef _WIN32
     const fs::path build = native_build_directory(name);
-#else
-    const fs::path build = g_root / "build" / ("native-" + name);
-#endif
-    std::vector<std::string> options{"-DPS2_GENERATED=" + generated.string(),
-                                     std::string("-DPS2_GAME_FLAGS=") + (quick ? "-O1" : "")};
-#ifdef _WIN32
-    const auto llvm_root = configured_llvm_root();
-    if (!llvm_root)
-    {
-        std::cerr << "Set the LLVM SDK root with setup --llvm ROOT before building the native explorer.\n";
-        return 1;
-    }
-    options.emplace_back("-DCMAKE_CXX_COMPILER=" + (*llvm_root / "bin" / "clang-cl.exe").string());
-#endif
-    if (!select_sdl_backend(options, false)) return 1;
+    const auto backend = native_backend(build, choice);
+    if (!backend || !ensure_native_backend(*backend)) return 1;
+    std::vector<std::string> options{"-DPS2_GENERATED=" + generated.string()};
+    if (choice.m_quick) options.emplace_back(std::string("-DPS2_GAME_FLAGS=") + (*choice.m_quick ? "-O1" : ""));
+    if (!add_compiler(options, build)) return 1;
+    const auto flags = native_backend_flags(*backend);
+    options.insert(options.end(), flags.begin(), flags.end());
     if (translate_recorded_vu1(name, generated, manifest) != 0) return 1;
     if (cmake_configure(build, options) != 0) return 1;
     if (cmake_build(build, {"ps2run"}) != 0) return 1;
 #ifdef _WIN32
-    if (managed_sdl(false))
+    if (*backend == e_backend::sdl && managed_sdl(false))
     {
         std::ofstream surface_stamp(build / "sdl-surface.manifest", std::ios::trunc);
         surface_stamp << "Windows WebGPU surface and adapter fixes v2\n";
@@ -773,6 +1008,7 @@ int build_native(const std::string& name, const fs::path& generated, bool quick)
         }
     }
 #endif
+    std::ofstream(build / "gs-backend.txt", std::ios::trunc) << backend_name(*backend) << '\n';
     std::ofstream stamp(build / "vu1.manifest", std::ios::binary);
     stamp << manifest;
     stamp.close();
@@ -783,7 +1019,8 @@ int build_native(const std::string& name, const fs::path& generated, bool quick)
     return 0;
 }
 
-std::string boot_file_from_system_cnf(const fs::path& path)
+// The BOOT2 value as the disc spells it, the argv[0] a game sees.
+std::string boot_value_from_system_cnf(const fs::path& path)
 {
     std::ifstream input(path);
     if (!input) throw std::runtime_error("cannot read SYSTEM.CNF");
@@ -794,17 +1031,23 @@ std::string boot_file_from_system_cnf(const fs::path& path)
         std::string value = trim(line.substr(equals + 1));
         if (value.size() >= 2 && value.front() == '"' && value.back() == '"')
             value = value.substr(1, value.size() - 2);
-        const auto colon = value.find(':');
-        if (colon != std::string::npos) value.erase(0, colon + 1);
-        std::replace(value.begin(), value.end(), '\\', '/');
-        while (!value.empty() && value.front() == '/') value.erase(value.begin());
-        const auto version = value.find(';');
-        if (version != std::string::npos) value.resize(version);
-        if (value.empty() || value.find("..") != std::string::npos)
-            throw std::runtime_error("SYSTEM.CNF contains an invalid BOOT2 path");
         return value;
     }
     throw std::runtime_error("SYSTEM.CNF does not define BOOT2");
+}
+
+std::string boot_file_from_system_cnf(const fs::path& path)
+{
+    std::string value = boot_value_from_system_cnf(path);
+    const auto colon = value.find(':');
+    if (colon != std::string::npos) value.erase(0, colon + 1);
+    std::replace(value.begin(), value.end(), '\\', '/');
+    while (!value.empty() && value.front() == '/') value.erase(value.begin());
+    const auto version = value.find(';');
+    if (version != std::string::npos) value.resize(version);
+    if (value.empty() || value.find("..") != std::string::npos)
+        throw std::runtime_error("SYSTEM.CNF contains an invalid BOOT2 path");
+    return value;
 }
 
 bool text_file_has_data(const fs::path& path)
@@ -824,34 +1067,14 @@ std::string source_fingerprint(const fs::path& path)
            std::to_string(static_cast<long long>(modified));
 }
 
-class c_temporary_directory
-{
-public:
-    explicit c_temporary_directory(fs::path path) : m_path(std::move(path))
-    {
-        std::error_code ec;
-        fs::remove_all(m_path, ec);
-        fs::create_directories(m_path);
-    }
-
-    ~c_temporary_directory()
-    {
-        std::error_code ec;
-        fs::remove_all(m_path, ec);
-    }
-
-    const fs::path& path() const { return m_path; }
-
-private:
-    fs::path m_path;
-};
-
 struct s_regression_options
 {
     std::uint64_t m_frames = 3000;
     std::uint64_t m_frame_every = 0;
     std::vector<std::string> m_presses;
     fs::path m_state;
+    // Recordings in the format of the former regress.sh always ran with an empty card.
+    bool m_state_card = true;
 };
 
 struct s_regression_result
@@ -868,6 +1091,7 @@ bool read_regression_record(const fs::path& path, s_regression_options& options,
     if (!std::getline(input, line)) return false;
     if (line.starts_with("run "))
     {
+        options.m_state_card = false;
         std::vector<std::string> arguments;
         std::string current;
         bool escaped = false;
@@ -960,12 +1184,8 @@ std::optional<s_regression_result> run_regression(const std::string& name,
         std::cerr << name << ": translated game or disc image is missing\n";
         return std::nullopt;
     }
-    if (build_native(name, generated, false) != 0) return std::nullopt;
-#ifdef _WIN32
+    if (build_native(name, generated) != 0) return std::nullopt;
     const fs::path runner = native_build_directory(name) / ("ps2run" + executable_suffix());
-#else
-    const fs::path runner = g_root / "build" / ("native-" + name) / "ps2run";
-#endif
     if (!fs::is_regular_file(runner))
     {
         std::cerr << name << ": native runner was not produced\n";
@@ -977,7 +1197,7 @@ std::optional<s_regression_result> run_regression(const std::string& name,
     const fs::path frame_directory = temporary.path() / "frames";
     fs::create_directories(frame_directory);
     const fs::path memory_card = temporary.path() / "card.ps2";
-    if (!options.m_state.empty())
+    if (!options.m_state.empty() && options.m_state_card)
     {
         fs::path snapshot_card = options.m_state;
         if (lowercase(snapshot_card.extension().string()) == ".gz") snapshot_card.replace_extension();
@@ -1023,7 +1243,8 @@ std::optional<s_regression_result> run_regression(const std::string& name,
     }
     if (summary.empty())
     {
-        std::cerr << name << ": run left no regression result; log: " << log.string() << '\n';
+        print_log_tail(log, 5);
+        std::cerr << name << ": run left no regression result\n";
         return std::nullopt;
     }
     s_regression_result result;
@@ -1183,6 +1404,10 @@ void backup_game(const std::string& id)
     game_files::require_plain(generated.parent_path());
     game_files::require_plain(generated);
     game_files::check_tree(data);
+    if (game_files::is_link(data / "disc.iso") && !fs::is_regular_file(data / "disc.iso"))
+    {
+        throw std::runtime_error("The disc image linked as disc.iso is missing: " + fs::read_symlink(data / "disc.iso").string());
+    }
     std::vector<std::string> inputs{(fs::path("games") / id).string()};
     if (fs::exists(generated))
     {
@@ -1257,17 +1482,18 @@ void backup_game(const std::string& id)
 
 fs::path archived_disc_image(const fs::path& source, const fs::path& destination)
 {
+    // CMake unpacks both formats too, though not every compression method 7-Zip knows.
     const auto archiver = seven_zip();
-    if (!archiver)
-        throw std::runtime_error("ZIP/7z input needs 7-Zip (7z/7zz) on PATH");
-    const std::string output_option = "-o" + destination.string();
-    if (run_process({archiver->string(), "x", "-y", output_option, source.string()}) != 0)
-        throw std::runtime_error("could not extract disc archive");
+    const int result = archiver ? run_process({archiver->string(), "x", "-y", "-o" + destination.string(), source.string()}) :
+        run_process({"cmake", "-E", "chdir", destination.string(), "cmake", "-E", "tar", "xf", source.string()});
+    if (result != 0)
+        throw std::runtime_error(archiver ? "could not extract disc archive" :
+            "could not extract disc archive; installing 7-Zip (7z, 7zz or 7za on PATH) may help");
 
     std::vector<fs::path> candidates;
     for (const auto& entry : fs::recursive_directory_iterator(destination))
     {
-        if (!entry.is_regular_file()) continue;
+        if (entry.is_symlink() || !entry.is_regular_file()) continue;
         const std::string extension = lowercase(entry.path().extension().string());
         if (extension == ".iso" || extension == ".bin" || extension == ".img") candidates.push_back(entry.path());
     }
@@ -1285,19 +1511,39 @@ fs::path archived_disc_image(const fs::path& source, const fs::path& destination
     return candidates.front();
 }
 
-void normalize_disc_source(const fs::path& source, const fs::path& iso, const std::string& game_name)
+// Turns any supported source into an ISO. The image appears under its name only
+// once it is complete, and an earlier one is replaced rather than written into:
+// it can be a link to the user's own disc image.
+void normalize_disc_source(const fs::path& source, const fs::path& iso, bool link)
 {
+    std::error_code ec;
+    if (!fs::is_symlink(iso) && fs::equivalent(source, iso, ec)) throw std::runtime_error("the disc image and the ISO to write are the same file");
+    fs::create_directories(iso.parent_path());
+    fs::path partial = iso;
+    partial += ".partial";
+    fs::remove(partial);
     const std::string extension = lowercase(source.extension().string());
-    if (extension != ".zip" && extension != ".7z")
+    if (extension == ".zip" || extension == ".7z")
     {
-        ps2ctl::make_iso(source, iso);
-        return;
+        const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
+        const c_temporary_directory temporary(iso.parent_path() / (".disc-archive-" + std::to_string(nonce)));
+        const fs::path contained = archived_disc_image(source, temporary.path());
+        if (ps2ctl::is_plain_image(contained)) fs::rename(contained, partial);
+        else ps2ctl::make_iso(contained, partial);
     }
-    const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
-    c_temporary_directory temporary(g_root / "build" / "workbench" /
-        ("disc-archive-" + game_name + "-" + std::to_string(nonce)));
-    const fs::path contained_image = archived_disc_image(source, temporary.path());
-    ps2ctl::make_iso(contained_image, iso);
+#ifndef _WIN32
+    else if (link && extension != ".cue" && ps2ctl::is_plain_image(source))
+    {
+        fs::create_symlink(fs::canonical(source), partial);
+    }
+#endif
+    else
+    {
+        static_cast<void>(link);
+        ps2ctl::make_iso(source, partial);
+    }
+    fs::remove(iso);
+    fs::rename(partial, iso);
 }
 
 std::vector<std::uint8_t> read_file(const fs::path& path)
@@ -1340,7 +1586,7 @@ bool extract_modules(ps2ctl::c_disc_image& image, const std::vector<ps2ctl::s_di
     std::size_t count = 0;
     for (const ps2ctl::s_disc_file& file : files)
     {
-        if (file.m_size < 8 || file.m_size > (64u << 20)) continue;
+        if (file.m_size < 8) continue;
         const auto header = image.read_range(file, 0, 8);
         const std::string magic(header.begin(), header.begin() + 4);
         std::string flattened = file.m_path;
@@ -1390,11 +1636,7 @@ int translate_game(const fs::path& elf, const fs::path& entries, const fs::path&
                    const fs::path& modules, const std::vector<fs::path>& programs,
                    const fs::path& overlays = {}, const fs::path& templates = {})
 {
-#ifdef _WIN32
     const fs::path recompiler = tool_build_directory() / ("eerecomp" + executable_suffix());
-#else
-    const fs::path recompiler = g_root / "build" / "tools" / ("eerecomp" + executable_suffix());
-#endif
     std::vector<std::string> arguments{recompiler.string(), elf.string(), "--entries", entries.string()};
     if (fs::is_directory(modules))
     {
@@ -1456,95 +1698,91 @@ void copy_snapshot(const fs::path& source, const fs::path& destination)
 #endif
 }
 
-int build_browser(const std::string& name, const fs::path& elf, const fs::path& generated,
-                  const fs::path& boot_file, const fs::path& patch_file)
+// Leaves <file>.gz beside a large file of the page for the server to send.
+void compress_for_web(const fs::path& path)
 {
-    const auto manifest = vu1_manifest(g_root / "games" / name);
-    if (translate_recorded_vu1(name, generated, manifest) != 0) return 1;
-    const auto configured = environment_value("EMSDK");
-    const fs::path emsdk = configured ? fs::path(*configured) : g_root / "tools" / "emsdk";
-    const fs::path toolchain = emsdk / "upstream" / "emscripten" / "cmake" / "Modules" / "Platform" / "Emscripten.cmake";
-    if (!fs::is_regular_file(toolchain))
+#ifdef PS2CTL_HAS_ZLIB
+    fs::path packed = path;
+    packed += ".gz";
+    std::error_code ec;
+    const auto packed_time = fs::last_write_time(packed, ec);
+    if (!ec && packed_time >= fs::last_write_time(path)) return;
+    std::ifstream input(path, std::ios::binary);
+    gzFile output = gzopen(packed.string().c_str(), "wb9");
+    bool good = input && output;
+    std::vector<char> buffer(1u << 20);
+    while (good && input)
     {
-        std::cerr << "Emscripten SDK not found. Set EMSDK to its install directory.\n";
+        input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+        const auto count = static_cast<unsigned>(input.gcount());
+        good = !count || gzwrite(output, buffer.data(), count) == static_cast<int>(count);
+    }
+    if (output && gzclose(output) != Z_OK) good = false;
+    if (good && input.eof()) return;
+    fs::remove(packed, ec);
+    std::cerr << "Could not compress " << path.string() << "; the page still works, uncompressed.\n";
+#else
+    static_cast<void>(path);
+#endif
+}
+
+int build_browser(const std::string& name, const fs::path& elf, const fs::path& generated)
+{
+    const fs::path game = g_root / "games" / name;
+    const auto backend = web_backend();
+    if (!backend) return 2;
+    if (!fs::is_regular_file(emsdk_toolchain()))
+    {
+        std::cerr << "Emscripten SDK not found. Run ps2ctl setup, or set EMSDK to its install directory.\n";
         return 2;
     }
-    if (managed_sdl(true) && !sdl_package_current(true))
+    const auto manifest = vu1_manifest(game);
+    if (translate_recorded_vu1(name, generated, manifest) != 0) return 1;
+    // The path the page passes to the game as its own.
+    const fs::path boot_file = game / "boot.txt";
+    if (!text_file_has_data(boot_file))
     {
-        std::cout << "Refreshing managed browser SDL3 for WebGPU optimisations...\n" << std::flush;
-        if (!setup_sdl_package(true, emsdk) || !sdl_package_current(true)) return 1;
+        try
+        {
+            std::ofstream(boot_file, std::ios::trunc) << boot_value_from_system_cnf(game / "disc" / "SYSTEM.CNF") << '\n';
+        }
+        catch (const std::exception& error)
+        {
+            std::cerr << "Cannot tell the game's boot path: " << error.what() << '\n';
+            return 1;
+        }
     }
+    const fs::path patch_file = game / "patches.txt";
     const fs::path build = g_root / "build" / ("web-" + name);
     std::vector<std::string> options{
-        "-DCMAKE_TOOLCHAIN_FILE=" + toolchain.string(),
+        "-DCMAKE_TOOLCHAIN_FILE=" + emsdk_toolchain().string(),
         "-DPS2_GENERATED=" + generated.string(),
         "-DPS2_WEB_ELF=" + elf.string(),
         "-DPS2_WEB_BOOT_FILE=" + boot_file.string(),
-        "-DPS2_WEB_PATCHES=" + (fs::is_regular_file(patch_file) ? patch_file.string() : "")};
-    if (!select_sdl_backend(options, true)) return 1;
-    const auto environment = emsdk_environment(emsdk);
-    c_environment_scope scope(environment);
-    if (cmake_configure(build, options) != 0) return 1;
-    if (cmake_build(build, {"ps2web"}) != 0) return 1;
-    fs::remove(g_root / "games" / name / "web-patch-pending");
+        "-DPS2_WEB_PATCHES=" + (fs::is_regular_file(patch_file) ? patch_file.string() : ""),
+        "-DPS2_NATIVE_WGPU=OFF"};
+    if (*backend == e_backend::sdl)
+    {
+        if (!ensure_sdl_package(true)) return 1;
+        const auto sdl = configured_gpu_package("PS2_WEB_SDL3_DIR", "sdl3-web-dir.txt");
+        options.emplace_back("-DPS2_SDL_GPU=ON");
+        if (sdl) options.emplace_back("-DSDL3_DIR=" + sdl->string());
+    }
+    else options.emplace_back("-DPS2_SDL_GPU=OFF");
+    {
+        c_environment_scope scope(emsdk_environment(emsdk_directory()));
+        if (cmake_configure(build, options) != 0) return 1;
+        if (cmake_build(build, {"ps2web"}) != 0) return 1;
+    }
+    for (const char* file : {"ps2web.wasm", "ps2web.data", "ps2web.js"}) compress_for_web(build / file);
+    fs::remove(game / "web-patch-pending");
     return 0;
 }
 
-bool setup_sdl_package(bool browser, const fs::path& emsdk)
+bool verify_browser_tools()
 {
-    const auto supplied = configured_gpu_package(browser ? "PS2_WEB_SDL3_DIR" : "PS2_NATIVE_SDL3_DIR",
-        browser ? "sdl3-web-dir.txt" : "sdl3-native-dir.txt");
-    bool reuse_package = has_sdl_package(supplied);
-    if (browser && managed_sdl(true) && !sdl_package_current(true))
-    {
-        reuse_package = false;
-    }
-#ifdef _WIN32
-    // Reconfigure managed native packages on explicit Setup so new pinned
-    // source fixes are installed even if the package already exists.
-    if (!browser && managed_sdl(false))
-    {
-        reuse_package = false;
-    }
-#endif
-    if (reuse_package)
-    {
-        std::cout << "Using SDL3 WebGPU package: " << supplied->string() << '\n';
-#ifdef _WIN32
-        if (!browser)
-        {
-            return ensure_dawn_runtime();
-        }
-#endif
-        return true;
-    }
-    std::vector<std::string> args{"cmake", "-DPS2_ROOT=" + g_root.string(),
-        std::string("-DPS2_WASM=") + (browser ? "ON" : "OFF")};
-    if (browser)
-    {
-        args.emplace_back("-DPS2_EMSDK=" + emsdk.string());
-    }
-#ifdef _WIN32
-    else
-    {
-        const auto llvm = configured_llvm_root();
-        if (!llvm) return false;
-        args.emplace_back("-DPS2_CLANG_CL=" + (*llvm / "bin" / "clang-cl.exe").string());
-    }
-#endif
-    args.emplace_back("-P");
-    args.emplace_back((g_root / "cmake" / "setup_launcher_sdl.cmake").string());
-    std::cout << "Preparing pinned SDL3 WebGPU package (" << (browser ? "wasm" : "native") << ")...\n" << std::flush;
-    if (browser)
-    {
-        c_environment_scope scope(emsdk_environment(emsdk));
-        return run_process(args) == 0;
-    }
-    return run_process(args) == 0;
-}
-
-bool verify_browser_tools(const fs::path& emsdk, const fs::path& toolchain)
-{
+    const auto emsdk = emsdk_directory();
+    const auto toolchain = emsdk_toolchain();
     std::cout << "Checking browser tools in " << emsdk.string() << "\n" << std::flush;
     if (!fs::is_regular_file(toolchain))
     {
@@ -1585,14 +1823,47 @@ bool verify_browser_tools(const fs::path& emsdk, const fs::path& toolchain)
            fs::is_regular_file(build / "browser_check.js");
 }
 
-int setup_workbench(bool native_only, const std::optional<fs::path>& requested_llvm_root)
+bool ensure_emsdk()
+{
+    const auto emsdk = emsdk_directory();
+    if (fs::is_regular_file(emsdk_toolchain()))
+    {
+        std::cout << "Found existing Emscripten SDK at " << emsdk.string() << '\n' << std::flush;
+        return true;
+    }
+    std::cout << "Installing Emscripten 6.0.11 in " << emsdk.string() << '\n' << std::flush;
+    if (!find_program("git"))
+    {
+        std::cerr << "Git is needed to install Emscripten.\n";
+        return false;
+    }
+#ifdef _WIN32
+    const fs::path manager = emsdk / "emsdk.bat";
+#else
+    const fs::path manager = emsdk / "emsdk";
+#endif
+    if (!fs::exists(manager))
+    {
+        fs::create_directories(emsdk.parent_path());
+        if (run_process({"git", "clone", "--depth", "1", "https://github.com/emscripten-core/emsdk.git", emsdk.string()}) != 0)
+            return false;
+    }
+    return run_process({manager.string(), "install", "6.0.11"}) == 0 &&
+           run_process({manager.string(), "activate", "6.0.11"}) == 0;
+}
+
+bool check_build_programs()
+{
+    if (find_program("cmake") && find_program("ninja")) return true;
+    std::cerr << "Install CMake and Ninja first.\n";
+    return false;
+}
+
+int setup_workbench(bool native_only, const std::optional<fs::path>& requested_llvm_root,
+                    const std::optional<e_backend>& requested_backend = std::nullopt)
 {
     std::cout << (native_only ? "Setting up native tools.\n" : "Setting up native and browser tools.\n") << std::flush;
-    if (!find_program("cmake") || !find_program("ninja") || !has_cxx_compiler())
-    {
-        std::cerr << "Install a C++ compiler, CMake and Ninja before setting up the workbench.\n";
-        return 1;
-    }
+    if (!check_build_programs()) return 1;
 #ifdef _WIN32
     if (requested_llvm_root)
     {
@@ -1605,6 +1876,7 @@ int setup_workbench(bool native_only, const std::optional<fs::path>& requested_l
         fs::create_directories(llvm_root_setting().parent_path());
         std::ofstream output(llvm_root_setting(), std::ios::trunc);
         output << root.string() << '\n';
+        output.close();
         if (!output)
         {
             std::cerr << "Cannot save the LLVM root setting.\n";
@@ -1614,46 +1886,21 @@ int setup_workbench(bool native_only, const std::optional<fs::path>& requested_l
 #else
     static_cast<void>(requested_llvm_root);
 #endif
-    const auto configured = environment_value("EMSDK");
-    const fs::path emsdk = configured ? fs::path(*configured) : g_root / "tools" / "emsdk";
-    const fs::path toolchain = emsdk / "upstream" / "emscripten" / "cmake" / "Modules" / "Platform" / "Emscripten.cmake";
-    if (!native_only && !fs::is_regular_file(toolchain))
-    {
-        std::cout << "Installing Emscripten 6.0.11 in " << emsdk.string() << '\n' << std::flush;
-        if (!find_program("git"))
-        {
-            std::cerr << "Git is needed to install Emscripten.\n";
-            return 1;
-        }
-#ifdef _WIN32
-        const fs::path manager = emsdk / "emsdk.bat";
-#else
-        const fs::path manager = emsdk / "emsdk";
-#endif
-        if (!fs::exists(manager))
-        {
-            fs::create_directories(emsdk.parent_path());
-            if (run_process({"git", "clone", "--depth", "1", "https://github.com/emscripten-core/emsdk.git", emsdk.string()}) != 0)
-                return 1;
-        }
-        if (run_process({manager.string(), "install", "6.0.11"}) != 0 ||
-            run_process({manager.string(), "activate", "6.0.11"}) != 0)
-            return 1;
-    }
-    else if (!native_only)
-    {
-        std::cout << "Found existing Emscripten SDK at " << emsdk.string() << '\n' << std::flush;
-    }
-    if (!setup_sdl_package(false, emsdk)) return 1;
-    if (!native_only && !setup_sdl_package(true, emsdk)) return 1;
+    const auto backend = native_backend({}, {requested_backend, std::nullopt, false});
+    const auto page = native_only ? std::optional(e_backend::wgpu) : web_backend();
+    if (!backend || !page) return 2;
+    if (!native_only && !ensure_emsdk()) return 1;
+    std::cout << "Native GS backend: " << backend_name(*backend) << '\n' << std::flush;
+    if (!ensure_native_backend(*backend)) return 1;
+    if (*page == e_backend::sdl && !ensure_sdl_package(true)) return 1;
     std::cout << "Building native recompiler tools...\n" << std::flush;
-    if (build_tools(requested_llvm_root) != 0) { return 1; }
+    if (build_tools() != 0) { return 1; }
     std::cout << "Native tools ready.\n" << std::flush;
     if (!native_only)
     {
         try
         {
-            if (!verify_browser_tools(emsdk, toolchain))
+            if (!verify_browser_tools())
             {
                 std::cerr << "Browser check failed. Check EMSDK and the compiler output above.\n";
                 return 1;
@@ -1670,14 +1917,62 @@ int setup_workbench(bool native_only, const std::optional<fs::path>& requested_l
     return 0;
 }
 
+void print_port_usage()
+{
+    std::cerr << R"(Usage: ps2ctl port <name> <disc-image> [options]
+
+Turns a PS2 disc image you own (ISO, raw BIN or IMG, CUE, ZIP or 7z) into a
+browser build in build/web-<name> and a native one in build/native-<name>. It
+reads the boot program named in SYSTEM.CNF, translates its machine code to C++,
+runs it headless to find code the static pass missed (adding those entry points
+and translating again), compiles the vector unit programs those runs recorded
+and builds both. Names hold letters, digits, underscores and hyphens.
+
+  --frames N          frames per exploring run (default 3600)
+  --press F:BUTTON    input for the exploring runs, repeatable; the default
+                      presses start at frame 300 and cross every 300 frames
+  --rounds N          exploring runs at most, 1 to 64 (default 8)
+  --state FILE        start the exploring runs from this machine snapshot (.gz
+                      is fine) instead of from boot, with the memory card
+                      <name>.ps2 beside it if there is one; --frames and
+                      --press count on from the snapshot's frame
+  --no-explore        translate and build without running the game
+  --native-only       skip the browser build and the Emscripten SDK it needs
+  --gs-backend NAME   native GS backend: sdl (SDL_GPU WebGPU), wgpu (legacy
+                      wgpu-native) or software. Default: PS2_NATIVE_GS_BACKEND,
+                      else sdl where its SDL can be built and wgpu elsewhere.
+                      The page's is PS2_WEB_GS_BACKEND: sdl (default) or wgpu
+  --quick             compile the native runner's game code with -O1: it builds
+                      in about two thirds of the time and runs about a sixth
+                      slower, for work on a port rather than for playing
+  --pnach FILE        apply a PCSX2 patch file, repeatable; patches that land
+                      in the executable are translated with it, the rest are
+                      written into memory at boot or every frame
+  --pnach-section S   also apply the patches under [S] in those files, the way
+                      enabling them in PCSX2 does, repeatable; lines outside
+                      any section always apply
+)";
+}
+
+// One spelling for an entry point, "address" or "module:address" in hex, or
+// nothing when it is neither.
+std::optional<std::string> normalized_entry(const std::string& token)
+{
+    const std::size_t digits = token.find(':') + 1;
+    unsigned long address = 0;
+    const char* end = token.data() + token.size();
+    const auto parsed = std::from_chars(token.data() + digits, end, address, 16);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) return std::nullopt;
+    std::ostringstream result;
+    result << token.substr(0, digits) << std::hex << address;
+    return result.str();
+}
+
 int port_game(int argc, char** argv, bool cached_only = false)
 {
     if (argc < 4)
     {
-        std::cerr << "Usage: ps2ctl port <name> <disc-image> [options]\n"
-                     "Options: --frames N, --rounds N, --press F:BUTTON, --state FILE,\n"
-                     "         --no-explore, --native-only, --quick,\n"
-                     "         --pnach FILE, --pnach-section NAME\n";
+        print_port_usage();
         return 2;
     }
     const std::string name = argv[2];
@@ -1689,7 +1984,7 @@ int port_game(int argc, char** argv, bool cached_only = false)
     const fs::path source = fs::absolute(unquote_path(argv[3]));
     bool native_only = false;
     bool explore = true;
-    bool quick = false;
+    s_native_options native{std::nullopt, false, false};
     std::uint64_t frames = 3600;
     unsigned rounds = 8;
     std::vector<std::string> presses;
@@ -1701,7 +1996,12 @@ int port_game(int argc, char** argv, bool cached_only = false)
         const std::string option = argv[i];
         if (option == "--native-only") native_only = true;
         else if (option == "--no-explore") explore = false;
-        else if (option == "--quick") quick = true;
+        else if (option == "--quick") native.m_quick = true;
+        else if (option == "--gs-backend" && i + 1 < argc)
+        {
+            native.m_backend = parse_backend(argv[++i]);
+            if (!native.m_backend) return 2;
+        }
         else if (option == "--frames" && i + 1 < argc) frames = std::strtoull(argv[++i], nullptr, 10);
         else if (option == "--rounds" && i + 1 < argc) rounds = static_cast<unsigned>(std::strtoul(argv[++i], nullptr, 10));
         else if (option == "--press" && i + 1 < argc) presses.emplace_back(argv[++i]);
@@ -1719,11 +2019,6 @@ int port_game(int argc, char** argv, bool cached_only = false)
         std::cerr << "Exploration frames must be nonzero and rounds must be from 1 to 64.\n";
         return 2;
     }
-#ifdef _WIN32
-    const bool build_native_target = true;
-#else
-    const bool build_native_target = true;
-#endif
     if (presses.empty())
     {
         presses.emplace_back("300:start");
@@ -1737,6 +2032,14 @@ int port_game(int argc, char** argv, bool cached_only = false)
         if (extension != ".iso" && extension != ".bin" && extension != ".img" &&
             extension != ".cue" && extension != ".zip" && extension != ".7z")
             throw std::runtime_error("use an ISO, raw BIN/IMG, CUE sheet, ZIP, or 7z archive");
+        // Settle the toolchain first: a game takes minutes, a missing library should not cost them.
+        if (!check_build_programs() || (!native_only && !web_backend())) return 1;
+        const auto backend = native_backend(native_build_directory(name), native);
+        if (!backend) return 1;
+        native.m_backend = backend;
+        std::cout << "Native GS backend: " << backend_name(*backend) << '\n' << std::flush;
+        if (!native_only && !ensure_emsdk()) return 1;
+        if (!ensure_native_backend(*backend)) return 1;
         const fs::path game = g_root / "games" / name;
         const fs::path disc_root = game / "disc";
         const fs::path generated = g_root / "generated" / name;
@@ -1753,40 +2056,53 @@ int port_game(int argc, char** argv, bool cached_only = false)
         const fs::path system_cnf_path = disc_root / "SYSTEM.CNF";
         const fs::path cached_source_path = game / "disc-source.txt";
         const std::string requested_source = source_fingerprint(source);
+        std::error_code ec;
+        const bool linked = fs::is_symlink(iso);
+        // The game's own copy named as the source.
+        const bool own_copy = source.lexically_normal() == iso.lexically_normal() || (!linked && fs::equivalent(source, iso, ec));
+        std::string saved_source;
+        {
+            std::ifstream saved_source_file(cached_source_path);
+            std::getline(saved_source_file, saved_source);
+        }
+        // SYSTEM.CNF is extracted once the image is complete. Games ported by
+        // the former scripts have no boot.txt, so their files are extracted again.
+        const bool reuse_iso = fs::is_regular_file(iso) && fs::is_regular_file(system_cnf_path) &&
+            (cached_only || own_copy || saved_source == requested_source ||
+             (saved_source.empty() && (!linked || fs::equivalent(source, iso, ec))));
         bool reuse_disc = false;
         std::string boot_guest;
         fs::path elf;
-        if (text_file_has_data(game / "boot.txt") && fs::is_regular_file(iso) &&
-            fs::is_regular_file(system_cnf_path))
+        if (reuse_iso && text_file_has_data(game / "boot.txt"))
         {
-            std::ifstream saved_source_file(cached_source_path);
-            std::string saved_source;
-            std::getline(saved_source_file, saved_source);
-            if (cached_only || !saved_source_file || saved_source.empty() || saved_source == requested_source)
+            try
             {
-                try
-                {
-                    boot_guest = boot_file_from_system_cnf(system_cnf_path);
-                    const fs::path core = game / "core.elf";
-                    elf = fs::is_regular_file(core) ? core : disc_root / fs::path(boot_guest).filename();
-                    reuse_disc = fs::is_regular_file(elf);
-                }
-                catch (const std::exception&)
-                {
-                    reuse_disc = false;
-                }
+                boot_guest = boot_file_from_system_cnf(system_cnf_path);
+                const fs::path core = game / "core.elf";
+                elf = fs::is_regular_file(core) ? core : disc_root / fs::path(boot_guest).filename();
+                reuse_disc = fs::is_regular_file(elf);
+            }
+            catch (const std::exception&)
+            {
+                reuse_disc = false;
             }
         }
-        if (cached_only && !reuse_disc)
+        if (cached_only && !reuse_iso)
             throw std::runtime_error("incomplete cached import. Port the original disc before changing patches.");
+        if (own_copy && !reuse_iso)
+            throw std::runtime_error("incomplete import. Port the original disc image instead of " + iso.string());
         if (reuse_disc)
         {
             std::cout << "Reusing cached disc import from boot.txt...\n" << std::flush;
         }
+        else if (reuse_iso)
+        {
+            std::cout << "Reusing the imported disc image...\n" << std::flush;
+        }
         else
         {
-            std::cout << "Copying/normalizing disc image...\n" << std::flush;
-            normalize_disc_source(source, iso, name);
+            std::cout << "Importing disc image...\n" << std::flush;
+            normalize_disc_source(source, iso, true);
         }
         std::cout << "Reading ISO filesystem...\n" << std::flush;
         ps2ctl::c_disc_image image(iso);
@@ -1805,17 +2121,33 @@ int port_game(int argc, char** argv, bool cached_only = false)
             const fs::path boot_elf_path = disc_root / fs::path(boot_guest).filename();
             image.extract(*boot_record, boot_elf_path);
             elf = boot_elf_path;
-            for (const ps2ctl::s_disc_file& file : disc_files)
+            // A core.elf in the game's folder stands in for the boot program: one
+            // made earlier, or a program dumped from RAM with ps2ctl core dump.
+            const fs::path core = game / "core.elf";
+            if (!reuse_iso || !fs::is_regular_file(core))
             {
-                const std::string filename = lowercase(fs::path(file.m_path).filename().string());
-                if (filename != "core.gt3" && filename != "core.gt4") continue;
-                const fs::path core_file = disc_root / fs::path(file.m_path).filename();
-                image.extract(file, core_file);
-                elf = game / "core.elf";
-                ps2ctl::convert_core_to_elf(core_file, elf);
-                std::cout << "Using translated " << filename << '\n';
-                break;
+                for (const ps2ctl::s_disc_file& file : disc_files)
+                {
+                    const std::string filename = lowercase(fs::path(file.m_path).filename().string());
+                    if (filename != "core.gt3" && filename != "core.gt4") continue;
+                    const fs::path core_file = disc_root / fs::path(file.m_path).filename();
+                    image.extract(file, core_file);
+                    ps2ctl::convert_core_to_elf(core_file, core);
+                    std::cout << "Using translated " << filename << '\n';
+                    break;
+                }
             }
+            if (fs::is_regular_file(core)) elf = core;
+        }
+        std::cout << "Boots " << boot_guest << ", translating " << elf.lexically_relative(g_root).generic_string() << '\n';
+        // PCSX2 names a game by its boot program, also where another one is translated.
+        std::optional<std::uint32_t> boot_crc;
+        if (const fs::path boot_program = disc_root / fs::path(boot_guest).filename(); fs::is_regular_file(boot_program))
+        {
+            boot_crc = ps2ctl::pnach_crc(boot_program);
+            std::ostringstream crc;
+            crc << std::hex << std::uppercase << std::setfill('0') << std::setw(8) << *boot_crc;
+            std::cout << "PCSX2 patch files for it end in _" << crc.str() << ".pnach\n" << std::flush;
         }
         if (reuse_disc && !cached_only && pnach_files.empty() && fs::is_regular_file(game / "patch-source.pnach") &&
             fs::is_regular_file(game / "patch-selection.txt"))
@@ -1838,17 +2170,15 @@ int port_game(int argc, char** argv, bool cached_only = false)
             const auto work = staging.path();
             if (!pnach_files.empty())
             {
-                const auto crc = ps2ctl::pnach_crc(elf);
-                std::cout << "PCSX2 ELF CRC: " << std::hex << std::uppercase << crc << std::dec << '\n';
                 for (const auto& file : pnach_files)
                 {
                     auto stem = file.stem().string();
                     const auto split = stem.find_last_of('_');
                     if (split != std::string::npos) stem.erase(0, split + 1);
-                    if (stem.size() >= 8 && (stem.size() == 8 || stem[8] == '(' || stem[8] == ' ') &&
+                    if (boot_crc && stem.size() >= 8 && (stem.size() == 8 || stem[8] == '(' || stem[8] == ' ') &&
                         stem.find_first_not_of("0123456789abcdefABCDEF") >= 8 &&
-                        std::stoul(stem.substr(0, 8), nullptr, 16) != crc)
-                        throw std::runtime_error("PNACH filename CRC does not match the original ELF");
+                        std::stoul(stem.substr(0, 8), nullptr, 16) != *boot_crc)
+                        throw std::runtime_error("PNACH filename CRC does not match the boot program");
                 }
                 const auto result = ps2ctl::apply_patches(elf, work / "patched" / elf.filename(),
                                                          work / "patches.txt", pnach_files, pnach_sections);
@@ -1883,10 +2213,10 @@ int port_game(int argc, char** argv, bool cached_only = false)
         if (!cached_only)
         {
             std::ofstream boot_output(game / "boot.txt", std::ios::trunc);
-            boot_output << "cdrom0:\\" << boot_guest << ";1\n";
+            boot_output << boot_value_from_system_cnf(system_cnf_path) << '\n';
             if (!boot_output) throw std::runtime_error("cannot write boot argument file");
             std::ofstream source_output(cached_source_path, std::ios::trunc);
-            source_output << requested_source << '\n';
+            source_output << (own_copy ? saved_source : requested_source) << '\n';
             if (!source_output) throw std::runtime_error("cannot write disc source marker");
         }
         if (!fs::exists(entries)) std::ofstream(entries).close();
@@ -1907,7 +2237,6 @@ int port_game(int argc, char** argv, bool cached_only = false)
         }
         else
         {
-            std::error_code ec;
             fs::remove_all(modules, ec);
         }
         std::vector<fs::path> programs;
@@ -1915,10 +2244,10 @@ int port_game(int argc, char** argv, bool cached_only = false)
         {
             const std::string filename = fs::path(file.m_path).filename().string();
             if (lowercase(fs::path(filename).extension().string()) != ".elf" ||
-                lowercase(filename) == lowercase(boot_guest)) continue;
+                lowercase(file.m_path) == lowercase(boot_guest)) continue;
             if (elf_text_lower.find(lowercase(filename)) == std::string::npos) continue;
             const fs::path program = disc_root / file.m_path;
-            if (!fs::is_regular_file(program)) image.extract(file, program);
+            if (!reuse_disc || !fs::is_regular_file(program)) image.extract(file, program);
             programs.push_back(program);
             std::cout << "Found secondary executable " << file.m_path << '\n';
         }
@@ -1935,25 +2264,14 @@ int port_game(int argc, char** argv, bool cached_only = false)
         }
         std::cout << "Translating game code...\n" << std::flush;
         if (translate_game(elf, entries, generated, modules, programs, overlays, templates) != 0) return 1;
-        if (build_native_target)
-        {
-#ifdef _WIN32
-            std::cout << "Building headless discovery runner...\n" << std::flush;
-#else
-            std::cout << "Building native game...\n" << std::flush;
-#endif
-            if (build_native(name, generated, quick) != 0) return 1;
-        }
+        std::cout << "Building native game...\n" << std::flush;
+        if (build_native(name, generated, native) != 0) return 1;
 
         if (explore)
         {
             fs::create_directories(vu1);
             fs::create_directories(game / "shots");
-#ifdef _WIN32
             const fs::path runner = native_build_directory(name) / ("ps2run" + executable_suffix());
-#else
-            const fs::path runner = g_root / "build" / ("native-" + name) / ("ps2run" + executable_suffix());
-#endif
             const fs::path misses = game / "misses.txt";
             const fs::path memory_card = game / "explore.ps2";
             const fs::path start_state = game / "explore-start.state";
@@ -1971,8 +2289,7 @@ int port_game(int argc, char** argv, bool cached_only = false)
             for (unsigned round = 0; round < rounds; ++round)
             {
                 std::cout << "Running discovery round " << (round + 1) << '/' << rounds
-                          << " for " << frames << " frames...\n" << std::flush;
-                std::error_code ec;
+                          << " for " << frames << " frames, log in games/" << name << "/explore.log...\n" << std::flush;
                 fs::remove(misses, ec);
                 fs::remove(memory_card, ec);
                 fs::remove(game / "explore_ram.bin", ec);
@@ -1995,11 +2312,28 @@ int port_game(int argc, char** argv, bool cached_only = false)
                     run.emplace_back("--press");
                     run.push_back(press);
                 }
-                if (run_with_environment(run, environment) != 0)
-                    std::cerr << "Exploration run stopped early; keeping discoveries collected so far.\n";
+                const fs::path log = game / "explore.log";
+                const int status = run_with_environment_to_file(run, environment, log);
+                std::string reason;
+                bool missing_code = false;
+                {
+                    std::ifstream lines(log);
+                    constexpr std::string_view halted = "[ee] halted: ";
+                    for (std::string line; std::getline(lines, line);)
+                    {
+                        if (reason.empty() && line.starts_with(halted)) reason = trim(line.substr(halted.size()));
+                        missing_code |= line.find("missing code") != std::string::npos;
+                    }
+                }
+                if (reason.empty() && status != 0)
+                {
+                    reason = "stopped with status " + std::to_string(status);
+                    print_log_tail(log, 5);
+                }
                 if (has_windows && fs::is_regular_file(game / "explore_ram.bin"))
                 {
-                    if (fs::is_regular_file(pointer_file))
+                    // Only a run that met missing code is worth the code these translate.
+                    if (missing_code && fs::is_regular_file(pointer_file))
                     {
                         const std::size_t seeded = ps2ctl::seed_pointer_entries(elf, game / "explore_ram.bin",
                             misses, windows_extra, pointer_file);
@@ -2016,38 +2350,18 @@ int port_game(int argc, char** argv, bool cached_only = false)
                 }
                 std::set<std::string> known;
                 std::ifstream known_input(entries);
-                for (std::string token; known_input >> token;)
-                {
-                    const std::size_t colon = token.find(':');
-                    const std::string name_part = colon == std::string::npos ? std::string() : token.substr(0, colon + 1);
-                    const std::string_view address_part = colon == std::string::npos ? token : token.substr(colon + 1);
-                    try
-                    {
-                        const unsigned long address = std::stoul(std::string(address_part), nullptr, 16);
-                        std::ostringstream normalized;
-                        normalized << name_part << std::hex << address;
-                        known.insert(normalized.str());
-                    }
-                    catch (...) { known.insert(token); }
-                }
+                for (std::string token; known_input >> token;) known.insert(normalized_entry(token).value_or(token));
                 std::vector<std::string> added;
                 std::ifstream miss_input(misses);
                 for (std::string token; miss_input >> token;)
                 {
-                    const std::size_t colon = token.find(':');
-                    const std::string name_part = colon == std::string::npos ? std::string() : token.substr(0, colon + 1);
-                    const std::string_view address_part = colon == std::string::npos ? token : token.substr(colon + 1);
-                    try
-                    {
-                        const unsigned long address = std::stoul(std::string(address_part), nullptr, 16);
-                        std::ostringstream normalized;
-                        normalized << name_part << std::hex << address;
-                        const std::string value = normalized.str();
-                        if (known.insert(value).second) added.push_back(value);
-                    }
-                    catch (...) { }
+                    const auto value = normalized_entry(token);
+                    if (value && known.insert(*value).second) added.push_back(*value);
                 }
                 std::sort(added.begin(), added.end());
+                std::cout << "Discovery round " << (round + 1) << ": " << (reason.empty() ? "ran to the end" : reason) << ", "
+                          << added.size() << " new entry points, " << captured << " new code images, "
+                          << seeded_overlays << " overlay function seeds\n" << std::flush;
                 if (added.empty() && captured == 0)
                 {
                     std::cout << "No new entry points; discovery is complete.\n";
@@ -2056,23 +2370,19 @@ int port_game(int argc, char** argv, bool cached_only = false)
                 std::ofstream append(entries, std::ios::app);
                 for (const std::string& token : added) append << token << '\n';
                 append.close();
-                std::cout << "Discovery round " << (round + 1) << ": " << added.size()
-                          << " new entry points, " << captured << " new code images, "
-                          << seeded_overlays << " overlay function seeds\n";
                 if (translate_game(elf, entries, generated, modules, programs, overlays, templates) != 0) return 1;
-                if (build_native_target && build_native(name, generated, quick) != 0) return 1;
+                if (build_native(name, generated, native) != 0) return 1;
             }
-            std::error_code ec;
             fs::remove(start_state, ec);
-            if (build_native_target && build_native(name, generated, quick) != 0) return 1;
+            if (build_native(name, generated, native) != 0) return 1;
         }
         if (!native_only)
         {
             std::cout << "Building browser game...\n" << std::flush;
-            if (build_browser(name, elf, generated, game / "boot.txt", game / "patches.txt") != 0) return 1;
+            if (build_browser(name, elf, generated) != 0) return 1;
         }
         fs::remove(game / "patch-pending");
-        if (build_native_target) std::cout << "Ready: ps2ctl run " << name << '\n';
+        std::cout << "Ready: ps2ctl run " << name << '\n';
         if (!native_only)
         {
             std::cout << "Browser build ready for " << name << '\n';
@@ -2225,8 +2535,8 @@ int interactive_workbench()
                 std::cerr << "This game has no translated code yet. Port it first.\n";
                 continue;
             }
-            const int result = native ? build_native(name, generated, false) :
-                build_browser(name, *elf, generated, game / "boot.txt", game / "patches.txt");
+            const int result = native ? build_native(name, generated) :
+                build_browser(name, *elf, generated);
             if (result != 0) std::cerr << "Build did not complete.\n";
         }
         else
@@ -2249,17 +2559,31 @@ int doctor()
         std::cout << (found ? "[ok]   " : "[missing] ") << requirement.label << '\n';
         missing |= !found;
     }
-    const bool compiler_found = has_cxx_compiler();
+#ifdef _WIN32
+    const auto llvm_root = configured_llvm_root();
+    const bool compiler_found = llvm_root && fs::is_regular_file(*llvm_root / "bin" / "clang-cl.exe");
+#else
+    const bool compiler_found = project_compiler().has_value();
+#endif
     std::cout << (compiler_found ? "[ok]   " : "[missing] ") << "C++ compiler\n";
     missing |= !compiler_found;
-    const bool has_sdl = has_sdl_package(configured_gpu_package("PS2_NATIVE_SDL3_DIR", "sdl3-native-dir.txt"));
-    const bool has_web_sdl = has_sdl_package(configured_gpu_package("PS2_WEB_SDL3_DIR", "sdl3-web-dir.txt"));
-    std::cout << (has_sdl ? "[ok]   " : "[missing] ") << "SDL3 native WebGPU package\n";
-    std::cout << (has_web_sdl ? "[ok]   " : "[optional] ") << "SDL3 wasm WebGPU package\n";
-    missing |= !has_sdl;
-    const auto emsdk = environment_value("EMSDK");
-    const fs::path toolchain = (emsdk ? fs::path(*emsdk) : g_root / "tools" / "emsdk") /
-        "upstream" / "emscripten" / "cmake" / "Modules" / "Platform" / "Emscripten.cmake";
+    const auto backend = native_backend({}, {std::nullopt, std::nullopt, false});
+    std::cout << (backend ? "[ok]   " : "[missing] ") << "Native GS backend: " << (backend ? backend_name(*backend) : "none") << '\n';
+    missing |= !backend;
+    if (backend == e_backend::sdl)
+    {
+        const bool has_sdl = managed_sdl(false) ? sdl_package_current(false) :
+            has_sdl_package(configured_gpu_package("PS2_NATIVE_SDL3_DIR", ""));
+        std::cout << (has_sdl ? "[ok]   " : "[missing] ") << "SDL3 native WebGPU package" << (has_sdl ? "" : " (run ps2ctl setup)") << '\n';
+        missing |= !has_sdl;
+    }
+    const auto toolchain = emsdk_toolchain();
+    if (web_backend() == e_backend::sdl)
+    {
+        const bool has_web_sdl = managed_sdl(true) ? fs::is_regular_file(toolchain) && sdl_package_current(true) :
+            has_sdl_package(configured_gpu_package("PS2_WEB_SDL3_DIR", ""));
+        std::cout << (has_web_sdl ? "[ok]   " : "[optional] ") << "SDL3 wasm WebGPU package\n";
+    }
     const bool has_emsdk = fs::is_regular_file(toolchain);
     std::cout << (has_emsdk ? "[ok]   " : "[missing] ") << "Emscripten SDK";
     if (!has_emsdk) std::cout << " (run ps2ctl setup)";
@@ -2267,29 +2591,39 @@ int doctor()
     return missing ? 1 : 0;
 }
 
-bool native_runner_ready(const fs::path& build)
+bool native_runner_windowed(const fs::path& build)
 {
-    if (!fs::is_regular_file(build / ("ps2run" + executable_suffix()))) return false;
-    std::ifstream cache(build / "CMakeCache.txt");
-    const std::string cache_text((std::istreambuf_iterator<char>(cache)), std::istreambuf_iterator<char>());
+    return fs::is_regular_file(build / ("ps2run" + executable_suffix())) &&
+           cache_text(build).find("PS2_SDL3_ENABLED:BOOL=ON") != std::string::npos;
+}
+
+bool native_runner_ready(const fs::path& build, e_backend backend)
+{
+    if (!native_runner_windowed(build)) return false;
+    const std::string cache = cache_text(build);
+    const auto set = [&](const char* option, bool on)
+    {
+        return cache.find(std::string(option) + ":BOOL=" + (on ? "ON" : "OFF")) != std::string::npos;
+    };
 #ifdef _WIN32
-    for (const char* dll : {"dxcompiler.dll", "dxil.dll", "d3dcompiler_47.dll"})
+    if (backend == e_backend::sdl)
     {
-        if (!fs::is_regular_file(build / dll)) return false;
-    }
-    if (managed_sdl(false))
-    {
-        if (!sdl_package_current(false)) return false;
-        std::error_code ec;
-        const auto installed = fs::last_write_time(sdl_manifest(false), ec);
-        if (ec) return false;
-        const auto linked = fs::last_write_time(build / "sdl-surface.manifest", ec);
-        if (ec || linked < installed) return false;
+        for (const char* dll : {"dxcompiler.dll", "dxil.dll", "d3dcompiler_47.dll"})
+        {
+            if (!fs::is_regular_file(build / dll)) return false;
+        }
+        if (managed_sdl(false))
+        {
+            std::error_code ec;
+            const auto installed = fs::last_write_time(native_sdl_manifest(), ec);
+            if (ec) return false;
+            const auto linked = fs::last_write_time(build / "sdl-surface.manifest", ec);
+            if (ec || linked < installed) return false;
+        }
     }
 #endif
-    return cache_text.find("PS2_SDL3_ENABLED:BOOL=ON") != std::string::npos &&
-           cache_text.find("PS2_SDL_GPU:BOOL=ON") != std::string::npos &&
-           cache_text.find("PS2_NATIVE_WGPU:BOOL=OFF") != std::string::npos;
+    if (backend == e_backend::sdl && managed_sdl(false) && !sdl_package_current(false)) return false;
+    return set("PS2_SDL_GPU", backend == e_backend::sdl) && set("PS2_NATIVE_WGPU", backend == e_backend::wgpu);
 }
 
 int run_command(int argc, char** argv)
@@ -2306,11 +2640,7 @@ int run_command(int argc, char** argv)
         return 2;
     }
     const fs::path game = g_root / "games" / name;
-#ifdef _WIN32
     const fs::path build = native_build_directory(name);
-#else
-    const fs::path build = g_root / "build" / ("native-" + name);
-#endif
     const fs::path runner = build / ("ps2run" + executable_suffix());
     const auto elf = boot_elf(game);
     if (!elf)
@@ -2324,9 +2654,11 @@ int run_command(int argc, char** argv)
         return 2;
     }
     const bool no_build = argc > 3 && std::string_view(argv[3]) == "--no-build";
-    const bool ready = native_runner_ready(build);
     if (!no_build)
     {
+        const auto backend = native_backend(build, {});
+        if (!backend) return 2;
+        const bool ready = native_runner_ready(build, *backend);
         const auto generated = g_root / "generated" / name;
         const auto manifest = vu1_manifest(game);
         std::ifstream stamp(build / "vu1.manifest", std::ios::binary);
@@ -2340,7 +2672,7 @@ int run_command(int argc, char** argv)
                 return 2;
             }
             std::cout << (ready ? "Updating native VU1 programs...\n" : "Building native game...\n") << std::flush;
-            if (build_native(name, generated, false) != 0)
+            if (build_native(name, generated) != 0)
             {
                 if (ready) std::cerr << "To use the previous build: ps2ctl run " << name << " --no-build\n";
                 return 1;
@@ -2352,9 +2684,12 @@ int run_command(int argc, char** argv)
             return 1;
         }
     }
-    if (!ready && !native_runner_ready(build))
+    if (!native_runner_windowed(build))
     {
-        std::cerr << "No windowed native build available. Run: ps2ctl build " << name << " --native\n";
+        if (fs::is_regular_file(runner))
+            std::cerr << "This native build has no window: it found no SDL3. Install SDL 3.2 or newer with its development\n"
+                         "files, or set SDL3_DIR, then run: ps2ctl build " << name << " --native\n";
+        else std::cerr << "No native build available. Run: ps2ctl build " << name << " --native\n";
         return 2;
     }
     std::vector<std::string> arguments{runner.string(), elf->string(), "--disc",
@@ -2378,25 +2713,46 @@ int run_command(int argc, char** argv)
     return run_process(arguments);
 }
 
+// Shell patterns with *, ? and [sets], case insensitive like disc paths.
 bool glob_match(std::string_view pattern, std::string_view value)
 {
+    const auto upper = [](char c) { return static_cast<char>(std::toupper(static_cast<unsigned char>(c))); };
     std::size_t p = 0;
     std::size_t v = 0;
     std::size_t star = std::string_view::npos;
     std::size_t retry = 0;
+    // Matches one character and gives the length of the pattern piece, 0 for no match.
+    const auto piece = [&](char c) -> std::size_t
+    {
+        if (p >= pattern.size()) return 0;
+        const std::size_t close = pattern[p] == '[' ? pattern.find(']', p + (pattern.substr(p + 1).starts_with('!') ? 3 : 2)) :
+            std::string_view::npos;
+        if (close == std::string_view::npos) return pattern[p] == '?' || upper(pattern[p]) == c ? 1 : 0;
+        const bool negate = pattern[p + 1] == '!';
+        bool found = false;
+        for (std::size_t i = p + (negate ? 2 : 1); i < close; ++i)
+        {
+            const char low = upper(pattern[i]);
+            if (i + 2 < close && pattern[i + 1] == '-')
+            {
+                found |= low <= c && c <= upper(pattern[i + 2]);
+                i += 2;
+            }
+            else found |= low == c;
+        }
+        return found != negate ? close + 1 - p : 0;
+    };
     while (v < value.size())
     {
-        const char pc = p < pattern.size() ? static_cast<char>(std::toupper(static_cast<unsigned char>(pattern[p]))) : '\0';
-        const char vc = static_cast<char>(std::toupper(static_cast<unsigned char>(value[v])));
-        if (p < pattern.size() && (pc == '?' || pc == vc))
-        {
-            ++p;
-            ++v;
-        }
-        else if (p < pattern.size() && pc == '*')
+        if (p < pattern.size() && pattern[p] == '*')
         {
             star = p++;
             retry = v;
+        }
+        else if (const std::size_t length = piece(upper(value[v])))
+        {
+            p += length;
+            ++v;
         }
         else if (star != std::string_view::npos)
         {
@@ -2428,7 +2784,7 @@ int disc_command(int argc, char** argv)
                 return 2;
             }
             const fs::path destination = fs::absolute(unquote_path(argv[4]));
-            normalize_disc_source(source, destination, destination.stem().string());
+            normalize_disc_source(source, destination, false);
             return 0;
         }
         if (action != "info" && action != "list" && action != "extract" && action != "modules")
@@ -2756,7 +3112,8 @@ int gpu_report_command(int argc, char** argv)
         const auto& [key, batch] = sorted_batches[i];
         std::cout << "  " << std::fixed << std::setprecision(2)
                   << std::setw(6) << static_cast<double>(batch.m_ns) / frame_count / 1e6 << ' '
-                  << std::setw(6) << static_cast<double>(batch.m_count) / frame_count << ' '
+                  << std::setprecision(1) << std::setw(6) << static_cast<double>(batch.m_count) / frame_count << ' '
+                  << std::setprecision(0)
                   << std::setw(8) << static_cast<double>(batch.m_primitives) / frame_count << ' '
                   << std::setw(8) << static_cast<double>(batch.m_tiles) / frame_count << "  ";
         bool first = true;
@@ -2957,15 +3314,17 @@ int benchmark_command(int argc, char** argv)
             std::cerr << "Save state does not exist: " << state.string() << '\n';
             return 2;
         }
-    if (build_native(name, generated, false) != 0) return 1;
-#ifdef _WIN32
+    if (build_native(name, generated) != 0) return 1;
     const fs::path runner = native_build_directory(name) / ("ps2run" + executable_suffix());
-#else
-    const fs::path runner = g_root / "build" / ("native-" + name) / "ps2run";
-#endif
     const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
     c_temporary_directory temporary(g_root / "build" / "workbench" /
         ("bench-" + name + "-" + std::to_string(nonce)));
+    const auto report = [](int (*command)(int, char**), std::vector<std::string> values)
+    {
+        std::vector<char*> raw;
+        for (std::string& value : values) raw.push_back(value.data());
+        return command(static_cast<int>(raw.size()), raw.data());
+    };
     int failures = 0;
     for (std::size_t i = 0; i < states.size(); ++i)
     {
@@ -3005,6 +3364,7 @@ int benchmark_command(int argc, char** argv)
         }
         if (!found_time)
         {
+            print_log_tail(time_log, 5);
             std::cerr << "No timing result for " << stem << ".\n";
             ++failures;
             continue;
@@ -3015,7 +3375,7 @@ int benchmark_command(int argc, char** argv)
             {"PS2_SCALE", std::to_string(scale)}, {"PS2_PROFILE", cpu_profile.string()},
             {"PS2_PROFILE_FROM", std::to_string(profile_from)}};
         static_cast<void>(run_with_environment_to_file(arguments, cpu_environment, output / "cpu.log"));
-        if (run_process({g_cli_executable.string(), "report", "cpu", runner.string(), cpu_profile.string(), "15"}) != 0)
+        if (report(cpu_report_command, {"ps2ctl", "report", "cpu", runner.string(), cpu_profile.string(), "15"}) != 0)
             ++failures;
         if (gpu)
         {
@@ -3025,7 +3385,7 @@ int benchmark_command(int argc, char** argv)
             const auto gpu_environment = std::map<std::string, std::string>{
                 {"PS2_SCALE", std::to_string(scale)}, {"PS2_GPU_PROFILE", gpu_spec}};
             static_cast<void>(run_with_environment_to_file(arguments, gpu_environment, output / "gpu.log"));
-            if (run_process({g_cli_executable.string(), "report", "gpu", gpu_profile.string(), "10"}) != 0)
+            if (report(gpu_report_command, {"ps2ctl", "report", "gpu", gpu_profile.string(), "10"}) != 0)
                 ++failures;
         }
         std::cout << '\n';
@@ -3163,11 +3523,7 @@ int templates_command(int argc, char** argv)
         return 2;
     }
     if (build_tools() != 0) return 1;
-#ifdef _WIN32
     const fs::path tools = tool_build_directory();
-#else
-    const fs::path tools = g_root / "build" / "tools";
-#endif
     const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
     c_temporary_directory temporary(g_root / "build" / "workbench" /
         ("template-images-" + name + "-" + std::to_string(nonce)));
@@ -3194,13 +3550,16 @@ int templates_command(int argc, char** argv)
     for (const fs::path& image : images) arguments.push_back(image.string());
     std::error_code ec;
     fs::remove_all(game / "templates", ec);
+    fs::create_directories(game / "templates");
     return run_process(arguments);
 #endif
 }
 
 int main_impl(int argc, char** argv)
 {
-    if (argc > 0) g_cli_executable = fs::absolute(argv[0]);
+    // The checkout this was built from, unless it has moved.
+    if (const auto root = environment_value("PS2CTL_ROOT"); root && !root->empty())
+        g_root = fs::absolute(unquote_path(*root)).lexically_normal();
     if (argc < 2) return interactive_workbench();
     if (std::string_view(argv[1]) == "help" || std::string_view(argv[1]) == "--help" ||
         std::string_view(argv[1]) == "-h")
@@ -3241,9 +3600,26 @@ int main_impl(int argc, char** argv)
     if (command == "port") return port_game(argc, argv);
     if (command == "build")
     {
-        if (argc < 3 || argc > 4)
+        bool native = false;
+        s_native_options options{std::nullopt, false, true};
+        bool valid = argc >= 3;
+        for (int i = 3; i < argc && valid; ++i)
         {
-            std::cerr << "Usage: ps2ctl build <name> [--native]\n";
+            const std::string_view option(argv[i]);
+            if (option == "--native") native = true;
+            else if (option == "--quick") options.m_quick = true;
+            else if (option == "--gs-backend" && i + 1 < argc)
+            {
+                options.m_backend = parse_backend(argv[++i]);
+                if (!options.m_backend) return 2;
+            }
+            else valid = false;
+        }
+        if (!valid || (!native && (options.m_backend || *options.m_quick)))
+        {
+            std::cerr << "Usage: ps2ctl build <name>\n"
+                         "       ps2ctl build <name> --native [--quick] [--gs-backend sdl|wgpu|software]\n"
+                         "PS2_WEB_GS_BACKEND=wgpu builds the page with direct WebGPU instead of SDL_GPU.\n";
             return 2;
         }
         const std::string name = argv[2];
@@ -3255,20 +3631,15 @@ int main_impl(int argc, char** argv)
             std::cerr << "Game profile or translated code is missing. Run: ps2ctl port " << name << " <disc-image>\n";
             return 2;
         }
-        const bool native = argc == 4 && std::string_view(argv[3]) == "--native";
-        if (argc == 4 && !native)
-        {
-            std::cerr << "Unknown build option: " << argv[3] << '\n';
-            return 2;
-        }
-        if (native) return build_native(name, generated, false);
-        return build_browser(name, *elf, generated, game / "boot.txt", game / "patches.txt");
+        if (native) return build_native(name, generated, options);
+        return build_browser(name, *elf, generated);
     }
     if (command == "serve")
     {
         std::string name;
         unsigned long port = 8620;
         bool port_given = false;
+        bool open_page = true;
         std::string host = "127.0.0.1";
         fs::path record;
         fs::path custom_build;
@@ -3287,7 +3658,8 @@ int main_impl(int argc, char** argv)
                 custom_game = fs::absolute(unquote_path(argv[++i]));
                 custom_game_given = true;
             }
-            else if (name.empty() && !option.starts_with('-')) name = option;
+            else if (option == "--no-open") open_page = false;
+            else if (!option.starts_with('-') && name.empty() && custom_build.empty() && custom_disc.empty()) name = option;
             else if (!port_given)
             {
                 char* end = nullptr;
@@ -3313,8 +3685,8 @@ int main_impl(int argc, char** argv)
         }
         if (!custom && name.empty())
         {
-            std::cerr << "Usage: ps2ctl serve <name> [port] [--host ADDRESS] [--game DIR] [--record DIR]\n"
-                         "       ps2ctl serve --build DIR --disc IMAGE [port] [--host ADDRESS] [--game DIR] [--record DIR]\n";
+            std::cerr << "Usage: ps2ctl serve <name> [port] [--host ADDRESS] [--game DIR] [--record DIR] [--no-open]\n"
+                         "       ps2ctl serve --build DIR --disc IMAGE [port] [--host ADDRESS] [--game DIR] [--record DIR] [--no-open]\n";
             return 2;
         }
         if (!custom && name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != std::string::npos)
@@ -3354,25 +3726,35 @@ int main_impl(int argc, char** argv)
         }
         return ps2ctl::run_web_server(build, disc, game,
                                       host, static_cast<std::uint16_t>(port), record,
-                                      [url] { open_browser(url); });
+                                      [url, open_page]
+                                      {
+                                          // The opener can stay for as long as the browser runs.
+                                          if (open_page) std::thread([url] { open_browser(url); }).detach();
+                                      });
     }
     if (command == "run" || command == "play") return run_command(argc, argv);
     if (command == "setup")
     {
         bool native_only = false;
         std::optional<fs::path> llvm_root;
+        std::optional<e_backend> backend;
         for (int i = 2; i < argc; ++i)
         {
             const std::string_view option(argv[i]);
             if (option == "--native-only") native_only = true;
+            else if (option == "--gs-backend" && i + 1 < argc)
+            {
+                backend = parse_backend(argv[++i]);
+                if (!backend) return 2;
+            }
             else if (option == "--llvm" && i + 1 < argc) llvm_root = fs::path(unquote_path(argv[++i]));
             else
             {
-                std::cerr << "Usage: ps2ctl setup [--native-only] [--llvm ROOT]\n";
+                std::cerr << "Usage: ps2ctl setup [--native-only] [--gs-backend sdl|wgpu|software] [--llvm ROOT]\n";
                 return 2;
             }
         }
-        return setup_workbench(native_only, llvm_root);
+        return setup_workbench(native_only, llvm_root, backend);
     }
     if (command == "disc") return disc_command(argc, argv);
     if (command == "core") return core_command(argc, argv);
@@ -3418,8 +3800,9 @@ int main(int argc, char** argv)
     if (GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) == FILE_TYPE_PIPE)
     {
         std::setvbuf(stdout, nullptr, _IONBF, 0);
-        std::cout << std::unitbuf;
     }
 #endif
+    // Keep messages in order with the output of the programs started in between.
+    std::cout << std::unitbuf;
     return main_impl(argc, argv);
 }

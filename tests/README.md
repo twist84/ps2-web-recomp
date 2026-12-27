@@ -15,6 +15,27 @@ Each script accepts `--recompiler /path/to/eerecomp` to check another build.
 The fallthrough test also uses `clang++` or `g++` from `PATH` to check that the
 generated C++ compiles.
 
+The VU recompiler has a similar test, which compiles its output natively and runs
+its WebAssembly in Node. It takes the compiler as an argument, `clang++` by default:
+
+```sh
+python3 tests/vu_codegen.py
+```
+
+## Workbench
+
+`workbench_test.py` runs `ps2ctl` on synthetic discs, executables and page builds.
+Porting happens in a temporary checkout (`PS2CTL_ROOT`) with stand-ins for CMake
+and the recompiler, so it checks which program is translated with which options,
+that a linked disc image is never written, and what the server answers, not the
+translation itself. With `PS2_BUILD_TESTS=ON`, CTest runs it as `workbench`.
+
+```sh
+cmake -S . -B build/workbench -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build/workbench --target ps2ctl
+python3 tests/workbench_test.py
+```
+
 ## SDL3 WebGPU qualification workflow
 
 The `SDL3 WebGPU qualification` workflow runs the Linux native tests against
@@ -46,7 +67,7 @@ PS2_PLAYWRIGHT_DIR=build/browser-test node tests/run_sdl_gpu_browser.mjs build/s
 Configure native SDL_GPU with `-DPS2_SDL_GPU=ON -DPS2_NATIVE_WGPU=OFF` and
 the SDL package from `cmake/setup_sdl_webgpu.cmake`, as the main README shows. This configuration needs no
 wgpu-native archive. Configure with both options OFF to verify the software-only
-build even when a wgpu-native archive is present. The normal porting workflow
+build even when a wgpu-native archive is present. `ps2ctl port`
 accepts `--gs-backend sdl|wgpu|software` and reconfigures an existing native
 build on a selection change.
 

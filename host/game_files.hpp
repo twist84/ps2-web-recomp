@@ -85,6 +85,8 @@ inline fs::path data_directory(const fs::path& root, const std::string& id)
     return target;
 }
 
+// port links a plain ISO as disc.iso instead of copying it. Removing the folder
+// removes that link and never the image behind it.
 inline void check_tree(const fs::path& path)
 {
     require_plain(path);
@@ -94,6 +96,7 @@ inline void check_tree(const fs::path& path)
     }
     for (const auto& entry : fs::recursive_directory_iterator(path))
     {
+        if (entry.path() == path / "disc.iso" && !fs::is_directory(entry.path())) { continue; }
         require_plain(entry.path());
     }
 }

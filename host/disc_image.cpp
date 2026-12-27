@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <iostream>
 #include <stdexcept>
 #include <system_error>
 
@@ -197,6 +198,14 @@ std::vector<std::uint8_t> c_disc_image::read_range(const s_disc_file& entry,
     return read(entry.m_offset + offset, size);
 }
 
+bool is_plain_image(const std::filesystem::path& path)
+{
+    std::ifstream input(path, std::ios::binary);
+    std::array<std::uint8_t, k_sync.size()> start{};
+    input.read(reinterpret_cast<char*>(start.data()), start.size());
+    return input && start != k_sync;
+}
+
 void make_iso(const std::filesystem::path& source, const std::filesystem::path& destination)
 {
     std::filesystem::path data_path = source;
@@ -207,6 +216,7 @@ void make_iso(const std::filesystem::path& source, const std::filesystem::path& 
         bool found = false;
         while (std::getline(cue, line))
         {
+            line.erase(0, std::min(line.find_first_not_of(" \t"), line.size()));
             if (ascii_upper(line.substr(0, std::min<std::size_t>(4, line.size()))) != "FILE") continue;
             const auto first = line.find('"');
             const auto second = first == std::string::npos ? first : line.find('"', first + 1);
@@ -229,6 +239,10 @@ void make_iso(const std::filesystem::path& source, const std::filesystem::path& 
         if (!found) throw std::runtime_error("cue sheet names no data file");
     }
 
+    // Opening the destination empties it, so never let it be the source.
+    std::error_code same;
+    if (std::filesystem::equivalent(data_path, destination, same))
+        throw std::runtime_error("the disc image and the ISO to write are the same file");
     std::ifstream input(data_path, std::ios::binary);
     if (!input) throw std::runtime_error("cannot open disc data: " + data_path.string());
     std::array<std::uint8_t, k_raw_sector_size> first{};
@@ -249,7 +263,7 @@ void make_iso(const std::filesystem::path& source, const std::filesystem::path& 
         return;
     }
     if (std::filesystem::file_size(data_path) % k_raw_sector_size != 0)
-        throw std::runtime_error("raw sector image has a partial final sector");
+        std::cerr << "Leaving out the partial final sector of " << data_path.string() << ".\n";
     const std::size_t data_offset = first[15] == 1 ? 16 : 24;
     std::array<char, k_raw_sector_size> sector{};
     while (input.read(sector.data(), sector.size()))

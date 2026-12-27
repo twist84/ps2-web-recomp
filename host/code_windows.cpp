@@ -66,7 +66,9 @@ std::vector<std::uint8_t> read_file(const std::filesystem::path& path)
     return {std::istreambuf_iterator<char>(input), {}};
 }
 
-std::vector<s_window> read_extra_windows(const std::filesystem::path& path)
+// The runtime compares windows in whole units, so their bases round down to one.
+// Plain address ranges stay as they are written.
+std::vector<s_window> read_extra_windows(const std::filesystem::path& path, bool whole_units = true)
 {
     std::vector<s_window> result;
     if (path.empty()) return result;
@@ -78,8 +80,8 @@ std::vector<s_window> read_extra_windows(const std::filesystem::path& path)
         if (comment != std::string::npos) line.resize(comment);
         std::istringstream words(line);
         std::string base_text, size_text, extra_text;
-        if (!(words >> base_text >> size_text)) continue;
-        if (words >> extra_text) throw std::runtime_error("extra window line has more than two values");
+        // Lines of any other shape are notes.
+        if (!(words >> base_text >> size_text) || words >> extra_text) continue;
         std::size_t consumed = 0;
         const unsigned long base = std::stoul(base_text, &consumed, 16);
         if (consumed != base_text.size() || base > 0xfffffffful)
@@ -87,7 +89,7 @@ std::vector<s_window> read_extra_windows(const std::filesystem::path& path)
         const unsigned long size = std::stoul(size_text, &consumed, 16);
         if (consumed != size_text.size() || size == 0 || size > 0xfffffffful)
             throw std::runtime_error("invalid extra window size: " + size_text);
-        result.push_back({static_cast<std::uint32_t>(base) & ~(k_unit - 1), static_cast<std::uint32_t>(size)});
+        result.push_back({static_cast<std::uint32_t>(base) & ~(whole_units ? k_unit - 1 : 0u), static_cast<std::uint32_t>(size)});
     }
     return result;
 }
@@ -415,7 +417,7 @@ std::size_t seed_pointer_entries(const std::filesystem::path& elf,
                                  bool dry_run)
 {
     std::vector<s_window> windows = read_windows(elf, windows_extra);
-    const auto additional = read_extra_windows(pointer_extra);
+    const auto additional = read_extra_windows(pointer_extra, false);
     windows.insert(windows.end(), additional.begin(), additional.end());
     const auto memory = read_file(dump);
     std::set<std::uint32_t> found;

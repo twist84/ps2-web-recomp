@@ -4,7 +4,10 @@
 #include <array>
 #include <cstdint>
 #include <fstream>
+#include <iomanip>
+#include <iostream>
 #include <iterator>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -205,6 +208,15 @@ void convert_core_to_elf(const std::filesystem::path& core,
     std::ofstream file(elf, std::ios::binary | std::ios::trunc);
     file.write(reinterpret_cast<const char*>(output.data()), static_cast<std::streamsize>(output.size()));
     if (!file) throw std::runtime_error("cannot write converted CORE ELF");
+    const auto address = [](std::uint64_t value)
+    {
+        std::ostringstream text;
+        text << "0x" << std::hex << std::setfill('0') << std::setw(8) << value;
+        return text.str();
+    };
+    for (const auto& segment : segments)
+        std::cout << address(segment.m_address) << '-' << address(segment.m_address + std::uint64_t{segment.m_data.size()}) << '\n';
+    std::cout << "entry " << address(entry) << " -> " << elf.string() << '\n';
 }
 
 void convert_dump_to_elf(const std::filesystem::path& dump,

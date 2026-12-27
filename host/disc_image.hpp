@@ -58,6 +58,8 @@ private:
     std::vector<s_layer> m_layers;
 };
 
+// True for an image of 2048-byte sectors, which needs no conversion.
+bool is_plain_image(const std::filesystem::path& path);
 void make_iso(const std::filesystem::path& source, const std::filesystem::path& destination);
 
 }

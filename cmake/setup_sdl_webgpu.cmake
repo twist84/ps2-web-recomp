@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 # Standalone pinned SDL3 WebGPU package setup; also consumed by the launcher
-# and by scripts/. Builds for Linux x86-64 and Windows x64, or for the browser
+# and by ps2ctl. Builds for Linux x86-64 and Windows x64, or for the browser
 # with -DPS2_WASM=ON -DPS2_EMSDK=<sdk>. An up to date package is left alone;
 # -DPS2_CHECK_ONLY=ON fails instead of building when there is none.
 if(NOT DEFINED PS2_ROOT)
@@ -27,9 +27,13 @@ else()
 endif()
 set(prefix "${deps}/${kind}-install")
 set(current OFF)
-if(EXISTS "${prefix}/ps2-sdl.manifest" AND EXISTS "${prefix}/ps2-sdl.toolchain" AND EXISTS "${work}/sdl3-${kind}-dir.txt")
+if(EXISTS "${prefix}/ps2-sdl.manifest" AND EXISTS "${work}/sdl3-${kind}-dir.txt")
     file(STRINGS "${prefix}/ps2-sdl.manifest" installed_id LIMIT_COUNT 1)
-    file(STRINGS "${prefix}/ps2-sdl.toolchain" installed_toolchain LIMIT_COUNT 1)
+    # Native packages from before this file existed all came from one toolchain.
+    set(installed_toolchain native)
+    if(EXISTS "${prefix}/ps2-sdl.toolchain")
+        file(STRINGS "${prefix}/ps2-sdl.toolchain" installed_toolchain LIMIT_COUNT 1)
+    endif()
     file(STRINGS "${work}/sdl3-${kind}-dir.txt" sdl_dir LIMIT_COUNT 1)
     if(installed_id STREQUAL package_id AND installed_toolchain STREQUAL toolchain AND IS_DIRECTORY "${sdl_dir}")
         set(current ON)

@@ -426,6 +426,12 @@ s_patch_result apply_patches(const std::filesystem::path& input_elf,
     if (!runtime) throw std::runtime_error("cannot write runtime patch list");
     std::cout << parsed.m_patches.size() << " patches, " << in_file << " in the executable, "
               << blocks.size() << " external code-cave segments\n";
+    for (const auto& name : parsed.m_sections)
+    {
+        const bool used = std::find(selected_sections.begin(), selected_sections.end(), name) != selected_sections.end();
+        std::cout << (used ? "Applied [" : "Left out [") << name << "]\n";
+    }
+    if (!parsed.m_aspect.empty()) std::cout << "Meant for a " << parsed.m_aspect << " screen\n";
     for (const std::string& skipped : parsed.m_skipped) std::cout << "Skipped " << skipped << '\n';
     return parsed;
 }

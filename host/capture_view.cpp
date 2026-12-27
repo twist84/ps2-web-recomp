@@ -232,7 +232,9 @@ void build_gs_capture_view(const std::filesystem::path& directory)
         }
         else if (fields[0] == "vblank" || fields[0] == "transfer")
         {
-            rows << "<tr class=\"event\"><td colspan=\"3\">" << html_escape(line) << "</td></tr>\n";
+            std::string event = line;
+            std::replace(event.begin(), event.end(), '\t', ' ');
+            rows << "<tr class=\"event\"><td colspan=\"3\">" << html_escape(event) << "</td></tr>\n";
         }
         else
         {

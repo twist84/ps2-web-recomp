@@ -44,6 +44,9 @@ namespace
 
 constexpr std::size_t k_max_header = 64u << 10;
 constexpr std::size_t k_max_body = 64u << 20;
+constexpr std::size_t k_max_message = 64u << 10;
+constexpr std::size_t k_chunk = 1u << 20;
+constexpr auto k_room_idle = std::chrono::hours(1);
 constexpr std::string_view k_room_letters = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
 struct s_http_request
@@ -144,6 +147,120 @@ void send_error(t_socket socket, int status, std::string_view reason, std::strin
     send_response(socket, status, reason, "text/plain; charset=utf-8", detail);
 }
 
+void send_json_error(t_socket socket, int status, std::string_view reason, std::string_view detail)
+{
+    send_response(socket, status, reason, "application/json", "{\"error\":\"" + std::string(detail) + "\"}");
+}
+
+// Checks the grammar of a JSON text. Room messages are relayed as they came, so
+// a broken one would break the whole reply that carries it.
+class c_json_check
+{
+public:
+    explicit c_json_check(std::string_view text) : m_text(text) {}
+
+    bool object()
+    {
+        space();
+        if (m_at >= m_text.size() || m_text[m_at] != '{' || !value(0)) return false;
+        space();
+        return m_at == m_text.size();
+    }
+
+private:
+    void space()
+    {
+        while (m_at < m_text.size() && std::string_view(" \t\r\n").find(m_text[m_at]) != std::string_view::npos) ++m_at;
+    }
+
+    bool take(char c)
+    {
+        space();
+        if (m_at >= m_text.size() || m_text[m_at] != c) return false;
+        ++m_at;
+        return true;
+    }
+
+    bool word(std::string_view expected)
+    {
+        if (!m_text.substr(m_at).starts_with(expected)) return false;
+        m_at += expected.size();
+        return true;
+    }
+
+    bool digits()
+    {
+        const std::size_t begin = m_at;
+        while (m_at < m_text.size() && m_text[m_at] >= '0' && m_text[m_at] <= '9') ++m_at;
+        return m_at != begin;
+    }
+
+    bool number()
+    {
+        if (m_text[m_at] == '-') ++m_at;
+        if (m_at < m_text.size() && m_text[m_at] == '0') ++m_at;
+        else if (!digits()) return false;
+        if (m_at < m_text.size() && m_text[m_at] == '.')
+        {
+            ++m_at;
+            if (!digits()) return false;
+        }
+        if (m_at < m_text.size() && (m_text[m_at] == 'e' || m_text[m_at] == 'E'))
+        {
+            ++m_at;
+            if (m_at < m_text.size() && (m_text[m_at] == '+' || m_text[m_at] == '-')) ++m_at;
+            if (!digits()) return false;
+        }
+        return true;
+    }
+
+    bool string()
+    {
+        if (!take('"')) return false;
+        while (m_at < m_text.size())
+        {
+            const char c = m_text[m_at++];
+            if (c == '"') return true;
+            if (static_cast<unsigned char>(c) < 0x20) return false;
+            if (c != '\\') continue;
+            if (m_at >= m_text.size()) return false;
+            const char escape = m_text[m_at++];
+            if (escape == 'u')
+            {
+                for (int i = 0; i < 4; ++i, ++m_at)
+                    if (m_at >= m_text.size() || !std::isxdigit(static_cast<unsigned char>(m_text[m_at]))) return false;
+            }
+            else if (std::string_view("\"\\/bfnrt").find(escape) == std::string_view::npos) return false;
+        }
+        return false;
+    }
+
+    bool value(int depth)
+    {
+        space();
+        if (depth > 32 || m_at >= m_text.size()) return false;
+        const char c = m_text[m_at];
+        if (c == '"') return string();
+        if (c == 't') return word("true");
+        if (c == 'f') return word("false");
+        if (c == 'n') return word("null");
+        if (c != '{' && c != '[') return number();
+        const char close = c == '{' ? '}' : ']';
+        ++m_at;
+        if (take(close)) return true;
+        do
+        {
+            if (c == '{' && (!string() || !take(':'))) return false;
+            if (!value(depth + 1)) return false;
+        }
+        while (take(','));
+        return take(close);
+    }
+
+    std::string_view m_text;
+    std::size_t m_at = 0;
+};
+
 bool receive_request(t_socket socket, s_http_request& request)
 {
     std::string data;
@@ -233,6 +350,11 @@ bool handle_room(s_server_state& state, t_socket socket, const s_http_request& r
                  const std::string& path)
 {
     if (!path.starts_with("/room")) return false;
+    if (request.m_method == "POST" && request.m_body.size() > k_max_message)
+    {
+        send_json_error(socket, 413, "Content Too Large", "message too large");
+        return true;
+    }
     if (request.m_method == "POST" && path == "/room")
     {
         static std::mutex random_mutex;
@@ -241,6 +363,8 @@ bool handle_room(s_server_state& state, t_socket socket, const s_http_request& r
         {
             std::lock_guard random_lock(random_mutex);
             std::lock_guard lock(state.m_mutex);
+            const auto now = std::chrono::steady_clock::now();
+            std::erase_if(state.m_rooms, [&](const auto& room) { return now - room.second.m_seen > k_room_idle; });
             do
             {
                 for (char& c : code) c = k_room_letters[random() % k_room_letters.size()];
@@ -262,18 +386,23 @@ bool handle_room(s_server_state& state, t_socket socket, const s_http_request& r
     }
     if (parts.size() != 2 || !valid_token(parts[0], true) || !valid_token(parts[1], false))
     {
-        send_error(socket, 404, "Not Found", "no such room");
+        send_json_error(socket, 404, "Not Found", "no such room");
         return true;
     }
     const std::string code = parts[0];
     const std::string user = parts[1];
     if (request.m_method == "POST")
     {
+        if (!c_json_check(request.m_body).object())
+        {
+            send_json_error(socket, 400, "Bad Request", "bad message");
+            return true;
+        }
         std::lock_guard lock(state.m_mutex);
         const auto room = state.m_rooms.find(code);
         if (room == state.m_rooms.end())
         {
-            send_error(socket, 404, "Not Found", "no such room");
+            send_json_error(socket, 404, "Not Found", "no such room");
             return true;
         }
         room->second.m_inboxes[user].push_back(request.m_body);
@@ -311,7 +440,7 @@ bool handle_room(s_server_state& state, t_socket socket, const s_http_request& r
         const auto room = state.m_rooms.find(code);
         if (room == state.m_rooms.end())
         {
-            send_error(socket, 404, "Not Found", "no such room");
+            send_json_error(socket, 404, "Not Found", "no such room");
             return true;
         }
         room->second.m_seen = std::chrono::steady_clock::now();
@@ -356,7 +485,7 @@ void handle_request(s_server_state& state, t_socket socket, s_http_request reque
                              (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-'; }));
             if (!valid_owner || address.empty() || address.size() > 8 ||
                 !std::all_of(address.begin(), address.end(), [](unsigned char c)
-                    { return std::isxdigit(c) != 0; }))
+                    { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }))
             {
                 send_error(socket, 400, "Bad Request", "invalid entry point");
                 return;
@@ -380,15 +509,18 @@ void handle_request(s_server_state& state, t_socket socket, s_http_request reque
             }
             std::ofstream output(entries, std::ios::app);
             output << token << '\n';
+            if (output) std::cout << "recorded entry point " << token << '\n' << std::flush;
             send_response(socket, output ? 201 : 500, output ? "Created" : "Internal Server Error", "text/plain", "");
             return;
         }
         if (path.starts_with(vu_prefix))
         {
             const std::string filename = path.substr(vu_prefix.size());
+            // Upper case only, as the runtime names them: one program, one file.
+            const auto hex = [](char c) { return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'); };
             if (filename.size() != 25 || filename.substr(16, 1) != "_" || filename.substr(21) != ".bin" || request.m_body.size() != 16384 ||
-                !std::all_of(filename.begin(), filename.begin() + 16, [](unsigned char c) { return std::isxdigit(c) != 0; }) ||
-                !std::all_of(filename.begin() + 17, filename.begin() + 21, [](unsigned char c) { return std::isxdigit(c) != 0; }))
+                !std::all_of(filename.begin(), filename.begin() + 16, hex) ||
+                !std::all_of(filename.begin() + 17, filename.begin() + 21, hex))
             {
                 send_error(socket, 400, "Bad Request", "invalid VU1 program");
                 return;
@@ -399,9 +531,17 @@ void handle_request(s_server_state& state, t_socket socket, s_http_request reque
                 return;
             }
             const std::filesystem::path directory = state.m_record;
+            // Rewriting a known program would make the next launch rebuild for nothing.
+            if (std::filesystem::exists(directory / filename))
+            {
+                send_response(socket, 200, "OK", "text/plain", "");
+                return;
+            }
             std::filesystem::create_directories(directory);
             std::ofstream output(directory / filename, std::ios::binary | std::ios::trunc);
             output.write(request.m_body.data(), static_cast<std::streamsize>(request.m_body.size()));
+            output.flush();
+            if (output) std::cout << "recorded " << filename << '\n' << std::flush;
             send_response(socket, output ? 201 : 500, output ? "Created" : "Internal Server Error", "text/plain", "");
             return;
         }
@@ -414,6 +554,7 @@ void handle_request(s_server_state& state, t_socket socket, s_http_request reque
         return;
     }
     if (path == "/" || path == "/index.html") path = "/ps2web.html";
+    else if (path.ends_with('/')) path += "index.html";
     std::filesystem::path target;
     if (path == "/disc.iso") target = state.m_disc;
     else
@@ -440,6 +581,24 @@ void handle_request(s_server_state& state, t_socket socket, s_http_request reque
         send_error(socket, 404, "Not Found", "not found");
         return;
     }
+    std::vector<std::pair<std::string, std::string>> extra{{"Accept-Ranges", "bytes"}};
+    const std::string type = mime_type(target);
+    const bool ranged = request.m_headers.contains("range");
+    const auto encodings = request.m_headers.find("accept-encoding");
+    if (request.m_method == "GET" && !ranged && encodings != request.m_headers.end() && encodings->second.find("gzip") != std::string::npos)
+    {
+        // The build leaves compressed copies of its large files beside them.
+        auto packed = target;
+        packed += ".gz";
+        std::error_code missing;
+        const auto packed_time = std::filesystem::last_write_time(packed, missing);
+        if (!missing && packed_time >= std::filesystem::last_write_time(target, missing) && !missing)
+        {
+            target = packed;
+            extra.emplace_back("Content-Encoding", "gzip");
+            extra.emplace_back("Vary", "Accept-Encoding");
+        }
+    }
     const std::uint64_t size = std::filesystem::file_size(target, ec);
     if (ec)
     {
@@ -449,7 +608,6 @@ void handle_request(s_server_state& state, t_socket socket, s_http_request reque
     std::uint64_t start = 0, end = size ? size - 1 : 0;
     int status = 200;
     std::string reason = "OK";
-    std::vector<std::pair<std::string, std::string>> extra{{"Accept-Ranges", "bytes"}};
     if (const auto range = request.m_headers.find("range"); range != request.m_headers.end())
     {
         const std::string_view value(range->second);
@@ -484,20 +642,24 @@ void handle_request(s_server_state& state, t_socket socket, s_http_request reque
         reason = "Partial Content";
         extra.emplace_back("Content-Range", "bytes " + std::to_string(start) + "-" + std::to_string(end) + "/" + std::to_string(size));
     }
-    std::string body;
-    if (request.m_method != "HEAD")
+    // A disc image is several gigabytes, so files go out in pieces.
+    std::ifstream input(target, std::ios::binary);
+    input.seekg(static_cast<std::streamoff>(start));
+    if (!input)
     {
-        body.resize(static_cast<std::size_t>(end - start + 1));
-        std::ifstream input(target, std::ios::binary);
-        input.seekg(static_cast<std::streamoff>(start));
-        if (!input.read(body.data(), static_cast<std::streamsize>(body.size())))
-        {
-            send_error(socket, 500, "Internal Server Error", "cannot read file");
-            return;
-        }
+        send_error(socket, 500, "Internal Server Error", "cannot read file");
+        return;
     }
-    send_response(socket, status, reason, mime_type(target), body, extra,
-                  request.m_method == "HEAD", static_cast<std::size_t>(end - start + 1));
+    std::uint64_t left = size ? end - start + 1 : 0;
+    send_response(socket, status, reason, type, {}, extra, true, static_cast<std::size_t>(left));
+    if (request.m_method == "HEAD") return;
+    std::vector<char> chunk(static_cast<std::size_t>(std::min<std::uint64_t>(left, k_chunk)));
+    while (left)
+    {
+        const std::size_t amount = static_cast<std::size_t>(std::min<std::uint64_t>(left, chunk.size()));
+        if (!input.read(chunk.data(), static_cast<std::streamsize>(amount)) || !send_all(socket, chunk.data(), amount)) return;
+        left -= amount;
+    }
 }
 
 void close_socket(t_socket socket)
@@ -573,7 +735,7 @@ int run_web_server(const std::filesystem::path& build, const std::filesystem::pa
     const std::string display_host = wildcard ? "0.0.0.0" : host;
     const std::string printable_host = display_host.find(':') != std::string::npos &&
         !display_host.starts_with('[') ? '[' + display_host + ']' : display_host;
-    std::cout << "Serving http://" << printable_host << ':' << port << "/ (Ctrl+C to stop)\n";
+    std::cout << "Serving http://" << printable_host << ':' << port << "/ (Ctrl+C to stop)\n" << std::flush;
     if (on_ready) on_ready();
     for (;;)
     {
@@ -585,8 +747,16 @@ int run_web_server(const std::filesystem::path& build, const std::filesystem::pa
 #endif
         std::thread([&state, client]
         {
-            s_http_request request;
-            if (receive_request(client, request)) handle_request(state, client, std::move(request));
+            // An exception leaving this thread would end the whole server.
+            try
+            {
+                s_http_request request;
+                if (receive_request(client, request)) handle_request(state, client, std::move(request));
+            }
+            catch (const std::exception& error)
+            {
+                std::cerr << "Request failed: " << error.what() << '\n';
+            }
             close_socket(client);
         }).detach();
     }
