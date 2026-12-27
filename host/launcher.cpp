@@ -3,9 +3,11 @@
 #include "controls.hpp"
 #include "game_files.hpp"
 #include "game_move.hpp"
+#include "launcher_image.hpp"
 #include "launcher_process.hpp"
 #include "patches.hpp"
 #include "path_text.hpp"
+#include "play_time.hpp"
 
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -20,6 +22,8 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <deque>
 #include <exception>
@@ -56,6 +60,12 @@ constexpr Uint64 k_output_interval = 40;
 // How far a stick or trigger goes to be chosen, and to count as let go of.
 constexpr int k_axis_pushed = 20000, k_axis_released = 10000;
 
+// The first is where the launcher puts a cover. The others are for covers put there by hand.
+constexpr std::array k_covers{"cover.png", "cover.jpg", "cover.jpeg", "cover.bmp"};
+// The place for a cover on the banner, and the most pixels a stored one gets.
+constexpr float k_cover_width = 218, k_cover_height = 173;
+constexpr int k_cover_pixels = 1200;
+
 constexpr std::array k_graphics_names{"PS2_SCALE", "PS2_TEXTURE_UPSCALE", "PS2_SPRITE_CLAMP", "PS2_EDGE_AA", "PS2_NO_DEINTERLACE"};
 // The first follows the game's patch, which ps2ctl knows.
 constexpr std::array k_aspects{"Automatic", "4:3", "16:9", "21:9", "32:9"};
@@ -70,7 +80,7 @@ constexpr std::array<std::array<e_control, 8>, 3> k_control_columns{{
      e_control::right_stick_up, e_control::right_stick_down, e_control::right_stick_left, e_control::right_stick_right}}};
 
 enum class e_page { library, add_game, settings, graphics, controls, patches, rename };
-enum class e_pick { disc, import_patch, patch, compiler, destination };
+enum class e_pick { disc, import_patch, patch, compiler, destination, cover };
 
 struct s_graphics
 {
@@ -181,6 +191,41 @@ std::string suggested_id(const fs::path& image)
     return id;
 }
 
+// The file's extension in small letters
+std::string extension(const fs::path& path)
+{
+    auto text = path_text(path.extension());
+    std::transform(text.begin(), text.end(), text.begin(), [](char ch) { return static_cast<char>(SDL_tolower(static_cast<unsigned char>(ch))); });
+    return text;
+}
+
+std::string duration_text(std::uint64_t seconds)
+{
+    const auto minutes = seconds / 60, hours = minutes / 60;
+    if (!minutes) { return "Under a minute"; }
+    return hours ? std::to_string(hours) + " h " + std::to_string(minutes % 60) + " min" : std::to_string(minutes) + " min";
+}
+
+// The day in words, where the computer is
+std::string day_text(std::int64_t seconds)
+{
+    const auto day = [](SDL_Time time, SDL_DateTime& date)
+    {
+        if (!SDL_TimeToDateTime(time, &date, true)) { return std::chrono::sys_days{}; }
+        return std::chrono::sys_days{std::chrono::year_month_day{std::chrono::year{date.year},
+            std::chrono::month{static_cast<unsigned>(date.month)}, std::chrono::day{static_cast<unsigned>(date.day)}}};
+    };
+    SDL_Time now = 0;
+    SDL_DateTime date{}, today{};
+    SDL_GetCurrentTime(&now);
+    const auto days = (day(now, today) - day(SDL_SECONDS_TO_NS(seconds), date)).count();
+    if (days == 0) { return "today"; }
+    if (days == 1) { return "yesterday"; }
+    if (days > 1 && days < 7) { return std::to_string(days) + " days ago"; }
+    constexpr std::array months{"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    return std::to_string(date.day) + ' ' + months[static_cast<std::size_t>(std::clamp(date.month, 1, 12) - 1)] + ' ' + std::to_string(date.year);
+}
+
 // Opens a file or folder with whatever the desktop uses for it.
 bool open_path(const fs::path& path)
 {
@@ -205,7 +250,10 @@ bool open_path(const fs::path& path)
 class c_launcher
 {
 public:
-    explicit c_launcher(SDL_Window* window);
+    c_launcher(SDL_Window* window, SDL_Renderer* renderer);
+    ~c_launcher();
+    c_launcher(const c_launcher&) = delete;
+    c_launcher& operator=(const c_launcher&) = delete;
 
     // Takes in what other threads finished: output, dialogs and moves.
     void update();
@@ -215,6 +263,16 @@ public:
     bool can_close();
     // Takes the key or gamepad input that the Controls page waits for.
     bool capture(const SDL_Event& event);
+    // Holds the gamepads while they are of use here, and lets go of them for a game and for other windows.
+    void hold_pads();
+    // Keeps the list of gamepads up to date. True for events that only concern gamepads.
+    bool pad_event(const SDL_Event& event);
+    // Whether a gamepad is being used right now
+    bool pad_active() const;
+    // Hands the gamepads' state to the interface, for the next frame.
+    void feed_pads();
+    // Files dropped on the window, all at once
+    void dropped(const strings& paths);
     const ImVec4& clear_color() const { return m_clear_color; }
 
 private:
@@ -230,8 +288,17 @@ private:
 
     void load_library();
     void select(const std::string& game);
+    void load_cover();
+    void set_cover(const std::string& game, const fs::path& source);
+    void remove_cover();
     void remember(const std::string& game);
     void show(e_page page, const char* focus);
+    // What the buttons at the top do
+    void open(e_page page);
+    // Pages by shoulder button, and back to the library
+    void turn_page();
+    void open_game_menu(ImVec2 position);
+    void choose_disc(const std::string& path);
     void show_patches();
     void load_sections(const std::string& path, s_sections& sections, const std::string& active = {});
     bool append_section(strings& args, const s_sections& sections, const char* option);
@@ -291,6 +358,7 @@ private:
     void draw_dialog();
 
     SDL_Window* m_window;
+    SDL_Renderer* m_renderer;
     fs::path m_root;
     fs::path m_preferences;
     fs::path m_tool;
@@ -307,6 +375,10 @@ private:
     strings m_games;
     std::string m_selected;
     std::string m_summary;
+    // Empty until the game has been played with a player that keeps it
+    std::string m_played;
+    // Null without a cover
+    SDL_Texture* m_cover = nullptr;
     bool m_reveal_selected = false;
     bool m_open_game_menu = false;
     ImVec2 m_menu_position;
@@ -330,8 +402,16 @@ private:
     // Whether they are the selected game's own.
     int m_own_controls = 0;
     std::optional<s_capture> m_capture;
-    // Open only while the Controls page is, so that a game has the gamepads to itself.
+    // Open only while the window has the focus and no game runs, which then has them to itself.
     std::vector<SDL_Gamepad*> m_pads;
+    // SDL only looks for gamepads while no game runs.
+    bool m_pads_wanted = false;
+    bool m_pads_started = false;
+    bool m_pads_open = false;
+    // Buttons still down from choosing an input must not press anything.
+    bool m_pads_quiet = false;
+    // A popup was open or a widget in use when the last frame ended, and what it closes should not close the page too.
+    bool m_occupied = false;
     // Sticks and triggers that were already pushed when the wait began.
     std::set<std::pair<SDL_JoystickID, int>> m_pushed;
 
@@ -352,7 +432,7 @@ private:
     bool m_to_latest = false;
 };
 
-c_launcher::c_launcher(SDL_Window* window) : m_window(window)
+c_launcher::c_launcher(SDL_Window* window, SDL_Renderer* renderer) : m_window(window), m_renderer(renderer)
 {
     // Tests and moved checkouts name the workbench the way ps2ctl takes it.
     const char* root = SDL_getenv("PS2CTL_ROOT");
@@ -383,6 +463,12 @@ c_launcher::c_launcher(SDL_Window* window) : m_window(window)
     else if (m_llvm.empty()) { show(e_page::settings, "Browse..."); }
 #endif
     else { show(e_page::add_game, "Browse..."); }
+}
+
+c_launcher::~c_launcher()
+{
+    SDL_DestroyTexture(m_cover);
+    for (auto* pad : m_pads) { SDL_CloseGamepad(pad); }
 }
 
 void c_launcher::load_fonts()
@@ -480,6 +566,7 @@ void c_launcher::scale_changed()
     style.FontSizeBase = k_normal;
     style.FontScaleDpi = m_scale;
     ImGui::GetStyle() = style;
+    if (!opening) { load_cover(); }
 }
 
 void c_launcher::report(std::string text, bool failed)
@@ -501,13 +588,7 @@ void c_launcher::explain(std::string title, std::string text)
 
 void c_launcher::show(e_page page, const char* focus)
 {
-    if (m_page == e_page::controls && page != e_page::controls)
-    {
-        stop_waiting();
-        m_pads.clear();
-        // This closes them.
-        SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
-    }
+    if (page != e_page::controls) { stop_waiting(); }
     m_page = page;
     m_focus = focus;
 }
@@ -545,7 +626,13 @@ void c_launcher::select(const std::string& game)
 {
     m_selected = game;
     m_summary.clear();
+    m_played.clear();
+    load_cover();
     if (game.empty()) { return; }
+    if (const auto played = play_time::read(m_root / "games" / text_path(game)); played.m_last)
+    {
+        m_played = duration_text(played.m_seconds) + " played    /    Last played " + day_text(played.m_last);
+    }
     std::error_code ec;
     int recordings = 0;
     for (const auto& entry : fs::directory_iterator(m_root / "games" / text_path(game) / "vu1", ec))
@@ -559,6 +646,56 @@ void c_launcher::select(const std::string& game)
         if (line.starts_with("    {0x")) { ++programs; }
     }
     m_summary = std::to_string(recordings) + " VU1 recordings    /    " + std::to_string(programs) + " generated programs";
+}
+
+void c_launcher::load_cover()
+{
+    SDL_DestroyTexture(m_cover);
+    m_cover = nullptr;
+    if (m_selected.empty()) { return; }
+    const float pixels = m_scale * SDL_GetWindowPixelDensity(m_window);
+    for (const char* name : k_covers)
+    {
+        // At its size on screen, so that every pixel is sharp
+        const auto surface = picture::shrink(picture::load(m_root / "games" / text_path(m_selected) / name),
+            static_cast<int>(k_cover_width * pixels), static_cast<int>(k_cover_height * pixels));
+        if (surface) { m_cover = SDL_CreateTextureFromSurface(m_renderer, surface.get()); }
+        if (m_cover) { return; }
+    }
+}
+
+void c_launcher::set_cover(const std::string& game, const fs::path& source)
+{
+    const auto folder = m_root / "games" / text_path(game);
+    const auto surface = picture::shrink(picture::load(source), k_cover_pixels, k_cover_pixels);
+    if (!surface) { return error("Could not read that picture. Use a PNG, JPEG or BMP file."); }
+    // The picture may be the very file that this replaces.
+    const auto unfinished = folder / "cover.png.tmp";
+    std::error_code ec;
+    if (SDL_SavePNG(surface.get(), path_text(unfinished).c_str())) { fs::rename(unfinished, folder / k_covers[0], ec); }
+    else { ec = std::make_error_code(std::errc::io_error); }
+    if (ec)
+    {
+        std::error_code ignored;
+        fs::remove(unfinished, ignored);
+        return error("Could not save the cover for " + game);
+    }
+    load_cover();
+    report("Cover saved for " + game, false);
+}
+
+void c_launcher::remove_cover()
+{
+    bool failed = false;
+    for (const char* name : k_covers)
+    {
+        std::error_code ec;
+        fs::remove(m_root / "games" / text_path(m_selected) / name, ec);
+        failed |= static_cast<bool>(ec);
+    }
+    load_cover();
+    if (failed) { return error("Could not remove the cover of " + m_selected); }
+    report("Cover removed from " + m_selected, false);
 }
 
 void c_launcher::remember(const std::string& game)
@@ -628,8 +765,7 @@ void c_launcher::show_controls()
     load_controls(m_own_controls ? controls::own_file(controls_game()) : controls::shared_file(controls_game()));
     if (m_page == e_page::controls) { return stop_waiting(); }
     show(e_page::controls, nullptr);
-    // Gamepads that are there already are announced like new ones.
-    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) { error(std::string("Gamepads are not available: ") + SDL_GetError()); }
+    if (!m_pads_started) { error("Gamepads are not available."); }
 }
 
 void c_launcher::load_controls(const fs::path& path)
@@ -679,21 +815,6 @@ void c_launcher::stop_waiting()
 
 bool c_launcher::capture(const SDL_Event& event)
 {
-    if (m_page != e_page::controls) { return false; }
-    if (event.type == SDL_EVENT_GAMEPAD_ADDED)
-    {
-        if (auto* pad = SDL_OpenGamepad(event.gdevice.which)) { m_pads.push_back(pad); }
-        if (m_capture && m_capture->m_pad) { wait_for(m_capture->m_control, true); }
-    }
-    else if (event.type == SDL_EVENT_GAMEPAD_REMOVED)
-    {
-        std::erase_if(m_pads, [&event](SDL_Gamepad* pad)
-        {
-            const bool gone = SDL_GetGamepadID(pad) == event.gdevice.which;
-            if (gone) { SDL_CloseGamepad(pad); }
-            return gone;
-        });
-    }
     if (!m_capture) { return false; }
     if (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_ESCAPE)
     {
@@ -717,6 +838,12 @@ bool c_launcher::capture(const SDL_Event& event)
         stop_waiting();
         return true;
     }
+    if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN)
+    {
+        // The way out for someone without the keyboard at hand
+        stop_waiting();
+        return true;
+    }
     if (event.type != SDL_EVENT_KEY_DOWN) { return false; }
     // Enter may still be down from choosing the control.
     if (event.key.repeat) { return true; }
@@ -731,6 +858,146 @@ bool c_launcher::capture(const SDL_Event& event)
         stop_waiting();
     }
     return true;
+}
+
+void c_launcher::hold_pads()
+{
+    if (const bool wanted = !m_process.running() || m_command != "run"; wanted != m_pads_wanted)
+    {
+        m_pads_wanted = wanted;
+        // Quitting closes them.
+        if (m_pads_started) { SDL_QuitSubSystem(SDL_INIT_GAMEPAD); }
+        m_pads.clear();
+        m_pads_open = false;
+        m_pads_started = wanted && SDL_InitSubSystem(SDL_INIT_GAMEPAD);
+        if (wanted && !m_pads_started) { SDL_Log("Gamepads: %s", SDL_GetError()); }
+    }
+    const bool open = m_pads_started && (SDL_GetWindowFlags(m_window) & SDL_WINDOW_INPUT_FOCUS);
+    if (open == m_pads_open) { return; }
+    m_pads_open = open;
+    for (auto* pad : m_pads) { SDL_CloseGamepad(pad); }
+    m_pads.clear();
+    // Those that come later, or were not found yet, are announced.
+    SDL_JoystickID* found = open ? SDL_GetGamepads(nullptr) : nullptr;
+    for (const auto* id = found; id && *id; ++id)
+    {
+        if (auto* pad = SDL_OpenGamepad(*id)) { m_pads.push_back(pad); }
+    }
+    SDL_free(found);
+    // What was pressed in the other window is not meant for this one.
+    m_pads_quiet = true;
+}
+
+bool c_launcher::pad_event(const SDL_Event& event)
+{
+    const auto known = [this](SDL_JoystickID id)
+    {
+        return std::find_if(m_pads.begin(), m_pads.end(), [id](SDL_Gamepad* pad) { return SDL_GetGamepadID(pad) == id; });
+    };
+    if (event.type == SDL_EVENT_GAMEPAD_ADDED && m_pads_open && known(event.gdevice.which) == m_pads.end())
+    {
+        if (auto* pad = SDL_OpenGamepad(event.gdevice.which)) { m_pads.push_back(pad); }
+        if (m_capture && m_capture->m_pad) { wait_for(m_capture->m_control, true); }
+        return false;
+    }
+    if (event.type == SDL_EVENT_GAMEPAD_REMOVED)
+    {
+        if (const auto pad = known(event.gdevice.which); pad != m_pads.end())
+        {
+            SDL_CloseGamepad(*pad);
+            m_pads.erase(pad);
+        }
+        return false;
+    }
+    return event.type >= SDL_EVENT_JOYSTICK_AXIS_MOTION && event.type < SDL_EVENT_FINGER_DOWN;
+}
+
+bool c_launcher::pad_active() const
+{
+    return std::any_of(m_pads.begin(), m_pads.end(), [](SDL_Gamepad* pad)
+    {
+        for (int button = 0; button < SDL_GAMEPAD_BUTTON_COUNT; ++button)
+        {
+            if (SDL_GetGamepadButton(pad, static_cast<SDL_GamepadButton>(button))) { return true; }
+        }
+        return std::max(std::abs(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX)),
+                        std::abs(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTY))) >= k_axis_released;
+    });
+}
+
+void c_launcher::feed_pads()
+{
+    auto& io = ImGui::GetIO();
+    if (m_pads.empty()) { io.BackendFlags &= ~ImGuiBackendFlags_HasGamepad; }
+    else
+    {
+        io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
+        // Where A is on the right, it is still the button that confirms.
+        io.ConfigNavSwapGamepadButtons = SDL_GetGamepadButtonLabel(first_pad(), SDL_GAMEPAD_BUTTON_EAST) == SDL_GAMEPAD_BUTTON_LABEL_A;
+    }
+    if (m_capture) { m_pads_quiet = true; }
+    else if (!pad_active()) { m_pads_quiet = false; }
+
+    const auto down = [this](SDL_GamepadButton button)
+    {
+        return !m_pads_quiet && std::any_of(m_pads.begin(), m_pads.end(), [button](SDL_Gamepad* pad) { return SDL_GetGamepadButton(pad, button); });
+    };
+    // The left stick moves the selection too, one way at a time.
+    int x = 0, y = 0;
+    for (auto* pad : m_pads)
+    {
+        const int right = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX), below = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTY);
+        if (m_pads_quiet || std::max(std::abs(right), std::abs(below)) < k_axis_pushed) { continue; }
+        if (std::abs(right) > std::abs(below)) { x = right; }
+        else { y = below; }
+    }
+    io.AddKeyEvent(ImGuiKey_GamepadDpadLeft, down(SDL_GAMEPAD_BUTTON_DPAD_LEFT) || x < 0);
+    io.AddKeyEvent(ImGuiKey_GamepadDpadRight, down(SDL_GAMEPAD_BUTTON_DPAD_RIGHT) || x > 0);
+    io.AddKeyEvent(ImGuiKey_GamepadDpadUp, down(SDL_GAMEPAD_BUTTON_DPAD_UP) || y < 0);
+    io.AddKeyEvent(ImGuiKey_GamepadDpadDown, down(SDL_GAMEPAD_BUTTON_DPAD_DOWN) || y > 0);
+    io.AddKeyEvent(ImGuiKey_GamepadFaceDown, down(SDL_GAMEPAD_BUTTON_SOUTH));
+    io.AddKeyEvent(ImGuiKey_GamepadFaceRight, down(SDL_GAMEPAD_BUTTON_EAST));
+    io.AddKeyEvent(ImGuiKey_GamepadFaceUp, down(SDL_GAMEPAD_BUTTON_NORTH));
+    io.AddKeyEvent(ImGuiKey_GamepadL1, down(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER));
+    io.AddKeyEvent(ImGuiKey_GamepadR1, down(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER));
+}
+
+void c_launcher::dropped(const strings& paths)
+{
+    if (paths.empty() || m_dialog) { return; }
+    if (busy()) { return explain("PS2 Web Recomp", "Wait for the current command to finish, then drop the file again."); }
+    // A cue sheet names the tracks that were dropped with it.
+    const auto sheet = std::find_if(paths.begin(), paths.end(), [](const auto& path) { return extension(text_path(path)) == ".cue"; });
+    const auto& chosen = sheet != paths.end() ? *sheet : paths.front();
+    const auto path = text_path(chosen);
+    const auto kind = extension(path);
+    const auto any = [&kind](std::initializer_list<std::string_view> kinds) { return std::find(kinds.begin(), kinds.end(), kind) != kinds.end(); };
+    stop_waiting();
+    if (any({".iso", ".bin", ".img", ".cue", ".zip", ".7z"}))
+    {
+        choose_disc(chosen);
+        show(e_page::add_game, "Import and play");
+        report("Ready to import " + path_text(path.filename()), false);
+    }
+    else if (any({".pnach"}))
+    {
+        if (m_page == e_page::add_game || m_selected.empty())
+        {
+            show(e_page::add_game, nullptr);
+            m_import_patch = chosen;
+            return load_sections(m_import_patch, m_import_sections);
+        }
+        show_patches();
+        m_patch = chosen;
+        load_sections(m_patch, m_patch_sections);
+    }
+    else if (any({".png", ".jpg", ".jpeg", ".bmp"}))
+    {
+        if (m_selected.empty()) { return error("Add a game first, then drop its cover here."); }
+        show(e_page::library, nullptr);
+        set_cover(m_selected, path);
+    }
+    else { error("Drop a disc image, a PNACH file or a cover picture here."); }
 }
 
 void c_launcher::start(const strings& args)
@@ -803,6 +1070,8 @@ void c_launcher::finish(const c_launcher_process::s_result& result)
     if (!result.m_logged) { explain("Output capture", "The activity log may be incomplete."); }
     if (result.m_exit_code && !result.m_stopped)
     {
+        // A game that crashed was still played.
+        if (m_command == "run") { select(m_selected); }
         return error("Command failed (" + std::to_string(result.m_exit_code) + "). See the activity log.");
     }
     if (!m_next.empty())
@@ -928,6 +1197,7 @@ void c_launcher::pick(e_pick kind)
     static constexpr SDL_DialogFileFilter k_discs[] = {
         {"Disc images and archives", "iso;bin;img;cue;zip;7z"}, {"All files", "*"}};
     static constexpr SDL_DialogFileFilter k_patches[] = {{"PCSX2 patches", "pnach"}, {"All files", "*"}};
+    static constexpr SDL_DialogFileFilter k_pictures[] = {{"Pictures", "png;jpg;jpeg;bmp"}, {"All files", "*"}};
     static constexpr SDL_DialogFileFilter k_compilers[] = {{"LLVM compiler", "exe"}};
     m_picking = true;
     auto* request = new s_picked{kind, m_selected, {}, {}};
@@ -943,6 +1213,9 @@ void c_launcher::pick(e_pick kind)
     case e_pick::compiler:
         SDL_ShowOpenFileDialog(dialog_closed, request, m_window, k_compilers, 1, nullptr, false);
         break;
+    case e_pick::cover:
+        SDL_ShowOpenFileDialog(dialog_closed, request, m_window, k_pictures, 2, nullptr, false);
+        break;
     case e_pick::destination:
         SDL_ShowOpenFolderDialog(dialog_closed, request, m_window, nullptr, false);
         break;
@@ -957,6 +1230,7 @@ void c_launcher::picked(const s_picked& result)
 #ifdef __linux__
         SDL_Log("File dialog: %s", result.m_problem.c_str());
         return error(result.m_kind == e_pick::destination ? "No file dialog found. Install zenity to choose a folder." :
+                     result.m_kind == e_pick::cover ? "No file dialog found. Install zenity, or drop the picture on this window." :
                      "No file dialog found. Install zenity, or enter the path.");
 #else
         return error("Could not open the file dialog: " + result.m_problem);
@@ -967,8 +1241,10 @@ void c_launcher::picked(const s_picked& result)
     switch (result.m_kind)
     {
     case e_pick::disc:
-        m_disc = result.m_path;
-        if (m_new_id.empty()) { m_new_id = suggested_id(path); }
+        choose_disc(result.m_path);
+        break;
+    case e_pick::cover:
+        set_cover(result.m_game, path);
         break;
     case e_pick::import_patch:
         m_import_patch = result.m_path;
@@ -988,6 +1264,13 @@ void c_launcher::picked(const s_picked& result)
             [this, game = result.m_game, path] { relocate(game, path); }};
         break;
     }
+}
+
+void c_launcher::choose_disc(const std::string& path)
+{
+    // A name the user typed stays.
+    if (m_new_id.empty() || m_new_id == suggested_id(text_path(m_disc))) { m_new_id = suggested_id(text_path(path)); }
+    m_disc = path;
 }
 
 void c_launcher::relocate(const std::string& game, const fs::path& parent)
@@ -1253,25 +1536,55 @@ void c_launcher::draw_header()
     label("PS2", 26, 14, 68, 46, k_title, k_mint);
     label("Web Recomp", 103, 17, 180, 42, k_normal, k_ink);
     const float x = m_width - k_width;
-    if (button("Library", x + 296, 18, 110, 40, m_page == e_page::library, !busy()))
+    if (button("Library", x + 296, 18, 110, 40, m_page == e_page::library, !busy())) { open(e_page::library); }
+    if (button("+ Add game", x + 416, 18, 124, 40, m_page == e_page::add_game, !busy())) { open(e_page::add_game); }
+    if (button("Setup", x + 550, 18, 112, 40, m_page == e_page::settings, !busy())) { open(e_page::settings); }
+    if (button("Options", x + 672, 18, 112, 40, m_page == e_page::graphics, !busy() && !m_selected.empty())) { open(e_page::graphics); }
+    if (button("Controls", x + 794, 18, 120, 40, m_page == e_page::controls, !busy())) { open(e_page::controls); }
+}
+
+void c_launcher::open(e_page page)
+{
+    if (page == e_page::library)
     {
-        show(e_page::library, "Play");
-        load_library();
+        show(page, "Play");
+        return load_library();
     }
-    if (button("+ Add game", x + 416, 18, 124, 40, m_page == e_page::add_game, !busy())) { show(e_page::add_game, nullptr); }
-    if (button("Setup", x + 550, 18, 112, 40, m_page == e_page::settings, !busy())) { show(e_page::settings, nullptr); }
-    if (button("Options", x + 672, 18, 112, 40, m_page == e_page::graphics, !busy() && !m_selected.empty()))
-    {
-        m_graphics = read_graphics(m_selected);
-        show(e_page::graphics, nullptr);
-    }
-    if (button("Controls", x + 794, 18, 120, 40, m_page == e_page::controls, !busy())) { show_controls(); }
+    if (page == e_page::controls) { return show_controls(); }
+    if (page == e_page::graphics) { m_graphics = read_graphics(m_selected); }
+    show(page, nullptr);
+}
+
+void c_launcher::turn_page()
+{
+    if (busy() || m_occupied || m_dialog || m_capture) { return; }
+    const auto& g = *ImGui::GetCurrentContext();
+    if (m_page != e_page::library && ImGui::IsKeyPressed(ImGuiKey_NavGamepadCancel, false)) { return open(e_page::library); }
+    const int step = static_cast<int>(ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false)) - static_cast<int>(ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false));
+    if (!step) { return; }
+    constexpr std::array pages{e_page::library, e_page::add_game, e_page::settings, e_page::graphics, e_page::controls};
+    const auto current = std::find(pages.begin(), pages.end(), m_page);
+    // The other pages belong to a game in the library.
+    int next = (current == pages.end() ? 0 : static_cast<int>(current - pages.begin())) + step;
+    if (next == 3 && m_selected.empty()) { next += step; }
+    if (next < 0 || next >= static_cast<int>(pages.size())) { return; }
+    open(pages[static_cast<std::size_t>(next)]);
+    // From its button at the top, down leads into the page.
+    constexpr std::array buttons{"Play", "+ Add game", "Setup", "Options", "Controls"};
+    m_focus = buttons[static_cast<std::size_t>(next)];
+}
+
+void c_launcher::open_game_menu(ImVec2 position)
+{
+    m_menu_position = position;
+    m_open_game_menu = true;
 }
 
 void c_launcher::draw_games()
 {
     ImGui::SetCursorPos({px(k_margin), px(116)});
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
+    const auto& g = *ImGui::GetCurrentContext();
     ImGui::BeginChild("games", {px(224), px(240)}, ImGuiChildFlags_NavFlattened);
     ImGui::BeginDisabled(busy());
     for (std::size_t i = 0; i < m_games.size(); ++i)
@@ -1283,6 +1596,12 @@ void c_launcher::draw_games()
         {
             select(game);
         }
+        if (chosen && m_focus && std::string_view(m_focus) == "##games")
+        {
+            ImGui::SetFocusID(ImGui::GetItemID(), ImGui::GetCurrentWindow());
+            ImGui::SetNavCursorVisible(true);
+            m_focus = nullptr;
+        }
         const bool focused = ImGui::IsItemFocused();
         const bool hovered = ImGui::IsItemHovered();
         if (chosen && m_reveal_selected)
@@ -1293,7 +1612,12 @@ void c_launcher::draw_games()
         if (hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) { play(false); }
         if (focused && !busy())
         {
-            if (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false)) { play(false); }
+            if (ImGui::IsKeyPressed(ImGuiKey_RightArrow, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight, false)) { m_focus = "Play"; }
+            if (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false) ||
+                ImGui::IsKeyPressed(ImGuiKey_NavGamepadActivate, false))
+            {
+                play(false);
+            }
             if (ImGui::IsKeyPressed(ImGuiKey_F2, false))
             {
                 m_new_name = m_selected;
@@ -1302,15 +1626,13 @@ void c_launcher::draw_games()
             if (ImGui::IsKeyPressed(ImGuiKey_Menu, false) ||
                 (ImGui::GetIO().KeyShift && ImGui::IsKeyPressed(ImGuiKey_F10, false)))
             {
-                m_menu_position = {ImGui::GetItemRectMin().x + px(18), ImGui::GetItemRectMax().y};
-                m_open_game_menu = true;
+                open_game_menu({ImGui::GetItemRectMin().x + px(18), ImGui::GetItemRectMax().y});
             }
         }
         if (hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right))
         {
             if (!chosen) { select(game); }
-            m_menu_position = ImGui::GetMousePos();
-            m_open_game_menu = true;
+            open_game_menu(ImGui::GetMousePos());
         }
         ImGui::PopID();
     }
@@ -1349,6 +1671,8 @@ void c_launcher::draw_game_menu()
         {
             error(std::string("Could not open the folder: ") + SDL_GetError());
         }
+        if (ImGui::MenuItem("Choose cover...", nullptr, false, !m_picking)) { pick(e_pick::cover); }
+        if (m_cover && ImGui::MenuItem("Remove cover")) { remove_cover(); }
         if (ImGui::MenuItem("Rename...", "F2"))
         {
             m_new_name = m_selected;
@@ -1369,10 +1693,18 @@ void c_launcher::draw_banner()
     auto* list = ImGui::GetWindowDrawList();
     const auto at = [&](float x, float y) { return ImVec2{origin.x + px(x), origin.y + px(y)}; };
     list->AddRectFilled(at(272, 89), at(right(), 286), k_panel);
-    // Draw a perspective grid on the right of the game banner.
     const float left = right() - 230;
+    if (m_cover)
+    {
+        // The texture has the size it is shown at.
+        const float density = m_scale * SDL_GetWindowPixelDensity(m_window);
+        const float w = static_cast<float>(m_cover->w) / density, h = static_cast<float>(m_cover->h) / density;
+        const float x = right() - 12 - w, y = 101 + (k_cover_height - h) / 2;
+        list->AddImage(static_cast<ImTextureID>(reinterpret_cast<std::intptr_t>(m_cover)), at(x, y), at(x + w, y + h));
+    }
+    // Without a cover, draw a perspective grid on the right of the game banner.
     list->PushClipRect(at(272, 89), at(right(), 286));
-    for (int i = 0; i < 20; ++i)
+    for (int i = 0; !m_cover && i < 20; ++i)
     {
         std::array<ImVec2, 116> points;
         for (std::size_t j = 0; j < points.size(); ++j)
@@ -1391,17 +1723,37 @@ void c_launcher::draw_banner()
     const float w = left - 300;
     label(platform, 296, 108, w, 23, k_small, k_mint);
     label(m_selected.empty() ? "Add your first game" : m_selected, 295, 140, w, 56, k_title, k_ink);
-    label(m_selected.empty() ? "Choose Add game to import a disc image." : m_summary, 297, 211, w, 28, k_normal, k_muted);
+    if (m_selected.empty())
+    {
+        label("Choose Add game, or drop a disc image here.", 297, 211, w, 28, k_normal, k_muted);
+        return;
+    }
+    if (!m_played.empty()) { label(m_played, 297, 202, w, 28, k_normal, k_ink); }
+    label(m_summary, 297, m_played.empty() ? 211.0f : 234.0f, w, 28, m_played.empty() ? k_normal : k_small, k_muted);
 }
 
 void c_launcher::draw_library()
 {
     label("YOUR GAMES", 27, 84, 215, 24, k_small, k_muted);
     draw_games();
-    label("Right-click for game actions", 27, 365, 239, 24, k_small, k_muted);
+    const auto& g = *ImGui::GetCurrentContext();
+    const auto button_name = [this](SDL_GamepadButton button) { return controls::pad_names({{}, {{0, button}}}, first_pad()); };
+    label(m_pads.empty() || g.NavInputSource != ImGuiInputSource_Gamepad ? "Right-click for game actions" :
+          button_name(SDL_GAMEPAD_BUTTON_NORTH) + " for game actions", 27, 365, 239, 24, k_small, k_muted);
     draw_banner();
     const bool ready = !busy() && !m_selected.empty();
+    if (ready && !m_occupied && !m_dialog && ImGui::IsKeyPressed(ImGuiKey_NavGamepadContextMenu, false))
+    {
+        const auto origin = ImGui::GetWindowPos();
+        open_game_menu({origin.x + px(272), origin.y + px(89)});
+    }
     if (button("Play", 272, 301, 118, 52, true, ready)) { play(false); }
+    // The list is too far up for the interface to find it to the left.
+    if (ImGui::IsItemFocused() && !m_occupied &&
+        (ImGui::IsKeyPressed(ImGuiKey_LeftArrow, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft, false)))
+    {
+        m_focus = "##games";
+    }
     if (button("Fullscreen", 398, 301, 110, 52, false, ready)) { play(true); }
     if (button("Patches", 516, 301, 100, 52, false, ready)) { show_patches(); }
     if (button("Browser", 624, 301, 94, 52, false, ready)) { play_in_browser(); }
@@ -1428,6 +1780,7 @@ void c_launcher::draw_add_game()
     if (button("Browse...", edge - 116, 241, 116, 40, false, !busy() && !m_picking)) { pick(e_pick::import_patch); }
     label("Section", 27, 300, 180, 30, k_normal, k_muted);
     section_combo("##import section", m_import_sections, 212, 300, edge - 459);
+    label("You can also drop the files on this window.", 27, 340, 500, 24, k_small, k_muted);
     if (button("Import and play", edge - 216, 300, 216, 50, true, !busy())) { import_game(false); }
 }
 
@@ -1483,11 +1836,13 @@ void c_launcher::draw_control(e_control control, float x, float y)
     {
         const bool waiting = m_capture && m_capture->m_control == control && m_capture->m_pad == pad;
         const auto text = waiting ? "Press..." : pad ? controls::pad_names(binding, first_pad()) : controls::key_names(binding);
-        if (button(text.empty() ? "-" : text.c_str(), x + name + (pad ? cell + 3 : 0), y, cell, height, waiting, !busy()))
+        // The selection stays on it when the text changes.
+        if (button(((text.empty() ? "-" : text) + "###input").c_str(), x + name + (pad ? cell + 3 : 0), y, cell, height, waiting, !busy()))
         {
             wait_for(control, pad);
         }
-        if (!busy() && ImGui::IsItemClicked(ImGuiMouseButton_Right))
+        if (!busy() && (ImGui::IsItemClicked(ImGuiMouseButton_Right) || (ImGui::IsItemFocused() && !m_capture &&
+            (ImGui::IsKeyPressed(ImGuiKey_Delete, false) || ImGui::IsKeyPressed(ImGuiKey_NavGamepadContextMenu, false)))))
         {
             stop_waiting();
             if (pad) { m_controls[control].m_pad.clear(); }
@@ -1699,6 +2054,7 @@ void c_launcher::draw_log()
 void c_launcher::draw_dialog()
 {
     if (!m_dialog) { return; }
+    const auto& g = *ImGui::GetCurrentContext();
     const auto id = m_dialog->m_title + "###dialog";
     const bool opened = !ImGui::IsPopupOpen("###dialog");
     if (opened) { ImGui::OpenPopup("###dialog"); }
@@ -1723,7 +2079,8 @@ void c_launcher::draw_dialog()
         }
         // The harmless answer is the one Enter gives.
         if (opened) { ImGui::SetKeyboardFocusHere(); }
-        dismissed = ImGui::Button(decide ? "Cancel" : "OK", size) || ImGui::IsKeyPressed(ImGuiKey_Escape, false);
+        dismissed = ImGui::Button(decide ? "Cancel" : "OK", size) || ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
+            ImGui::IsKeyPressed(ImGuiKey_NavGamepadCancel, false);
         if (confirmed || dismissed) { ImGui::CloseCurrentPopup(); }
         ImGui::EndPopup();
     }
@@ -1760,6 +2117,8 @@ void c_launcher::draw()
     draw_log();
     draw_game_menu();
     draw_dialog();
+    turn_page();
+    m_occupied = ImGui::IsAnyItemActive() || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup);
     ImGui::End();
     ImGui::PopFont();
 }
@@ -1774,7 +2133,7 @@ bool save_screenshot(SDL_Renderer* renderer, const char* path)
 
 int run(SDL_Window* window, SDL_Renderer* renderer, const char* screenshot)
 {
-    c_launcher launcher(window);
+    c_launcher launcher(window, renderer);
     SDL_ShowWindow(window);
     // The interface settles over a few frames after each event, the longest being
     // the fade behind a dialog. It then stays as it is until the next one.
@@ -1782,6 +2141,8 @@ int run(SDL_Window* window, SDL_Renderer* renderer, const char* screenshot)
     int frames = settle;
     bool output = false;
     Uint64 output_due = 0;
+    bool pad_used = false;
+    strings drops;
     for (;;)
     {
         constexpr Sint32 blink = 250;
@@ -1805,6 +2166,10 @@ int run(SDL_Window* window, SDL_Renderer* renderer, const char* screenshot)
                 frames = settle;
                 continue;
             }
+            // Sticks never rest. Only a real move below draws anything.
+            if (launcher.pad_event(event)) { continue; }
+            if (event.type == SDL_EVENT_DROP_FILE) { drops.emplace_back(event.drop.data); }
+            if (event.type == SDL_EVENT_DROP_COMPLETE) { launcher.dropped(std::exchange(drops, {})); }
             ImGui_ImplSDL3_ProcessEvent(&event);
             if (event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) { launcher.scale_changed(); }
             if ((event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) && launcher.can_close()) { return 0; }
@@ -1817,10 +2182,16 @@ int run(SDL_Window* window, SDL_Renderer* renderer, const char* screenshot)
             output_due = SDL_GetTicks() + k_output_interval;
             frames = std::max(frames, 2);
         }
+        launcher.hold_pads();
+        // One frame more after letting go, for the interface to see it
+        const bool pad_now = launcher.pad_active();
+        if (pad_now || pad_used) { frames = settle; }
+        pad_used = pad_now;
         if (frames <= 0) { continue; }
         --frames;
         ImGui_ImplSDLRenderer3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
+        launcher.feed_pads();
         ImGui::NewFrame();
         launcher.draw();
         ImGui::Render();
@@ -1873,9 +2244,9 @@ int main(int argc, char** argv)
     auto& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.LogFilename = nullptr;
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
     ImGui_ImplSDL3_InitForSDLRenderer(window, renderer);
-    // Only the Controls page uses gamepads. It opens and closes them itself.
+    // The launcher opens and closes gamepads itself.
     ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_Manual);
     ImGui_ImplSDLRenderer3_Init(renderer);
 

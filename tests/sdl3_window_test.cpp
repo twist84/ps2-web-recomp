@@ -1,4 +1,5 @@
 #include "controls.hpp"
+#include "play_time.hpp"
 #include "window.hpp"
 #include "ps2/system.hpp"
 #include "../runtime/src/iop/sio2.hpp"
@@ -324,6 +325,11 @@ int main()
         SDL_DetachVirtualJoystick(spare);
         if (second) { SDL_DetachVirtualJoystick(second); }
         ps2::g_options.on_vblank();
+        if (play_time::read(folder).m_last == 0)
+        {
+            std::fprintf(stderr, "Play time was not written\n");
+            return 1;
+        }
         if (!check_hotkeys(folder))
         {
             std::fprintf(stderr, "Hotkey check failed\n");
