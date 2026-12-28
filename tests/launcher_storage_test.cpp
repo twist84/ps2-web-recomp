@@ -1,5 +1,6 @@
 #undef NDEBUG
 #include "../host/card_files.hpp"
+#include "../host/desktop_shortcut.hpp"
 #include "../host/disk_space.hpp"
 #include "../host/game_backup.hpp"
 #include "../host/game_move.hpp"
@@ -310,6 +311,28 @@ int main()
     const auto shots = screenshots::list(base / "games/a");
     assert(shots.size() == 3 && shots[0].m_path.filename() == "2026-01-31_10-20-30_2.png" && shots[1].m_text == "31 Jan 2026, 10:20:30");
     assert(screenshots::list(base / "games/b").empty());
+
+    // Shortcuts replace their own kind and nothing else.
+    desktop_shortcut::s_shortcut shortcut{base / "50% \"off\"" / "ps2launcher", base, "a", "What: a game?", {}};
+    assert(desktop_shortcut::file_name("What: a game?") == "What- a game-" && desktop_shortcut::file_name("End.. ") == "End");
+    if (desktop_shortcut::k_available)
+    {
+        const auto desktop = base / "desktop";
+        fs::create_directories(desktop);
+        const auto first = desktop_shortcut::place(desktop, shortcut);
+        assert(first.stem() == "What- a game-" && desktop_shortcut::write(first, shortcut) && fs::file_size(first) > 50);
+        assert(desktop_shortcut::place(desktop, shortcut) == first);
+        shortcut.m_game = "b";
+        assert(desktop_shortcut::place(desktop, shortcut).stem() == "What- a game- (b)");
+        write(first, "something else");
+        shortcut.m_game = "a";
+        assert(desktop_shortcut::place(desktop, shortcut).stem() == "What- a game- (a)");
+    }
+    const auto entry = desktop_shortcut::entry_text(shortcut);
+    assert(entry.find("Name=What: a game?\n") != std::string::npos && entry.find("50%% \\\\\"off\\\\\"") != std::string::npos);
+    assert(entry.find("\" --play a\n") != std::string::npos);
+    const auto icon = desktop_shortcut::icon_text(std::string(300, 'x'));
+    assert(icon.size() == 322 && icon[14] == 44 && icon[15] == 1 && icon[18] == 22);
 
     // Play time adds up, and a damaged file starts over.
     const auto played = [&] { return play_time::read(base); };

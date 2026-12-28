@@ -2,6 +2,7 @@
 // whose output it shows, apart from moving and renaming the game's folder.
 #include "card_files.hpp"
 #include "controls.hpp"
+#include "desktop_shortcut.hpp"
 #include "disk_space.hpp"
 #include "error_report.hpp"
 #include "game_code.hpp"
@@ -310,6 +311,10 @@ public:
     bool can_close();
     // Whether the user chose to close it and the command in the way has ended.
     bool closed() const { return m_closed; }
+    // Only plays this game, as a shortcut on the desktop asks for.
+    void play_alone(const std::string& game);
+    // A game that was started alone needs no window, unless it has to be built first or something went wrong.
+    bool wants_window() const;
     // Whether the command's progress is shown, with its clock and a way to cancel. A game that is played has none.
     bool measured() const;
     // The user is looking at the window.
@@ -411,6 +416,7 @@ private:
     void show_screenshots();
     void show_shot(std::size_t index);
     void draw_screenshots();
+    void make_shortcut();
     void show_backups();
     void draw_backups();
     void restore(const fs::path& path);
@@ -567,6 +573,7 @@ private:
     bool m_cancelled = false;
     // The game itself runs, after what had to be built for it.
     bool m_playing = false;
+    bool m_alone = false;
     // Close the window once the command has ended.
     bool m_closing = false;
     bool m_closed = false;
@@ -1353,6 +1360,11 @@ void c_launcher::notify(const std::string& text, bool failed)
 
 void c_launcher::finish(const c_launcher_process::s_result& result)
 {
+    if (std::exchange(m_alone, false) && !m_cancelled && (!result.m_exit_code || result.m_stopped))
+    {
+        m_closed = true;
+        return;
+    }
     if (!result.m_logged) { explain("Output capture", "The activity log may be incomplete."); }
     if (m_cancelled) { return cancelled(); }
     if (result.m_exit_code && !result.m_stopped)
@@ -1664,6 +1676,29 @@ void c_launcher::show_shot(std::size_t index)
     m_shot_picture = index < m_shots.size() ? load_picture(m_shots[index].m_path, k_shot_width, k_shot_height) : nullptr;
 }
 
+#ifdef _WIN32
+// Makes an icon with the picture in the middle, for a shortcut.
+static bool save_icon(const fs::path& source, const fs::path& target)
+{
+    constexpr int side = 256;
+    const auto image = picture::shrink(picture::load(source), side, side);
+    const picture::t_surface square(SDL_CreateSurface(side, side, SDL_PIXELFORMAT_RGBA32));
+    if (!image || !square) { return false; }
+    const SDL_Rect place{(side - image->w) / 2, (side - image->h) / 2, image->w, image->h};
+    SDL_SetSurfaceBlendMode(image.get(), SDL_BLENDMODE_NONE);
+    SDL_IOStream* stream = SDL_IOFromDynamicMem();
+    std::string png;
+    if (stream && SDL_BlitSurface(image.get(), nullptr, square.get(), &place) && SDL_SavePNG_IO(square.get(), stream, false))
+    {
+        png.resize(static_cast<std::size_t>(std::max<Sint64>(SDL_TellIO(stream), 0)));
+        SDL_SeekIO(stream, 0, SDL_IO_SEEK_SET);
+        png.resize(SDL_ReadIO(stream, png.data(), png.size()));
+    }
+    if (stream) { SDL_CloseIO(stream); }
+    return !png.empty() && std::ofstream(target, std::ios::binary) << desktop_shortcut::icon_text(png);
+}
+#endif
+
 // Puts a picture on the clipboard, as the two kinds that programs paste.
 static bool copy_picture(const fs::path& path)
 {
@@ -1921,6 +1956,44 @@ void c_launcher::play_from(int slot)
     remember(m_selected);
     if (slot == quick_saves::k_continue) { return start({"run", m_selected, "--continue"}); }
     start({"run", m_selected, "--quick-load", std::to_string(slot)});
+}
+
+void c_launcher::play_alone(const std::string& game)
+{
+    if (std::none_of(m_games.begin(), m_games.end(), [&game](const auto& known) { return known.m_id == game; }))
+    {
+        return error("The game " + game + " is not in the library any more.");
+    }
+    if (game != m_selected) { select(game); }
+    m_alone = true;
+    play(false);
+}
+
+bool c_launcher::wants_window() const
+{
+    // Checking that a build is up to date is over before a window would be of use.
+    constexpr double brief = 1.5;
+    return !m_alone || !m_process.running() || (measured() && m_progress.elapsed(clock_now()) > brief);
+}
+
+void c_launcher::make_shortcut()
+{
+    const char* desktop = SDL_GetUserFolder(SDL_FOLDER_DESKTOP);
+    std::error_code ec;
+    if (!desktop || !fs::is_directory(text_path(desktop), ec)) { return error("No desktop folder found"); }
+    const auto game = m_root / "games" / text_path(m_selected);
+    desktop_shortcut::s_shortcut shortcut{m_tool.parent_path() / self_update::k_programs[1], m_root, m_selected, title(m_selected), {}};
+    for (const char* name : k_covers)
+    {
+        if (!shortcut.m_icon.empty() || !fs::is_regular_file(game / name, ec)) { continue; }
+        shortcut.m_icon = fs::absolute(game / name);
+#ifdef _WIN32
+        shortcut.m_icon = save_icon(game / name, game / "shortcut.ico") ? fs::absolute(game / "shortcut.ico") : fs::path();
+#endif
+    }
+    const auto path = desktop_shortcut::place(text_path(desktop), shortcut);
+    if (!desktop_shortcut::write(path, shortcut)) { return error("Could not write " + path_text(path)); }
+    report("Shortcut on the desktop: " + path_text(path.stem()), false);
 }
 
 void c_launcher::play_in_browser()
@@ -2535,6 +2608,7 @@ void c_launcher::draw_game_menu()
         if (ImGui::MenuItem("Rebuild all games")) { rebuild_all(); }
         if (ImGui::MenuItem("Improve game")) { start({"improve", m_selected}); }
         ImGui::Separator();
+        if (desktop_shortcut::k_available && ImGui::MenuItem("Desktop shortcut")) { make_shortcut(); }
         if (ImGui::MenuItem("Open game folder") && !open_path(m_root / "games" / text_path(m_selected)))
         {
             error(std::string("Could not open the folder: ") + SDL_GetError());
@@ -3275,12 +3349,14 @@ bool save_screenshot(SDL_Renderer* renderer, const char* path)
     return saved;
 }
 
-int run(SDL_Window* window, SDL_Renderer* renderer, const char* screenshot, bool updated)
+int run(SDL_Window* window, SDL_Renderer* renderer, const char* screenshot, bool updated, const char* game)
 {
     c_launcher launcher(window, renderer);
     if (updated) { launcher.updated(); }
-    if (!screenshot && !updated && launcher.looks_for_updates()) { launcher.look_for_update(false); }
-    SDL_ShowWindow(window);
+    if (game) { launcher.play_alone(game); }
+    if (!screenshot && !updated && !game && launcher.looks_for_updates()) { launcher.look_for_update(false); }
+    bool shown = launcher.wants_window();
+    if (shown) { SDL_ShowWindow(window); }
     // The interface settles over a few frames after each event, the longest being
     // the fade behind a dialog. It then stays as it is until the next one.
     constexpr int settle = 12;
@@ -3331,6 +3407,19 @@ int run(SDL_Window* window, SDL_Renderer* renderer, const char* screenshot, bool
             output_due = SDL_GetTicks() + k_output_interval;
             frames = std::max(frames, 2);
         }
+        // Hidden, it would wait for an event that may never come.
+        if (launcher.closed()) { return 0; }
+        if (launcher.wants_window() != shown)
+        {
+            shown = !shown;
+            shown ? SDL_ShowWindow(window) : SDL_HideWindow(window);
+            frames = settle;
+        }
+        if (!shown)
+        {
+            frames = 0;
+            continue;
+        }
         launcher.hold_pads();
         // One frame more after letting go, for the interface to see it
         const bool pad_now = launcher.pad_active();
@@ -3375,9 +3464,10 @@ int main(int argc, char** argv)
     const char* screenshot = argc == 3 && std::string_view(argv[1]) == "--screenshot" ? argv[2] : nullptr;
     // How a launcher that updated itself starts the new one
     const bool updated = argc == 2 && std::string_view(argv[1]) == "--updated";
-    if (argc > 1 && !screenshot && !updated)
+    const char* game = argc == 3 && std::string_view(argv[1]) == "--play" ? argv[2] : nullptr;
+    if (argc > 1 && !screenshot && !updated && !game)
     {
-        SDL_Log("Usage: ps2launcher [--screenshot FILE.bmp]");
+        SDL_Log("Usage: ps2launcher [--play GAME | --screenshot FILE.bmp]");
         return 2;
     }
     SDL_SetAppMetadata("PS2 Web Recomp", nullptr, "ps2-web-recomp-launcher");
@@ -3404,7 +3494,7 @@ int main(int argc, char** argv)
     int result = 1;
     try
     {
-        result = run(window, renderer, screenshot, updated);
+        result = run(window, renderer, screenshot, updated, game);
     }
     catch (const std::exception& ex)
     {
