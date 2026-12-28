@@ -8,6 +8,7 @@
 #include "profile.hpp"
 #endif
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -27,7 +28,8 @@ int usage() {
                  "usage: ps2run <elf> [--arg text]... [--frames n] [--run n] [--ntsc] [--misses file]\n"
                  "              [--disc image.iso] [--memcard card.ps2] [--pal | --ntsc] [--trace-syscalls] [--trace-io] [--trace-threads]\n"
                  "              [--trace-iop] [--trace-iop-hle] [--frames-dir dir] [--frame-every n]\n"
-                 "              [--press frame:button[+button][:frames]]... [--window] [--fullscreen] [--pause-unfocused] [--quick-load slot]\n"
+                 "              [--press frame:button[+button][:frames]]... [--window] [--fullscreen] [--pause-unfocused]\n"
+                 "              [--continue] [--quick-load slot] [--no-save-on-close]\n"
                  "              [--save-state frame:file] [--load-state file] [--widescreen] [--aspect 4:3|16:9|21:9|32:9] [--patches file]\n"
                  "with --load-state, the frames of --frames, --press, --axis and --save-state count on from the snapshot's\n");
     return 2;
@@ -75,7 +77,9 @@ int main(int argc, char **argv) {
     if (argc < 2) return usage();
     std::vector<std::string> args{argv[1]};
     [[maybe_unused]] bool window = false, fullscreen = false, pause_unfocused = false;
-    [[maybe_unused]] int quick_slot = 0;
+    // The save to start from, or none
+    [[maybe_unused]] int quick_slot = -1;
+    [[maybe_unused]] bool save_on_close = true;
     std::string load_path;
     std::uint64_t run_frames = 0;
     for (int i = 2; i < argc; ++i) {
@@ -121,6 +125,8 @@ int main(int argc, char **argv) {
         else if (a == "--window") window = true;
         else if (a == "--fullscreen") window = fullscreen = true;
         else if (a == "--pause-unfocused") pause_unfocused = true;
+        else if (a == "--continue") quick_slot = quick_saves::k_continue;
+        else if (a == "--no-save-on-close") save_on_close = false;
         else if (a == "--quick-load" && i + 1 < argc) {
             quick_slot = std::atoi(argv[++i]);
             if (quick_slot < 1 || quick_slot > quick_saves::k_slots) return usage();
@@ -140,11 +146,12 @@ int main(int argc, char **argv) {
 
 #ifdef PS2_WINDOW
     if (window) {
-        s_window_options options{fullscreen, pause_unfocused, player::find_game(ps2::g_options.disc_path, argv[1], ps2::g_options.patches), quick_slot, {}};
-        if (quick_slot) {
+        s_window_options options{fullscreen, pause_unfocused, player::find_game(ps2::g_options.disc_path, argv[1], ps2::g_options.patches), std::max(quick_slot, 0), {}, save_on_close, !load_path.empty()};
+        if (quick_slot >= 0) {
             // Without it the game starts from the beginning, and says why.
             options.m_message = options.m_game.m_folder.empty() ? "Quick saves need a game folder" : player::save_problem(options.m_game, quick_slot);
-            if (options.m_message.empty()) load_path = player::quick_save(options.m_game, quick_slot).string();
+            options.m_resumed = options.m_message.empty();
+            if (options.m_resumed) load_path = player::quick_save(options.m_game, quick_slot).string();
             else std::fprintf(stderr, "[window] %s\n", options.m_message.c_str());
         }
         if (!open_window(options)) return 1;

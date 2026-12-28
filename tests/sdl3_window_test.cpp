@@ -83,6 +83,13 @@ static bool check_game_folder(const fs::path& folder)
     {
         return false;
     }
+    // The save from closing is not one of the slots.
+    if (player::save_problem(game, quick_saves::k_continue).empty() || !write(player::unfinished_save(game), "closed") ||
+        !player::keep_save(game, quick_saves::k_continue) || !player::save_problem(game, quick_saves::k_continue).empty() ||
+        !fs::exists(folder / "quick-saves" / "continue.state") || quick_saves::latest(folder) == quick_saves::k_continue)
+    {
+        return false;
+    }
     if (!quick_saves::erase(folder, 2) || fs::exists(player::quick_save(game, 2)) || !fs::exists(player::quick_save(game))) { return false; }
     if (player::read_volume(game) != 100) { return false; }
     player::write_volume(game, 30);
@@ -258,7 +265,7 @@ int main()
         fs::remove_all(folder, ec);
         return 1;
     }
-    if (!open_window({false, false, {folder, "test", 0}, 0, {}})) { return 1; }
+    if (!open_window({false, false, {folder, "test", 0}, 0, {}, false, false})) { return 1; }
     const int result = run_window([&folder] {
         int count = 0;
         SDL_Window **windows = SDL_GetWindows(&count);

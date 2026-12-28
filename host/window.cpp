@@ -142,6 +142,16 @@ void choose_slot(int step) {
     show_message(player::slot_text(g_window_options.m_game, g_slot));
 }
 
+// Saves or loads between two frames, and says how it went. One at a time.
+std::atomic<bool> g_state_busy{false};
+std::atomic<bool> g_resumed{false};
+
+void take_save_picture() {
+    std::vector<std::uint32_t> pixels;
+    std::uint32_t width = 0, height = 0;
+    if (current_picture(pixels, width, height)) player::write_save_picture(g_window_options.m_game, pixels, width, height, ps2::g_options.display_aspect());
+}
+
 void quick_state(bool loading) {
     const player::s_game &game = g_window_options.m_game;
     if (game.m_folder.empty()) return show_message("Quick saves need a game folder");
@@ -149,25 +159,68 @@ void quick_state(bool loading) {
         if (const std::string problem = player::save_problem(game, g_slot); !problem.empty()) return show_message(problem);
     static std::string path;
     static int slot;
-    static std::atomic<bool> busy{false};
-    if (busy.exchange(true)) return;
+    if (g_closing || g_state_busy.exchange(true)) return;
     slot = g_slot;
     path = (loading ? player::quick_save(game, slot) : player::unfinished_save(game)).string();
-    if (std::vector<std::uint32_t> pixels; !loading) {
-        std::uint32_t width = 0, height = 0;
-        if (current_picture(pixels, width, height)) player::write_save_picture(game, pixels, width, height, ps2::g_options.display_aspect());
-    }
+    if (!loading) take_save_picture();
     const bool asked = ps2::request_state_operation(loading, path.c_str(), [](bool load, bool success) {
         if (!load) success = success && player::keep_save(g_window_options.m_game, slot);
         // the snapshot brings back the buttons that were held when it was taken
         if (load) g_reload_pads = true;
+        if (load && success) g_resumed = true;
         const std::string place = "slot " + std::to_string(slot);
         show_message(success ? (load ? "Loaded " : "Saved in ") + place : (load ? "Could not load " : "Could not save in ") + place);
-        busy = false;
+        g_state_busy = false;
     });
-    if (!asked) busy = false;
+    if (!asked) g_state_busy = false;
     // two frames after a load, as interlaced fields are shown in pairs
     else if (g_paused) g_steps = loading ? 2 : 1;
+}
+
+// A game that hangs never saves, and still has to close.
+constexpr Uint64 kCloseMs = 10000;
+Uint64 g_opened = 0, g_close_by = 0;
+bool g_close_saving = false;
+
+bool saves_on_close() {
+    const player::s_game &game = g_window_options.m_game;
+    if (!g_window_options.m_save_on_close || game.m_folder.empty() || ps2::frame_count() == 0) return false;
+    // A short look at the game from its start is no reason to lose the place to continue from.
+    constexpr Uint64 look = 30000;
+    std::error_code ec;
+    return g_resumed || SDL_GetTicks() - g_opened >= look || !std::filesystem::exists(player::quick_save(game, quick_saves::k_continue), ec);
+}
+
+void close_game(bool save) {
+    // Asked again, so it may not take any longer.
+    if (g_closing || !save || !saves_on_close()) {
+        g_closing = true;
+        ps2::halt("window closed");
+        return;
+    }
+    g_closing = true;
+    g_close_by = SDL_GetTicks() + kCloseMs;
+    show_message("Saving...", kCloseMs);
+}
+
+// Each time events are looked at while the game closes
+void continue_closing() {
+    if (!g_closing || ps2::halted()) return;
+    if (SDL_GetTicks() >= g_close_by) {
+        std::fprintf(stderr, "[window] The game did not save in time\n");
+        return ps2::halt("window closed");
+    }
+    // A quick save may still be under way.
+    if (g_close_saving || g_state_busy.exchange(true)) return;
+    static std::string path;
+    // Makes the folder for the picture too.
+    path = player::unfinished_save(g_window_options.m_game).string();
+    take_save_picture();
+    g_close_saving = ps2::request_state_operation(false, path.c_str(), [](bool, bool success) {
+        if (!success || !player::keep_save(g_window_options.m_game, quick_saves::k_continue)) std::fprintf(stderr, "[window] Could not save the game to continue it\n");
+        ps2::halt("window closed");
+    });
+    if (!g_close_saving) g_state_busy = false;
 }
 
 void set_volume(int volume, bool muted) {
@@ -369,10 +422,7 @@ void poll() {
     bool refresh_pads = false;
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
-        if (e.type == SDL_EVENT_QUIT) {
-            ps2::halt("window closed");
-            g_closing = true;
-        }
+        if (e.type == SDL_EVENT_QUIT) close_game(true);
         if (e.type == SDL_EVENT_KEY_DOWN) press_hotkey(e.key);
         if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST && g_window_options.m_pause_unfocused && !g_paused) {
             pause_game(true);
@@ -396,6 +446,7 @@ void poll() {
                     refresh_pads = true;
                 }
     }
+    continue_closing();
     if (refresh_pads) { fill_free_ports(); }
     const bool fast = SDL_GetKeyboardState(nullptr)[SDL_SCANCODE_TAB] && !controls::uses_key(g_controls, SDL_SCANCODE_TAB) &&
                       !(SDL_GetModState() & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI));
@@ -744,6 +795,8 @@ bool open_window(const s_window_options &options)
     std::vector<std::string> problems;
     g_controls = controls::for_game(options.m_game.m_folder, problems);
     for (const auto &problem : problems) std::fprintf(stderr, "[window] controls.txt: %s\n", problem.c_str());
+    g_resumed = options.m_resumed;
+    g_opened = SDL_GetTicks();
     g_slot = options.m_slot ? options.m_slot : quick_saves::latest(options.m_game.m_folder);
     if (!options.m_message.empty()) { show_message(options.m_message, 8000); }
     name_window();

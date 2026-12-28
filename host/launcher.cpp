@@ -388,6 +388,8 @@ private:
     void relocate(const std::string& game, const fs::path& parent);
     void finish_move();
     void play(bool fullscreen);
+    // Starts the game from a quick save, or from where it was closed.
+    void play_from(int slot);
     void play_in_browser();
     // The games that have a native build
     strings built_games() const;
@@ -485,7 +487,9 @@ private:
     // 0 is the card in use, the others are copies.
     std::size_t m_card = 0;
     // When each quick save was made, in words, or empty
-    std::array<std::string, quick_saves::k_slots> m_slots;
+    std::array<std::string, quick_saves::k_slots + 1> m_slots;
+    // There is a save from closing the selected game.
+    bool m_can_continue = false;
     int m_slot = 1;
     SDL_Texture* m_slot_picture = nullptr;
     fs::path m_export;
@@ -771,14 +775,16 @@ void c_launcher::select(const std::string& game)
     m_summary.clear();
     m_played.clear();
     m_new_code = 0;
+    m_can_continue = false;
     load_cover();
     if (game.empty()) { return; }
+    std::error_code ec;
+    m_can_continue = fs::is_regular_file(quick_saves::state(m_root / "games" / text_path(game), quick_saves::k_continue), ec);
     if (const auto played = play_time::read(m_root / "games" / text_path(game)); played.m_last)
     {
         m_played = duration_text(played.m_seconds) + " played    /    Last played " + day_text(played.m_last);
     }
     m_new_code = game_code::untranslated(m_root / "games" / text_path(game), m_root / "generated" / text_path(game)).value_or(0);
-    std::error_code ec;
     int recordings = 0;
     for (const auto& entry : fs::directory_iterator(m_root / "games" / text_path(game) / "vu1", ec))
     {
@@ -1525,8 +1531,8 @@ void c_launcher::show_saves()
     };
     m_card_time = card_files::problem(card).empty() ? written(card) : "";
     quick_saves::move_old(folder);
-    for (int slot = 1; slot <= quick_saves::k_slots; ++slot) { m_slots[static_cast<std::size_t>(slot - 1)] = written(quick_saves::state(folder, slot)); }
-    show_slot(quick_saves::latest(folder));
+    for (int slot = 0; slot <= quick_saves::k_slots; ++slot) { m_slots[static_cast<std::size_t>(slot)] = written(quick_saves::state(folder, slot)); }
+    show_slot(quick_saves::latest(folder, true));
     m_cards = card_files::copies(folder);
     m_card = 0;
 }
@@ -1701,6 +1707,14 @@ void c_launcher::play(bool fullscreen)
     strings args{"run", m_selected};
     if (fullscreen) { args.emplace_back("--fullscreen"); }
     start(args);
+}
+
+void c_launcher::play_from(int slot)
+{
+    if (m_selected.empty() || busy()) { return; }
+    remember(m_selected);
+    if (slot == quick_saves::k_continue) { return start({"run", m_selected, "--continue"}); }
+    start({"run", m_selected, "--quick-load", std::to_string(slot)});
 }
 
 void c_launcher::play_in_browser()
@@ -2248,6 +2262,7 @@ void c_launcher::draw_game_menu()
     {
         if (busy()) { ImGui::CloseCurrentPopup(); }
         if (ImGui::MenuItem("Play", "Enter")) { play(false); }
+        if (m_can_continue && ImGui::MenuItem("Continue")) { play_from(quick_saves::k_continue); }
         if (ImGui::MenuItem("Play fullscreen")) { play(true); }
         if (ImGui::MenuItem("Play in browser")) { play_in_browser(); }
         ImGui::Separator();
@@ -2347,18 +2362,24 @@ void c_launcher::draw_library()
         const auto origin = ImGui::GetWindowPos();
         open_game_menu({origin.x + px(272), origin.y + px(89)});
     }
-    if (button("Play", 272, 301, 118, 52, true, ready)) { play(false); }
+    if (button("Play", 272, 301, m_can_continue ? 84 : 118, 52, true, ready)) { play(false); }
     // The list is too far up for the interface to find it to the left.
     if (ImGui::IsItemFocused() && !m_occupied &&
         (ImGui::IsKeyPressed(ImGuiKey_LeftArrow, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft, false)))
     {
         m_focus = "##games";
     }
-    if (button("Fullscreen", 398, 301, 110, 52, false, ready)) { play(true); }
-    if (button("Patches", 516, 301, 100, 52, false, ready)) { show_patches(); }
-    if (button("Browser", 624, 301, 94, 52, false, ready)) { play_in_browser(); }
-    if (button("Rebuild", 726, 301, 92, 52, false, ready)) { start({"build", m_selected, "--native"}); }
-    if (button("Folder", 826, 301, 88, 52, false, ready) && !open_path(m_root / "games" / text_path(m_selected)))
+    // Continue only takes room when there is something to continue.
+    struct s_place { float m_x, m_w; };
+    const auto place = [this](float x, float w, float narrow_x, float narrow_w) { return m_can_continue ? s_place{narrow_x, narrow_w} : s_place{x, w}; };
+    if (m_can_continue && button("Continue", 364, 301, 100, 52, false, ready)) { play_from(quick_saves::k_continue); }
+    const auto full = place(398, 110, 472, 102), patch = place(516, 100, 582, 82), web = place(624, 94, 672, 82),
+        build = place(726, 92, 762, 82), folder = place(826, 88, 852, 62);
+    if (button("Fullscreen", full.m_x, 301, full.m_w, 52, false, ready)) { play(true); }
+    if (button("Patches", patch.m_x, 301, patch.m_w, 52, false, ready)) { show_patches(); }
+    if (button("Browser", web.m_x, 301, web.m_w, 52, false, ready)) { play_in_browser(); }
+    if (button("Rebuild", build.m_x, 301, build.m_w, 52, false, ready)) { start({"build", m_selected, "--native"}); }
+    if (button("Folder", folder.m_x, 301, folder.m_w, 52, false, ready) && !open_path(m_root / "games" / text_path(m_selected)))
     {
         error(std::string("Could not open the folder: ") + SDL_GetError());
     }
@@ -2571,11 +2592,11 @@ void c_launcher::draw_saves()
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
     ImGui::BeginChild("slots", {px(232), px(150)}, ImGuiChildFlags_NavFlattened);
     ImGui::BeginDisabled(busy());
-    for (int slot = 1; slot <= quick_saves::k_slots; ++slot)
+    for (int slot = 0; slot <= quick_saves::k_slots; ++slot)
     {
-        const auto& time = m_slots[static_cast<std::size_t>(slot - 1)];
+        const auto& time = m_slots[static_cast<std::size_t>(slot)];
         ImGui::PushID(slot);
-        if (row(std::to_string(slot) + "    " + (time.empty() ? "Empty" : time), slot == m_slot, px(30), 8, ImGuiSelectableFlags_SelectOnNav) && slot != m_slot)
+        if (row((slot == quick_saves::k_continue ? std::string("Closed") : std::to_string(slot) + "    ") + "    " + (time.empty() ? "Empty" : time), slot == m_slot, px(25), 8, ImGuiSelectableFlags_SelectOnNav) && slot != m_slot)
         {
             show_slot(slot);
         }
@@ -2594,18 +2615,18 @@ void c_launcher::draw_saves()
         const float x = left + 244 + (k_slot_width - w) / 2, y = 146 + (k_slot_height - h) / 2;
         ImGui::GetWindowDrawList()->AddImage(static_cast<ImTextureID>(reinterpret_cast<std::intptr_t>(m_slot_picture)), at(x, y), at(x + w, y + h));
     }
-    const bool saved = !m_slots[static_cast<std::size_t>(m_slot - 1)].empty();
+    const bool saved = !m_slots[static_cast<std::size_t>(m_slot)].empty();
     if (button("Play from here", left, 308, 150, 40, saved, !busy() && saved))
     {
-        remember(m_selected);
-        start({"run", m_selected, "--quick-load", std::to_string(m_slot)});
+        play_from(m_slot);
     }
     if (button("Delete...", left + 162, 308, 100, 40, false, !busy() && saved))
     {
-        m_dialog = s_dialog{"Quick save", "Delete the quick save in slot " + std::to_string(m_slot) + " of " + title(m_selected) + "?\n\nThis cannot be undone.", "Delete",
+        m_dialog = s_dialog{"Quick save", (m_slot == quick_saves::k_continue ? std::string("Delete the save from closing ") : "Delete the quick save in slot " + std::to_string(m_slot) + " of ") + title(m_selected) + "?\n\nThis cannot be undone.", "Delete",
             [this, folder, slot = m_slot]
             {
                 const bool gone = quick_saves::erase(folder, slot);
+                select(m_selected);
                 show_saves();
                 if (!gone) { return error("Could not delete the quick save"); }
                 report("Quick save deleted", false);

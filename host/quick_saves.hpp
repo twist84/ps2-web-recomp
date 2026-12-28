@@ -10,9 +10,11 @@ namespace quick_saves
 namespace fs = std::filesystem;
 
 inline constexpr int k_slots = 5;
+// Written when the game is closed, next to the slots that the player chooses
+inline constexpr int k_continue = 0;
 
 inline fs::path folder_of(const fs::path& game) { return game / "quick-saves"; }
-inline std::string slot_name(int slot) { return "slot-" + std::to_string(slot); }
+inline std::string slot_name(int slot) { return slot == k_continue ? "continue" : "slot-" + std::to_string(slot); }
 
 inline fs::path state(const fs::path& game, int slot) { return folder_of(game) / (slot_name(slot) + ".state"); }
 // SDL before 3.4 writes no PNG.
@@ -35,11 +37,11 @@ inline void move_old(const fs::path& game)
 }
 
 // The slot that was written last, or the first one
-inline int latest(const fs::path& game)
+inline int latest(const fs::path& game, bool with_continue = false)
 {
     int found = 1;
     fs::file_time_type newest = fs::file_time_type::min();
-    for (int slot = 1; slot <= k_slots; ++slot)
+    for (int slot = with_continue ? k_continue : 1; slot <= k_slots; ++slot)
     {
         std::error_code ec;
         const auto time = fs::last_write_time(state(game, slot), ec);

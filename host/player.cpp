@@ -159,13 +159,13 @@ std::string slot_text(const s_game& game, int slot)
 std::string save_problem(const s_game& game, int slot)
 {
     std::ifstream input(quick_save(game, slot), std::ios::binary);
-    if (!input) { return "Slot " + std::to_string(slot) + " is empty"; }
+    if (!input) { return slot == quick_saves::k_continue ? "Nothing to continue yet" : "Slot " + std::to_string(slot) + " is empty"; }
     const auto expected = save_tail(game);
     std::array<char, k_tail> tail{};
     input.seekg(-static_cast<std::streamoff>(tail.size()), std::ios::end);
     input.read(tail.data(), static_cast<std::streamsize>(tail.size()));
     if (!input || !std::equal(k_mark.begin(), k_mark.end(), tail.begin())) { return "The quick save is not usable"; }
-    return tail == expected ? "" : "Quick save has different patches";
+    return tail == expected ? "" : slot == quick_saves::k_continue ? "Started over, because the patches changed" : "Quick save has different patches";
 }
 
 int read_volume(const s_game& game)
