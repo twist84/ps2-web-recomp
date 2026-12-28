@@ -29,10 +29,10 @@ follow one another into a template. For every template it writes `T<n>.bin`
 | `weak <offset>` | a piece start, or where a word of some image points: code if it decodes as code |
 | `at <image> <address>` | a place it occupies |
 
-For MGS2 and MGS3, `scripts/mgs_templates.sh <name>` does it all: `mgs_stages`
+For MGS2 and MGS3, `ps2ctl templates build <name>` does it all: `mgs_stages`
 decrypts and inflates the stage images from the disc (the cipher is described
 at the top of `recomp/mgs_stages.cpp`; MGS2's stages load at 0x1EF600) and
-`eetemplates` builds `games/<name>/templates`. `port.sh` passes the folder to
+`eetemplates` builds `games/<name>/templates`. `ps2ctl port` passes the folder to
 the recompiler when it exists.
 
 ## Translating them

@@ -53,7 +53,8 @@ codegen fallthrough regressions also pass:
    hardware-section compatibility/defaults for upstream snapshot versions 2–6.
 4. Full **synthetic** runtime snapshot round-trip, version gate and zero-length
    serialization. Generated temporary files contain no game data and are removed.
-5. Synthetic GT3/GT4 CORE conversion, actual port-script selection, cached-core
+5. Synthetic GT3/GT4 CORE conversion, executable selection by the port script of
+   the time (now `ps2ctl port`, covered by `tests/workbench_test.py`), cached-core
    precedence, normal-executable fallback and a long directory listing.
 
 Tests added to unmodified upstream fail in the corresponding missing behaviors.
@@ -72,7 +73,8 @@ Arcade Single Race menus, track/car selection, countdown and driving through
 85 mph, and R1 switches from bumper to chase camera while driving. A version 7 race snapshot saved at frame 4,200 resumes successfully;
 frames 4,500 and 4,800 match the uninterrupted run byte-for-byte.
 
-A fresh `port.sh --native-only` run from the original disc detects `CORE.GT3`,
+A fresh native-only port (by the shell script that `ps2ctl port` replaced)
+from the original disc detects `CORE.GT3`,
 translates the executable, explores 3,600 frames with zero missing entry points,
 records/compiles 91 VU1 programs and produces the final native runner. That
 runner also loads the frame-4,200 race snapshot and advances 600 frames;
@@ -97,14 +99,14 @@ upstream. These checks do not establish complete game compatibility.
 ## Reproduce the synthetic tests
 
 No game, generated translation, SDL window or GPU setup is needed in a fresh
-clone. Tests default OFF and are native-only. Python 3 and Bash are needed for
-CORE/tooling tests; CMake registers that group when Python is available.
+clone. Tests default OFF and are native-only. Python 3 is needed for
+the CORE/tooling tests; CMake registers that group when Python is available.
 
 ```bash
 cmake -S . -B build/gt3-tests -G Ninja \
   -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release -DPS2_BUILD_TESTS=ON
 cmake --build build/gt3-tests --target \
-  sif_scratchpad_test kernel_exit_delete_thread_test gt3_initialization_test gt3_state_test
+  ps2ctl sif_scratchpad_test kernel_exit_delete_thread_test gt3_initialization_test gt3_state_test
 ctest --test-dir build/gt3-tests --output-on-failure
 ```
 
@@ -113,11 +115,11 @@ ctest --test-dir build/gt3-tests --output-on-failure
 Follow the repository's existing toolchain setup instructions, then:
 
 ```bash
-bash scripts/port.sh gt3 /path/to/your/gt3.iso --native-only
+build/workbench/ps2ctl port gt3 /path/to/your/gt3.iso --native-only
 build/native-gt3/ps2run games/gt3/core.elf --disc games/gt3/disc.iso --ntsc --window
 # Browser build (requires the documented Emscripten setup):
-bash scripts/port.sh gt3 /path/to/your/gt3.iso
-python3 scripts/serve.py build/web-gt3 games/gt3/disc.iso
+build/workbench/ps2ctl port gt3 /path/to/your/gt3.iso
+build/workbench/ps2ctl serve gt3
 ```
 
 For a repeatable native race/snapshot check after building, run the following

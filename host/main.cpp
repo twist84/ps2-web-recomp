@@ -163,8 +163,12 @@ int main(int argc, char **argv) {
             const int result = emulate();
             const std::size_t new_programs = program_count(ps2::g_options.vu_record_dir) - programs;
             if (g_new_entries || new_programs)
-                std::fprintf(stderr, "[learn] %zu entry points and %zu VU1 programs this build lacks were written to %s, port.sh translates them on its next run\n",
+                std::fprintf(stderr, "[learn] %zu entry points and %zu VU1 programs this build lacks were written to %s\n",
                              g_new_entries, new_programs, game.string().c_str());
+            if (g_new_entries)
+            {
+                std::fprintf(stderr, "[learn] ps2ctl improve %s translates the new entry points.\n", game.filename().string().c_str());
+            }
             return result;
         });
     }
