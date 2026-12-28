@@ -2304,6 +2304,10 @@ int port_game(int argc, char** argv, bool cached_only = false)
                 {
                     fs::copy_file(pnach_files.front(), work / "patch-source.pnach");
                 }
+                else if (!(std::ofstream(work / "patch-source.pnach", std::ios::binary) << ps2ctl::merge_pnach(pnach_files)))
+                {
+                    throw std::runtime_error("cannot save the PNACH files");
+                }
             }
             for (const auto* marker : {"patch-pending", "web-patch-pending"})
             {
@@ -2319,7 +2323,7 @@ int port_game(int argc, char** argv, bool cached_only = false)
                 fs::rename(work / "patches.txt", game / "patches.txt");
                 fs::rename(work / "patch-selection.txt", game / "patch-selection.txt");
                 fs::remove(game / "patch-source.pnach");
-                if (pnach_files.size() == 1) fs::rename(work / "patch-source.pnach", game / "patch-source.pnach");
+                fs::rename(work / "patch-source.pnach", game / "patch-source.pnach");
                 elf = game / "patched" / elf.filename();
             }
         }
@@ -2973,7 +2977,7 @@ int improve_game(const std::string& name)
         return 2;
     }
     if (import_unfinished(game)) return finish_import(name);
-    // Patches from more than one file cannot be made again from here.
+    // Older versions kept no copy when the patches came from more than one file.
     if (!fs::is_regular_file(game / "disc.iso") ||
         (fs::exists(game / "patches.txt") && !fs::is_regular_file(game / "patch-source.pnach")))
     {
@@ -3986,8 +3990,9 @@ int patches_command(int argc, char** argv)
             std::vector<std::string> args{"ps2ctl", "port", name, (game / "disc.iso").string(), "--native-only", "--no-explore"};
             if (command == "apply")
             {
-                args.insert(args.end(), {"--pnach", argv[4]});
-                for (int i = 5; i < argc; i += 2)
+                int i = 4;
+                for (; i < argc && !std::string_view(argv[i]).starts_with("--"); ++i) args.insert(args.end(), {"--pnach", argv[i]});
+                for (; i < argc; i += 2)
                 {
                     if (std::string_view(argv[i]) != "--section" || i + 1 >= argc)
                     {
@@ -4003,7 +4008,7 @@ int patches_command(int argc, char** argv)
         }
     }
     std::cerr << "Usage: ps2ctl patches <game> list [file.pnach]\n"
-                 "       ps2ctl patches <game> apply <file.pnach> [--section NAME]...\n"
+                 "       ps2ctl patches <game> apply <file.pnach>... [--section NAME]...\n"
                  "       ps2ctl patches <game> clear\n";
     return 2;
 }

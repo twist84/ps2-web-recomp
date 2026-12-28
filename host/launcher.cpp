@@ -95,7 +95,7 @@ constexpr std::array<std::array<e_control, 8>, 3> k_control_columns{{
      e_control::right_stick_up, e_control::right_stick_down, e_control::right_stick_left, e_control::right_stick_right}}};
 
 enum class e_page { library, add_game, settings, graphics, controls, patches, rename, saves, space, backups };
-enum class e_pick { disc, import_patch, patch, compiler, destination, cover, card, export_card, backup };
+enum class e_pick { disc, import_patch, patch, more_patches, compiler, destination, cover, card, export_card, backup };
 
 struct s_graphics
 {
@@ -123,16 +123,25 @@ struct s_picked
 // Sections of a PNACH file to choose from.
 struct s_sections
 {
-    // Writes outside any section, which can be applied on their own.
+    // Writes outside any section, which always apply.
     bool m_ungrouped = false;
     strings m_names;
-    int m_choice = -1;
+    // One for each name
+    std::vector<char> m_chosen;
 
-    int count() const { return static_cast<int>(m_names.size()) + (m_ungrouped ? 1 : 0); }
-    std::string label(int index) const
+    strings chosen() const
     {
-        if (m_ungrouped && index == 0) { return "Ungrouped writes only"; }
-        return m_names[static_cast<std::size_t>(index - (m_ungrouped ? 1 : 0))];
+        strings names;
+        for (std::size_t i = 0; i < m_names.size(); ++i) { if (m_chosen[i]) { names.push_back(m_names[i]); } }
+        return names;
+    }
+    std::string text() const
+    {
+        const auto names = chosen();
+        if (names.empty()) { return m_ungrouped ? "Only the lines outside sections" : m_names.empty() ? "" : "Choose one or more"; }
+        std::string text;
+        for (const auto& name : names) { text += (text.empty() ? "" : ", ") + name; }
+        return text;
     }
 };
 
@@ -357,7 +366,9 @@ private:
     void show_slot(int slot);
     // Asks before it replaces the game's memory card.
     void replace_card(const std::string& game, const fs::path& source, const std::string& name);
-    void load_sections(const std::string& path, s_sections& sections, const std::string& active = {});
+    void load_sections(const strings& paths, s_sections& sections, const strings& active = {});
+    void add_patch_file(const std::string& path);
+    strings patch_files() const;
     bool append_section(strings& args, const s_sections& sections, const char* option);
 
     fs::path graphics_path(const std::string& game) const { return m_root / "games" / text_path(game) / "launcher-graphics.txt"; }
@@ -420,6 +431,7 @@ private:
                float x, float y, float w, bool enabled = true);
     bool row(const std::string& text, bool chosen, float height, float indent, ImGuiSelectableFlags flags);
     void section_combo(const char* id, s_sections& sections, float x, float y, float w);
+    bool section_row(s_sections& sections, std::size_t index);
 
     void draw_header();
     void draw_library();
@@ -479,6 +491,8 @@ private:
     std::string m_import_patch;
     s_sections m_import_sections;
     std::string m_patch;
+    // Used along with it
+    strings m_more_patches;
     s_sections m_patch_sections;
     std::string m_active_patch;
     std::string m_llvm;
@@ -1148,11 +1162,12 @@ void c_launcher::dropped(const strings& paths)
         {
             show(e_page::add_game, nullptr);
             m_import_patch = chosen;
-            return load_sections(m_import_patch, m_import_sections);
+            return load_sections({m_import_patch}, m_import_sections);
         }
         show_patches();
         m_patch = chosen;
-        load_sections(m_patch, m_patch_sections);
+        m_more_patches.clear();
+        load_sections(patch_files(), m_patch_sections);
     }
     else if (any({".png", ".jpg", ".jpeg", ".bmp"}))
     {
@@ -1442,23 +1457,21 @@ void c_launcher::append_log(const std::string& text)
     if (m_following) { m_to_latest = true; }
 }
 
-void c_launcher::load_sections(const std::string& path, s_sections& sections, const std::string& active)
+void c_launcher::load_sections(const strings& paths, s_sections& sections, const strings& active)
 {
     sections = {};
-    if (path.empty()) { return; }
+    std::vector<fs::path> files;
+    for (const auto& path : paths) { if (!path.empty()) { files.push_back(text_path(path)); } }
+    if (files.empty()) { return; }
     try
     {
-        auto parsed = ps2ctl::read_pnach({text_path(path)}, {});
+        auto parsed = ps2ctl::read_pnach(files, {});
         sections.m_ungrouped = !parsed.m_patches.empty();
         sections.m_names = std::move(parsed.m_sections);
-        if (sections.m_ungrouped) { sections.m_choice = 0; }
-        for (int i = sections.m_ungrouped ? 1 : 0; i < sections.count(); ++i)
-        {
-            if (sections.label(i) == active) { sections.m_choice = i; }
-        }
-        if (sections.count() == 1) { sections.m_choice = 0; }
-        if (sections.count() == 0) { return error("No patches for the PS2's main processor in this file."); }
-        report(sections.m_choice < 0 ? "Select one patch section." : "Ready", false);
+        for (const auto& name : sections.m_names) { sections.m_chosen.push_back(std::find(active.begin(), active.end(), name) != active.end()); }
+        if (sections.m_names.size() == 1 && !sections.m_ungrouped) { sections.m_chosen[0] = true; }
+        if (sections.m_names.empty() && !sections.m_ungrouped) { return error("No patches for the PS2's main processor in this file."); }
+        report(!sections.m_ungrouped && sections.chosen().empty() ? "Choose one or more patch sections." : "Ready", false);
     }
     catch (const std::exception& ex)
     {
@@ -1466,17 +1479,45 @@ void c_launcher::load_sections(const std::string& path, s_sections& sections, co
     }
 }
 
+strings c_launcher::patch_files() const
+{
+    strings files{m_patch};
+    files.insert(files.end(), m_more_patches.begin(), m_more_patches.end());
+    return files;
+}
+
+void c_launcher::add_patch_file(const std::string& path)
+{
+    const auto chosen = m_patch_sections.chosen();
+    if (m_patch.empty())
+    {
+        m_patch = path;
+        return load_sections(patch_files(), m_patch_sections);
+    }
+    s_sections added;
+    load_sections({path}, added);
+    if (added.m_names.empty() && !added.m_ungrouped) { return; }
+    // Two sections with one name could not be told apart.
+    for (const auto& name : added.m_names)
+    {
+        if (std::find(m_patch_sections.m_names.begin(), m_patch_sections.m_names.end(), name) != m_patch_sections.m_names.end())
+        {
+            return error("There is already a section named " + name + ". Use Browse to replace the file.");
+        }
+    }
+    m_more_patches.push_back(path);
+    load_sections(patch_files(), m_patch_sections, chosen);
+}
+
 bool c_launcher::append_section(strings& args, const s_sections& sections, const char* option)
 {
-    if (sections.m_choice < 0)
+    const auto chosen = sections.chosen();
+    if (chosen.empty() && !sections.m_ungrouped)
     {
         error("Choose a supported PNACH section first.");
         return false;
     }
-    if (!sections.m_ungrouped || sections.m_choice > 0)
-    {
-        args.insert(args.end(), {option, sections.label(sections.m_choice)});
-    }
+    for (const auto& name : chosen) { args.insert(args.end(), {option, name}); }
     return true;
 }
 
@@ -1488,12 +1529,20 @@ void c_launcher::show_patches()
     std::error_code ec;
     m_patch = fs::is_regular_file(source, ec) ? path_text(source) : "";
     std::ifstream selection(game / "patch-selection.txt");
-    std::string aspect, section;
+    std::string aspect;
     std::getline(selection, aspect);
-    std::getline(selection, section);
+    strings active;
+    std::string names;
+    for (std::string section; std::getline(selection, section);)
+    {
+        if (section.empty()) { continue; }
+        names += (names.empty() ? "" : ", ") + section;
+        active.push_back(std::move(section));
+    }
     m_active_patch = fs::exists(game / "patch-pending", ec) ? "Rebuild incomplete" :
-        !fs::exists(game / "patches.txt", ec) ? "Off" : section.empty() ? "Custom writes" : section;
-    load_sections(m_patch, m_patch_sections, section);
+        !fs::exists(game / "patches.txt", ec) ? "Off" : names.empty() ? "Custom writes" : names;
+    m_more_patches.clear();
+    load_sections(patch_files(), m_patch_sections, active);
 }
 
 void c_launcher::show_space()
@@ -1607,6 +1656,7 @@ void c_launcher::pick(e_pick kind)
         break;
     case e_pick::import_patch:
     case e_pick::patch:
+    case e_pick::more_patches:
         SDL_ShowOpenFileDialog(dialog_closed, request, m_window, k_patches, 2, nullptr, false);
         break;
     case e_pick::compiler:
@@ -1659,11 +1709,15 @@ void c_launcher::picked(const s_picked& result)
         break;
     case e_pick::import_patch:
         m_import_patch = result.m_path;
-        load_sections(m_import_patch, m_import_sections);
+        load_sections({m_import_patch}, m_import_sections);
         break;
     case e_pick::patch:
         m_patch = result.m_path;
-        load_sections(m_patch, m_patch_sections);
+        m_more_patches.clear();
+        load_sections(patch_files(), m_patch_sections);
+        break;
+    case e_pick::more_patches:
+        add_patch_file(result.m_path);
         break;
     case e_pick::compiler:
         m_llvm = path_text(path.parent_path().parent_path());
@@ -1887,8 +1941,25 @@ void c_launcher::import_game(bool confirmed)
 void c_launcher::apply_patch(bool then_play)
 {
     if (m_patch.empty()) { return error("Choose a PNACH file first."); }
-    strings args{"patches", m_selected, "apply", m_patch};
+    strings args{"patches", m_selected, "apply"};
+    std::vector<fs::path> files;
+    for (const auto& file : patch_files())
+    {
+        args.push_back(file);
+        files.push_back(text_path(file));
+    }
     if (!append_section(args, m_patch_sections, "--section")) { return; }
+    try
+    {
+        if (const auto conflict = ps2ctl::section_conflict(ps2ctl::read_pnach(files, m_patch_sections.chosen())); !conflict.empty())
+        {
+            return explain("Patches", conflict);
+        }
+    }
+    catch (const std::exception& ex)
+    {
+        return explain("Patches", ex.what());
+    }
     if (then_play) { m_next = {{"run", m_selected}}; }
     start(args);
 }
@@ -2117,12 +2188,43 @@ bool c_launcher::combo(const char* id, int& choice, int count, const std::functi
     return changed;
 }
 
+// A name with a box to tick in front
+bool c_launcher::section_row(s_sections& sections, std::size_t index)
+{
+    const bool chosen = sections.m_chosen[index];
+    const auto at = ImGui::GetCursorScreenPos();
+    ImGui::PushID(static_cast<int>(index));
+    const bool pressed = row(sections.m_names[index], chosen, px(28), 34, ImGuiSelectableFlags_NoAutoClosePopups);
+    ImGui::PopID();
+    if (pressed) { sections.m_chosen[index] = !chosen; }
+    auto* draw = ImGui::GetWindowDrawList();
+    const ImVec2 from{std::floor(at.x + px(9)), std::floor(at.y + px(6))}, to{from.x + px(16), from.y + px(16)};
+    if (!chosen)
+    {
+        draw->AddRect(from, to, k_muted, 2);
+        return pressed;
+    }
+    draw->AddRectFilled(from, to, k_mint, 2);
+    const ImVec2 tick[] = {{from.x + px(3.5f), from.y + px(8)}, {from.x + px(7), from.y + px(11.5f)}, {from.x + px(12.5f), from.y + px(4.5f)}};
+    draw->AddPolyline(tick, 3, k_background, 0, px(2));
+    return pressed;
+}
+
 void c_launcher::section_combo(const char* id, s_sections& sections, float x, float y, float w)
 {
-    if (combo(id, sections.m_choice, sections.count(), [&sections](int i) { return sections.label(i); }, x, y, w, !busy()))
+    ImGui::SetCursorPos({px(x), px(y)});
+    ImGui::SetNextItemWidth(px(w));
+    ImGui::BeginDisabled(busy() || sections.m_names.empty());
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2{px(4), px(4)});
+    if (ImGui::BeginCombo(id, sections.text().c_str(), ImGuiComboFlags_HeightLarge))
     {
-        report("Ready", false);
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{px(8), 0});
+        for (std::size_t i = 0; i < sections.m_names.size(); ++i) { if (section_row(sections, i)) { report("Ready", false); } }
+        ImGui::PopStyleVar();
+        ImGui::EndCombo();
     }
+    ImGui::PopStyleVar();
+    ImGui::EndDisabled();
 }
 
 void c_launcher::draw_header()
@@ -2429,9 +2531,9 @@ void c_launcher::draw_add_game()
     if (button("Browse...", edge - 116, 187, 116, 40, false, !busy() && !m_picking)) { pick(e_pick::disc); }
     label("PNACH (optional)", 27, 246, 180, 30, k_normal, k_muted);
     input("##import patch", m_import_patch, 212, 246, edge - 340, !busy());
-    if (ImGui::IsItemDeactivatedAfterEdit()) { load_sections(m_import_patch, m_import_sections); }
+    if (ImGui::IsItemDeactivatedAfterEdit()) { load_sections({m_import_patch}, m_import_sections); }
     if (button("Browse...", edge - 116, 241, 116, 40, false, !busy() && !m_picking)) { pick(e_pick::import_patch); }
-    label("Section", 27, 300, 180, 30, k_normal, k_muted);
+    label("Sections", 27, 300, 180, 30, k_normal, k_muted);
     section_combo("##import section", m_import_sections, 212, 300, edge - 459);
     label("You can also drop the files on this window.", 27, 340, 500, 24, k_small, k_muted);
     if (button("Import and play", edge - 216, 300, 216, 50, true, !busy())) { import_game(false); }
@@ -2552,19 +2654,35 @@ void c_launcher::draw_patches()
 {
     const float edge = right();
     label("Patches    /    " + title(m_selected), 26, 78, edge - 26, 46, k_title, k_ink);
-    label("Active", 27, 137, 160, 28, k_normal, k_muted);
-    label(m_active_patch, 212, 137, edge - 212, 28, k_normal, k_mint);
-    label("PNACH file", 27, 183, 160, 30, k_normal, k_muted);
-    input("##patch", m_patch, 212, 183, edge - 340, !busy());
-    if (ImGui::IsItemDeactivatedAfterEdit()) { load_sections(m_patch, m_patch_sections); }
-    if (button("Browse...", edge - 116, 178, 116, 40, false, !busy() && !m_picking)) { pick(e_pick::patch); }
-    label("Section", 27, 235, 160, 30, k_normal, k_muted);
-    section_combo("##section", m_patch_sections, 212, 235, edge - 212);
-    label("Apply rebuilds the native game from the original executable. Start a fresh session after changing modes.",
-          27, 281, edge - 27, 28, k_small, k_muted);
-    if (button("Disable patches", 27, 327, 180, 46, false, !busy())) { start({"patches", m_selected, "clear"}); }
-    if (button("Apply", edge - 336, 327, 125, 46, false, !busy())) { apply_patch(false); }
-    if (button("Apply and play", edge - 199, 327, 199, 46, true, !busy())) { apply_patch(true); }
+    label("Active", 27, 124, 160, 28, k_normal, k_muted);
+    label(m_active_patch, 212, 124, edge - 212, 28, k_normal, k_mint);
+    label("PNACH file", 27, 162, 160, 30, k_normal, k_muted);
+    input("##patch", m_patch, 212, 162, edge - 456, !busy());
+    if (ImGui::IsItemDeactivatedAfterEdit())
+    {
+        m_more_patches.clear();
+        load_sections(patch_files(), m_patch_sections);
+    }
+    if (button("Browse...", edge - 232, 157, 112, 40, false, !busy() && !m_picking)) { pick(e_pick::patch); }
+    if (button("Add...", edge - 112, 157, 112, 40, false, !busy() && !m_picking)) { pick(e_pick::more_patches); }
+    label("Sections", 27, 206, 160, 28, k_normal, k_muted);
+    std::string more;
+    for (const auto& file : m_more_patches) { more += (more.empty() ? "and " : ", ") + path_text(text_path(file).filename()); }
+    label(more, 27, 234, 176, 28, k_small, k_muted);
+    ImGui::SetCursorPos({px(212), px(206)});
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
+    ImGui::BeginChild("sections", {px(edge - 212), px(112)}, ImGuiChildFlags_NavFlattened);
+    ImGui::BeginDisabled(busy());
+    for (std::size_t i = 0; i < m_patch_sections.m_names.size(); ++i) { section_row(m_patch_sections, i); }
+    ImGui::EndDisabled();
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+    if (m_patch_sections.m_names.empty() && m_patch_sections.m_ungrouped) { label("This file has no sections. All of it applies.", 220, 208, 500, 28, k_normal, k_muted); }
+    label(m_patch_sections.m_ungrouped && !m_patch_sections.m_names.empty() ? "The lines outside these sections apply as well. Applying rebuilds the game." :
+          "Applying rebuilds the native game from the original program. Start a fresh session then.", 27, 322, edge - 27, 22, k_small, k_muted);
+    if (button("Disable patches", 27, 348, 180, 46, false, !busy())) { start({"patches", m_selected, "clear"}); }
+    if (button("Apply", edge - 336, 348, 125, 46, false, !busy())) { apply_patch(false); }
+    if (button("Apply and play", edge - 199, 348, 199, 46, true, !busy())) { apply_patch(true); }
 }
 
 void c_launcher::draw_rename()

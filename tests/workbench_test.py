@@ -280,6 +280,19 @@ class PnachTests(Case):
         data = (self.tmp / 'out.elf').read_bytes()
         self.assertIn(words(0x24020005, 0x24020006, 0x03E00008), data)
 
+    def test_sections_from_several_files(self):
+        elf = self.write('boot.elf', BOOT)
+        one = self.write('one.pnach', '[Wide]\npatch=1,EE,00100004,word,24020006\npatch=1,EE,00100004,word,24020007\n')
+        two = self.write('two.pnach', 'patch=1,EE,00100000,word,24020005\n[Fast]\npatch=1,EE,00100008,word,24020008\n'
+                         '[Other]\npatch=1,EE,00100006,short,1\n')
+        apply = lambda *names, check=True: self.ctl('pnach', 'apply', elf, self.tmp / 'out.elf', self.tmp / 'list.txt',
+                                                    *(word for name in names for word in ('--section', name)), one, two, check=check)
+        apply('Wide', 'Fast')
+        self.assertIn(words(0x24020005, 0x24020007, 0x24020008), (self.tmp / 'out.elf').read_bytes())
+        clash = apply('Wide', 'Other', check=False)
+        self.assertNotEqual(clash.returncode, 0)
+        self.assertIn('[Wide] and [Other]', clash.stderr)
+
 
 @unittest.skipIf(os.name == 'nt', 'the stand-in tools are scripts')
 class PortTests(Case):
@@ -496,6 +509,24 @@ class PortTests(Case):
         result, calls = improve(check=False)
         self.assertEqual((result.returncode, calls), (2, []))
         self.assertEqual(self.ctl('improve', '../games/mygame', check=False, env=self.env).returncode, 2)
+
+    def test_patches_from_several_files(self):
+        self.port(self.disc())
+        one = self.write('one.pnach', b'patch=1,EE,00100000,word,00000001 // first\r\n[A]\r\npatch=1,EE,00100004,word,00000002\r\n')
+        two = self.write('two.pnach', b'patch=1,EE,00100008,word,00000003\n[B]\npatch=1,EE,0010000C,word,00000004\n[C]\npatch=1,EE,0010000C,word,5\n')
+        patches = lambda *args: self.ctl('patches', 'mygame', *args, env=self.env)
+        patches('apply', one, two, '--section', 'A', '--section', 'B')
+        self.assertEqual((self.game / 'patch-selection.txt').read_text(), '\nA\nB\n')
+        listed = (self.game / 'patches.txt').read_text()
+        self.assertEqual(len(listed.splitlines()), 4)
+        # The copy that is kept gives the same, without either file.
+        one.unlink()
+        two.unlink()
+        shown = patches('list').stdout
+        self.assertIn('2 ungrouped', shown)
+        self.assertEqual(re.findall(r'\[(.)\]', shown), ['A', 'B', 'C'])
+        self.ctl('improve', 'mygame', env=self.env)
+        self.assertEqual(sorted((self.game / 'patches.txt').read_text().splitlines()), sorted(listed.splitlines()))
 
     def test_space(self):
         self.port(self.disc())

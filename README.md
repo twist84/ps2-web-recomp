@@ -98,7 +98,7 @@ ps2ctl run mygame
 ps2ctl patches mygame clear
 ```
 
-`--section` can be repeated for compatible groups. A single selected source is saved locally as `games/mygame/patch-source.pnach`. `ps2ctl run` follows a supported `gsaspectratio` setting (4:3, 16:9, 21:9 or 32:9); browser builds use their own display controls. Rebuild the page after a change.
+`--section` can be repeated, and so can the file. Two sections that change the same place are refused. What was applied is kept as one file, `games/mygame/patch-source.pnach`. `ps2ctl run` follows a supported `gsaspectratio` setting (4:3, 16:9, 21:9 or 32:9); browser builds use their own display controls. Rebuild the page after a change.
 
 ### Other commands
 
@@ -175,7 +175,7 @@ For browser play, run **Set up native + browser** once. Setup reuses an installe
 
 You can make a desktop shortcut to the launcher. If a build started that way on Windows cannot find the Visual Studio tools, start the launcher from the developer prompt.
 
-**Patches** applies one named section of a PNACH file at a time plus its lines outside any section. **Apply and play** rebuilds the native game and starts a fresh session. **Disable patches** restores the unmodified game and keeps the PNACH copy for later use.
+**Patches** lists the sections of a PNACH file. Tick the ones you want, and they apply together with the lines outside any section. **Add** puts the sections of another file in the same list. **Apply and play** rebuilds the native game and starts a fresh session. **Disable patches** restores the unmodified game and keeps the PNACH copy for later use.
 
 ## Browsers
 

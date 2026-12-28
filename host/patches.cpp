@@ -267,6 +267,73 @@ std::uint32_t pnach_crc(const std::filesystem::path& path)
     return result;
 }
 
+// Gives each line with its number, as it is in the file.
+template <typename F>
+static void each_line(const std::filesystem::path& path, F&& take)
+{
+    const auto contents = read_file(path, k_max_pnach_size);
+    std::string text(contents.begin(), contents.end());
+    if (text.starts_with("\xef\xbb\xbf")) text.erase(0, 3);
+    std::size_t begin = 0;
+    std::size_t number = 0;
+    while (begin <= text.size())
+    {
+        const auto end = text.find_first_of("\r\n", begin);
+        take(std::string_view(text).substr(begin, end == std::string::npos ? end : end - begin), ++number);
+        if (end == std::string::npos) break;
+        begin = end + 1;
+        if (text[end] == '\r' && begin < text.size() && text[begin] == '\n') ++begin;
+    }
+}
+
+static std::string without_comment(std::string_view line) { return trim(line.substr(0, line.find("//"))); }
+
+static bool is_section(const std::string& line) { return line.size() >= 2 && line.front() == '[' && line.back() == ']'; }
+
+static std::string section_name(const std::string& line) { return trim(std::string_view(line).substr(1, line.size() - 2)); }
+
+std::string merge_pnach(const std::vector<std::filesystem::path>& files)
+{
+    std::string outside, inside;
+    for (const auto& path : files)
+    {
+        bool in_section = false;
+        each_line(path, [&](std::string_view raw, std::size_t)
+        {
+            const auto line = without_comment(raw);
+            if (is_section(line)) in_section = !section_name(line).empty();
+            if (is_section(line) && !in_section) return;
+            (in_section ? inside : outside).append(raw).push_back('\n');
+        });
+    }
+    if (outside.size() + inside.size() > k_max_pnach_size) throw std::runtime_error("the PNACH files are too large together");
+    return outside + inside;
+}
+
+std::string section_conflict(const s_patch_result& patches)
+{
+    struct s_write { std::uint8_t m_value; std::size_t m_section; };
+    std::map<std::uint32_t, s_write> writes;
+    for (const auto& patch : patches.m_patches)
+    {
+        // What a section changes of the lines outside is meant that way.
+        if (!patch.m_section) continue;
+        for (unsigned i = 0; i < patch.m_bytes; ++i)
+        {
+            const auto byte = static_cast<std::uint8_t>(patch.m_value >> (8 * i));
+            const auto [it, inserted] = writes.emplace(patch.m_address + i, s_write{byte, patch.m_section});
+            if (inserted || it->second.m_value == byte) continue;
+            if (it->second.m_section != patch.m_section)
+            {
+                return "[" + patches.m_sections[it->second.m_section - 1] + "] and [" + patches.m_sections[patch.m_section - 1] +
+                    "] change the same place in the game. Choose only one of them.";
+            }
+            it->second.m_value = byte;
+        }
+    }
+    return {};
+}
+
 s_patch_result read_pnach(const std::vector<std::filesystem::path>& files,
                           const std::vector<std::string>& selected_sections)
 {
@@ -275,27 +342,20 @@ s_patch_result read_pnach(const std::vector<std::filesystem::path>& files,
     std::set<std::string> found_sections;
     for (const auto& path : files)
     {
-        const auto contents = read_file(path, k_max_pnach_size);
-        std::string text(contents.begin(), contents.end());
-        if (text.starts_with("\xef\xbb\xbf")) text.erase(0, 3);
         std::string section;
-        std::size_t begin = 0;
-        std::size_t number = 0;
-        while (begin <= text.size())
+        std::size_t place_of_section = 0;
+        each_line(path, [&](std::string_view raw, std::size_t number)
         {
-            ++number;
-            const auto end = text.find_first_of("\r\n", begin);
-            std::string line = trim(std::string_view(text).substr(begin,
-                end == std::string::npos ? end : end - begin));
-            const auto comment = line.find("//");
-            if (comment != std::string::npos) line = trim(std::string_view(line).substr(0, comment));
-            if (line.size() >= 2 && line.front() == '[' && line.back() == ']')
+            const std::string line = without_comment(raw);
+            if (is_section(line))
             {
-                section = trim(std::string_view(line).substr(1, line.size() - 2));
+                section = section_name(line);
                 if (!section.empty() && std::find(result.m_sections.begin(), result.m_sections.end(), section) == result.m_sections.end())
                 {
                     result.m_sections.push_back(section);
                 }
+                place_of_section = section.empty() ? 0 : static_cast<std::size_t>(
+                    std::find(result.m_sections.begin(), result.m_sections.end(), section) - result.m_sections.begin()) + 1;
                 if (wanted.contains(section)) found_sections.insert(section);
             }
             else if (section.empty() || wanted.contains(section))
@@ -344,7 +404,7 @@ s_patch_result read_pnach(const std::vector<std::filesystem::path>& files,
                                 }
                                 const std::uint64_t mask = width == 8 ? UINT64_MAX : ((1ull << (width * 8)) - 1);
                                 result.m_patches.push_back({static_cast<std::uint8_t>(place), width,
-                                    address & 0x1fffffffu, value & mask});
+                                    address & 0x1fffffffu, value & mask, place_of_section});
                             }
                         }
                         catch (const std::exception&)
@@ -354,10 +414,7 @@ s_patch_result read_pnach(const std::vector<std::filesystem::path>& files,
                     }
                 }
             }
-            if (end == std::string::npos) break;
-            begin = end + 1;
-            if (text[end] == '\r' && begin < text.size() && text[begin] == '\n') ++begin;
-        }
+        });
     }
     result.m_selected_sections = found_sections.size();
     return result;
@@ -382,21 +439,8 @@ s_patch_result apply_patches(const std::filesystem::path& input_elf,
         for (const auto& skipped : parsed.m_skipped) std::cout << "Skipped " << skipped << '\n';
         throw std::runtime_error("no supported writes selected. Select a PNACH section first.");
     }
-    // Check byte overlaps, including differently sized writes, before opening either output.
-    if (parsed.m_selected_sections > 1)
-    {
-        std::map<std::uint32_t, std::uint8_t> writes;
-        for (const auto& patch : parsed.m_patches)
-        {
-            for (unsigned i = 0; i < patch.m_bytes; ++i)
-            {
-                const auto byte = static_cast<std::uint8_t>(patch.m_value >> (8 * i));
-                const auto [it, inserted] = writes.emplace(patch.m_address + i, byte);
-                if (!inserted && it->second != byte)
-                    throw std::runtime_error("conflicting PNACH writes. Select compatible sections.");
-            }
-        }
-    }
+    // Before either output is opened.
+    if (const auto conflict = section_conflict(parsed); !conflict.empty()) throw std::runtime_error(conflict);
     std::uint32_t phoff = 0;
     std::uint16_t phentsize = 0, phnum = 0;
     const auto segments = load_segments(elf, phoff, phentsize, phnum);
