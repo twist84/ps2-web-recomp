@@ -1,4 +1,5 @@
 #include "controls.hpp"
+#include "game_menu.hpp"
 #include "play_time.hpp"
 #include "quick_saves.hpp"
 #include "window.hpp"
@@ -197,6 +198,43 @@ static bool check_controls_input(SDL_Gamepad* pad, SDL_Joystick* joystick)
            controls::read(set, nullptr, pad).m_pressed == 0;
 }
 
+// Which buttons reach the game when Start and Select may be meant for the menu
+static bool check_menu_buttons()
+{
+    using enum controls::e_control;
+    using game_menu::bit;
+    const auto begin = bit(start), choose = bit(select), jump = bit(cross);
+    game_menu::c_buttons one;
+    // Other buttons are never late. Start is, for a moment.
+    if (one.filter(jump, 1000) != jump || one.filter(begin, 1016) || one.filter(begin, 1100) != begin || one.filter(0, 1116)) { return false; }
+    // A short press still arrives.
+    if (one.filter(begin, 2000) || one.filter(0, 2016) != begin || one.filter(0, 2060) != begin || one.filter(0, 2100) || one.opened()) { return false; }
+    // One after the other, and the rest of the press stays hidden.
+    if (one.filter(choose, 3000) || one.filter(game_menu::k_open, 3032) || !one.opened() || one.opened() || one.filter(begin, 3500) || one.filter(0, 3600)) { return false; }
+    // With more buttons it belongs to the game.
+    const auto restart = static_cast<std::uint16_t>(game_menu::k_open | bit(l1) | bit(r1));
+    if (one.filter(restart, 4000) != restart || one.opened()) { return false; }
+    one.filter(0, 4100);
+    one.filter(jump, 4200);
+    one.hide();
+    if (one.filter(jump, 4300) || one.filter(0, 4400) || one.filter(jump, 4500) != jump) { return false; }
+
+    // A held direction repeats after a while, and what is held at the start does nothing.
+    using game_menu::e_move;
+    game_menu::c_moves moves;
+    const auto rest = controls::read(controls::defaults(), nullptr, nullptr);
+    auto held = rest;
+    held.m_sticks[3] = 0xFF;
+    moves.reset(held);
+    if (moves.next(held, 5000) != e_move::none || moves.next(rest, 5010) != e_move::none || moves.next(held, 5020) != e_move::down ||
+        moves.next(held, 5400) != e_move::none || moves.next(held, 5420) != e_move::down || moves.next(held, 5440) != e_move::none)
+    {
+        return false;
+    }
+    held.m_pressed = jump;
+    return moves.next(held, 5450) == e_move::confirm && moves.next(held, 5460) == e_move::none;
+}
+
 static void press(SDL_Keycode key, SDL_Scancode place = SDL_SCANCODE_UNKNOWN)
 {
     SDL_Event event{};
@@ -233,6 +271,11 @@ static bool check_hotkeys(const fs::path& folder)
     if (read(folder / "volume.txt") != "20\n") { return false; }
     press(SDLK_P);
     if (frame_time([] { press(SDLK_P); }) < 190) { return false; }
+    // The menu holds the game.
+    press(SDLK_ESCAPE);
+    if (frame_time([] { press(SDLK_DOWN); press(SDLK_UP); press(SDLK_KP_ENTER); }) < 190) { return false; }
+    press(SDLK_ESCAPE);
+    if (frame_time([] { press(SDLK_ESCAPE); }) < 190) { return false; }
     // Closing the window must not wait for the game to go on.
     press(SDLK_P);
     const auto closed = frame_time([]
@@ -320,6 +363,26 @@ int main()
         if (!check_cross_button(pads, false))
         {
             std::fprintf(stderr, "Guest controller release failed\n");
+            return 1;
+        }
+        // The pad opens the menu, and the button that closes it does not reach the game.
+        const auto button = [joystick](SDL_GamepadButton which, bool down) { SDL_SetJoystickVirtualButton(joystick, which, down); };
+        button(SDL_GAMEPAD_BUTTON_START, true);
+        button(SDL_GAMEPAD_BUTTON_BACK, true);
+        const auto held = frame_time([&button]
+        {
+            button(SDL_GAMEPAD_BUTTON_START, false);
+            button(SDL_GAMEPAD_BUTTON_BACK, false);
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            button(SDL_GAMEPAD_BUTTON_EAST, true);
+        });
+        ps2::g_options.on_vblank();
+        const bool hidden = check_cross_button(pads, false);
+        button(SDL_GAMEPAD_BUTTON_EAST, false);
+        ps2::g_options.on_vblank();
+        if (!check_menu_buttons() || held < 290 || !hidden)
+        {
+            std::fprintf(stderr, "Menu check failed\n");
             return 1;
         }
         if (!check_controls_input(pad, joystick))

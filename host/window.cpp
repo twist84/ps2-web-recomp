@@ -1,6 +1,7 @@
 #include "window.hpp"
 
 #include "controls.hpp"
+#include "game_menu.hpp"
 #include "play_time.hpp"
 #include "quick_saves.hpp"
 
@@ -63,6 +64,7 @@ bool g_gpu_present = false;
 constexpr Uint64 kMessageMs = 2000;
 constexpr const char *kHelp =
     "F1    Show or hide this list\n"
+    "Esc   Menu, or Start and Select together\n"
     "F3    Performance in the title bar\n"
     "F5    Quick save\n"
     "F6 F7 Choose a quick save slot\n"
@@ -71,8 +73,7 @@ constexpr const char *kHelp =
     "F12   Screenshot\n"
     "P     Pause\n"
     "Tab   Fast-forward while held\n"
-    "- +   Volume\n"
-    "M     Mute";
+    "- + M Volume and mute";
 
 s_window_options g_window_options;
 controls::s_controls g_controls;
@@ -89,6 +90,14 @@ std::thread g_screenshot;
 std::atomic<int> g_steps{0};
 std::atomic<bool> g_paused{false}, g_fast{false}, g_closing{false}, g_restart_stats{false};
 
+// The menu over the game. Only the thread that handles events touches it.
+enum class e_item { resume, save, load, slot, volume, fullscreen, screenshot, save_and_quit, quit };
+bool g_menu = false, g_paused_before_menu = false;
+e_item g_item = e_item::resume;
+game_menu::c_buttons g_buttons[2];
+game_menu::c_moves g_moves[2];
+std::string menu_text();
+
 // From any thread.
 void show_message(const std::string &text, Uint64 ms = kMessageMs) {
     const std::lock_guard<std::mutex> lock(g_message_mutex);
@@ -99,11 +108,12 @@ void show_message(const std::string &text, Uint64 ms = kMessageMs) {
 // Brings the text on the picture up to date and tells whether it changed.
 bool refresh_overlay() {
     std::string text;
-    if (g_help) text = kHelp;
+    if (g_menu) text = menu_text();
+    else if (g_help) text = kHelp;
     else {
         const std::lock_guard<std::mutex> lock(g_message_mutex);
         if (SDL_GetTicks() < g_message_until) text = g_message;
-        if (const char *state = g_paused ? "Paused" : g_fast ? "Fast-forward" : nullptr) text += (text.empty() ? "" : "\n") + std::string(state);
+        if (const char *state = g_closing ? nullptr : g_paused ? "Paused" : g_fast ? "Fast-forward" : nullptr) text += (text.empty() ? "" : "\n") + std::string(state);
     }
     if (text == g_overlay_text) return false;
     g_overlay_text = text;
@@ -182,18 +192,20 @@ constexpr Uint64 kCloseMs = 10000;
 Uint64 g_opened = 0, g_close_by = 0;
 bool g_close_saving = false;
 
+bool can_save() { return !g_window_options.m_game.m_folder.empty() && ps2::frame_count() != 0; }
+
 bool saves_on_close() {
-    const player::s_game &game = g_window_options.m_game;
-    if (!g_window_options.m_save_on_close || game.m_folder.empty() || ps2::frame_count() == 0) return false;
+    if (!g_window_options.m_save_on_close || !can_save()) return false;
     // A short look at the game from its start is no reason to lose the place to continue from.
     constexpr Uint64 look = 30000;
     std::error_code ec;
-    return g_resumed || SDL_GetTicks() - g_opened >= look || !std::filesystem::exists(player::quick_save(game, quick_saves::k_continue), ec);
+    return g_resumed || SDL_GetTicks() - g_opened >= look || !std::filesystem::exists(player::quick_save(g_window_options.m_game, quick_saves::k_continue), ec);
 }
 
 void close_game(bool save) {
+    g_menu = false;
     // Asked again, so it may not take any longer.
-    if (g_closing || !save || !saves_on_close()) {
+    if (g_closing || !save) {
         g_closing = true;
         ps2::halt("window closed");
         return;
@@ -256,9 +268,124 @@ void name_window() {
     SDL_SetWindowTitle(g_window, name.empty() ? "PS2 Web Recomp" : (name + " - PS2 Web Recomp").c_str());
 }
 
+void toggle_fullscreen() {
+    if (!SDL_SetWindowFullscreen(g_window, !(SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN)))
+        std::fprintf(stderr, "SDL fullscreen: %s\n", SDL_GetError());
+}
+
+std::vector<e_item> menu_items() {
+    std::vector<e_item> items{e_item::resume};
+    const bool kept = !g_window_options.m_game.m_folder.empty();
+    if (kept) items.insert(items.end(), {e_item::save, e_item::load, e_item::slot});
+    if (g_audio) items.push_back(e_item::volume);
+    items.push_back(e_item::fullscreen);
+    if (kept) items.insert(items.end(), {e_item::screenshot, e_item::save_and_quit});
+    items.push_back(e_item::quit);
+    return items;
+}
+
+std::string item_text(e_item item) {
+    switch (item) {
+    case e_item::resume: return "Resume";
+    case e_item::save: return "Save";
+    case e_item::load: return "Load";
+    case e_item::slot: return player::slot_text(g_window_options.m_game, g_slot);
+    case e_item::volume: return g_muted ? "Volume: muted" : "Volume: " + std::to_string(g_volume) + "%";
+    case e_item::fullscreen: return SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN ? "Leave fullscreen" : "Fullscreen";
+    case e_item::screenshot: return "Screenshot";
+    case e_item::save_and_quit: return "Save and quit";
+    case e_item::quit: return "Quit without saving";
+    }
+    return {};
+}
+
+std::string menu_text() {
+    std::string text;
+    for (const e_item item : menu_items()) {
+        const bool here = item == g_item;
+        text += (text.empty() ? "" : "\n") + std::string(here ? "> " : "  ") + item_text(item);
+        if (here && (item == e_item::slot || item == e_item::volume)) text += "  < >";
+    }
+    return text;
+}
+
+controls::s_port read_port(int port) { return controls::read(g_controls, port == 0 ? SDL_GetKeyboardState(nullptr) : nullptr, g_pads[port]); }
+
+void open_menu() {
+    if (g_menu || g_closing) return;
+    g_menu = true;
+    g_item = e_item::resume;
+    g_paused_before_menu = g_paused && !g_unfocused_pause;
+    pause_game(true);
+    g_unfocused_pause = false;
+    for (int port = 0; port < 2; ++port) g_moves[port].reset(read_port(port));
+}
+
+void close_menu() {
+    if (!g_menu) return;
+    g_menu = false;
+    pause_game(g_paused_before_menu);
+    // The button that chose something is not meant for the game.
+    for (auto &buttons : g_buttons) buttons.hide();
+}
+
+void choose_item() {
+    switch (g_item) {
+    case e_item::resume: return close_menu();
+    case e_item::save: close_menu(); return quick_state(false);
+    case e_item::load: close_menu(); return quick_state(true);
+    case e_item::slot: return choose_slot(1);
+    case e_item::volume: return set_volume(g_volume, !g_muted);
+    case e_item::fullscreen: return toggle_fullscreen();
+    case e_item::screenshot: close_menu(); return take_screenshot();
+    case e_item::save_and_quit: return close_game(can_save());
+    case e_item::quit: return close_game(false);
+    }
+}
+
+void move_in_menu(game_menu::e_move move) {
+    if (!g_menu) return;
+    const auto items = menu_items();
+    const auto count = items.size();
+    const auto at = static_cast<std::size_t>(std::find(items.begin(), items.end(), g_item) - items.begin());
+    const int side = move == game_menu::e_move::left ? -1 : 1;
+    switch (move) {
+    case game_menu::e_move::none: return;
+    case game_menu::e_move::up: g_item = items[(at + count - 1) % count]; return;
+    case game_menu::e_move::down: g_item = items[(at + 1) % count]; return;
+    case game_menu::e_move::left:
+    case game_menu::e_move::right:
+        if (g_item == e_item::slot) choose_slot(side);
+        if (g_item == e_item::volume) change_volume(side * 10);
+        return;
+    case game_menu::e_move::confirm: return choose_item();
+    case game_menu::e_move::back: return close_menu();
+    }
+}
+
+// Keys that also drive the controller already move the menu that way.
+void press_menu_key(const SDL_KeyboardEvent &key) {
+    switch (key.key) {
+    case SDLK_UP: return move_in_menu(game_menu::e_move::up);
+    case SDLK_DOWN: return move_in_menu(game_menu::e_move::down);
+    case SDLK_LEFT: return move_in_menu(game_menu::e_move::left);
+    case SDLK_RIGHT: return move_in_menu(game_menu::e_move::right);
+    default: break;
+    }
+    if (key.repeat) return;
+    switch (key.key) {
+    case SDLK_RETURN:
+    case SDLK_KP_ENTER: return move_in_menu(game_menu::e_move::confirm);
+    case SDLK_ESCAPE: return move_in_menu(game_menu::e_move::back);
+    case SDLK_F11: return toggle_fullscreen();
+    default: break;
+    }
+}
+
 void press_hotkey(const SDL_KeyboardEvent &key) {
     if (key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) return;
     if (controls::uses_key(g_controls, key.scancode)) return;
+    if (g_menu) return press_menu_key(key);
     if (key.key == SDLK_MINUS || key.key == SDLK_KP_MINUS) return change_volume(-10);
     if (key.key == SDLK_EQUALS || key.key == SDLK_PLUS || key.key == SDLK_KP_PLUS) return change_volume(10);
     if (key.repeat) return;
@@ -274,10 +401,8 @@ void press_hotkey(const SDL_KeyboardEvent &key) {
     case SDLK_F6: choose_slot(-1); break;
     case SDLK_F7: choose_slot(1); break;
     case SDLK_F9: quick_state(true); break;
-    case SDLK_F11:
-        if (!SDL_SetWindowFullscreen(g_window, !(SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN)))
-            std::fprintf(stderr, "SDL fullscreen: %s\n", SDL_GetError());
-        break;
+    case SDLK_ESCAPE: open_menu(); break;
+    case SDLK_F11: toggle_fullscreen(); break;
     case SDLK_F12: take_screenshot(); break;
     case SDLK_P:
     case SDLK_PAUSE: pause_game(!g_paused); break;
@@ -387,7 +512,18 @@ void poll_port(int port) {
         plugged[port] = pad != nullptr;
         ps2::set_pad_connected(port, plugged[port]);
     }
-    const auto state = controls::read(g_controls, port == 0 ? SDL_GetKeyboardState(nullptr) : nullptr, pad);
+    auto state = read_port(port);
+    const Uint64 now = SDL_GetTicks();
+    state.m_pressed = g_buttons[port].filter(state.m_pressed, now);
+    if (g_buttons[port].opened()) {
+        if (g_menu) close_menu();
+        else open_menu();
+    }
+    if (g_menu) {
+        move_in_menu(g_moves[port].next(state, now));
+        // To the game, nothing is touched while the menu is open.
+        state = controls::read(g_controls, nullptr, nullptr);
+    }
     rumble(port);
     static std::optional<controls::s_port> last[2];
     if (port == 0 && g_reload_pads.exchange(false)) last[0] = last[1] = std::nullopt;
@@ -422,7 +558,7 @@ void poll() {
     bool refresh_pads = false;
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
-        if (e.type == SDL_EVENT_QUIT) close_game(true);
+        if (e.type == SDL_EVENT_QUIT) close_game(saves_on_close());
         if (e.type == SDL_EVENT_KEY_DOWN) press_hotkey(e.key);
         if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST && g_window_options.m_pause_unfocused && !g_paused) {
             pause_game(true);
