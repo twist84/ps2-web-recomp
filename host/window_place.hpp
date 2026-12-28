@@ -21,6 +21,8 @@ struct s_place
     bool m_fullscreen = false;
     // Width by height in percent. A window made for another shape only keeps its position.
     int m_aspect = 0;
+    // The counter in its corner is on.
+    bool m_fps = false;
 };
 
 inline std::filesystem::path file_of(const std::filesystem::path& game) { return game / "window.txt"; }
@@ -37,6 +39,7 @@ inline s_place read(const std::filesystem::path& game)
         words >> name;
         if (name == "maximized") { place.m_maximized = true; }
         if (name == "fullscreen") { place.m_fullscreen = true; }
+        if (name == "fps") { place.m_fps = true; }
         if (!(words >> a)) { continue; }
         if (name == "aspect") { place.m_aspect = a; }
         if (!(words >> b)) { continue; }
@@ -53,7 +56,7 @@ inline void write(const std::filesystem::path& game, const s_place& place)
     {
         output << "position " << place.m_window.x << ' ' << place.m_window.y << "\nsize " << place.m_window.w << ' ' << place.m_window.h << '\n';
     }
-    output << "aspect " << place.m_aspect << '\n' << (place.m_maximized ? "maximized\n" : "") << (place.m_fullscreen ? "fullscreen\n" : "");
+    output << "aspect " << place.m_aspect << '\n' << (place.m_maximized ? "maximized\n" : "") << (place.m_fullscreen ? "fullscreen\n" : "") << (place.m_fps ? "fps\n" : "");
 }
 
 // Moves a window that could not be reached on these screens, the main one first, to the middle of it.

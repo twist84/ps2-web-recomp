@@ -251,10 +251,10 @@ static bool check_window_place(const fs::path& folder)
     {
         return false;
     }
-    write(folder, {{-1200, 50, 800, 600}, true, false, 133});
+    write(folder, {{-1200, 50, 800, 600}, true, false, 133, true});
     const auto place = window_place::read(folder);
     const bool same = place.m_window.x == -1200 && place.m_window.y == 50 && place.m_window.w == 800 && place.m_window.h == 600;
-    if (!same || !place.m_maximized || place.m_fullscreen || place.m_aspect != 133) { return false; }
+    if (!same || !place.m_maximized || place.m_fullscreen || place.m_aspect != 133 || !place.m_fps) { return false; }
     ::write(file_of(folder), "size x 3\nsize -5 10\nnonsense\n");
     const bool ignored = window_place::read(folder).m_window.w == 0;
     fs::remove(file_of(folder));

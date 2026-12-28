@@ -201,8 +201,9 @@ These keys work while a native game runs, and F1 lists them on the screen:
 
 | Key | What it does |
 | --- | --- |
-| Esc, or Start and Select together | opens a menu with saves, volume, fullscreen, screenshot and quit |
+| Esc, or Start and Select together | opens a menu with saves, volume, fullscreen, FPS counter, screenshot and quit |
 | F1 | shows or hides the list of keys |
+| F2 | shows or hides the frames per second on the picture |
 | F3 | shows the frame rate and load in the title bar |
 | F5, F9 | quick save and quick load |
 | F6, F7 | choose the slot for both, and show when it was saved |
@@ -217,7 +218,7 @@ The menu works with any gamepad: the d-pad or left stick moves, cross or Start c
 
 When the gamepad you play with disconnects, the game waits until it is back. P goes on without it.
 
-The window opens where it was when the game was last closed, at the same size, maximized or fullscreen as well. That is kept per game in `games/mygame/window.txt`. A window whose monitor is gone opens in the middle of the main one. `--fullscreen` only counts for the time it is given.
+The window opens where it was when the game was last closed, at the same size, maximized or fullscreen as well. That is kept per game in `games/mygame/window.txt`, along with whether the FPS counter is on. A window whose monitor is gone opens in the middle of the main one. `--fullscreen` only counts for the time it is given.
 
 A game has five quick save slots, `slot-1.state` to `slot-5.state` in `games/mygame/quick-saves`, each with a small picture beside it. Saves from before that folder move into it by themselves. It starts with the slot that was saved last, and `--quick-load 2` starts from a slot. Closing the window saves the game as well, as `continue.state`, and `--continue` or **Continue** in the launcher goes on from there. A look of less than half a minute at the start of the game does not replace it. Close the window a second time to leave at once, or start with `--no-save-on-close`. Screenshots go to `games/mygame/screenshots`. A quick save only loads into the game with the executable and patches it was made with; after applying or disabling patches the runner refuses it. The memory card is not part of it, so loading does not undo a save made in the game. `--pause-unfocused` pauses while another window has the focus. Quick saves, screenshots and the kept volume need the game's folder, which the runner knows from `--disc`.
 

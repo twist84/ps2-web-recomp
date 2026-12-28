@@ -11,7 +11,7 @@ struct Blit {
     overlay_height: u32,
     overlay_scale: u32,
     unused: u32,
-    overlay: array<vec4<u32>, 280>,
+    overlay: array<vec4<u32>, 320>,
 }
 
 @group(0) @binding(0) var<storage, read> pixels: array<u32>;

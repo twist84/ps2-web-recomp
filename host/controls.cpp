@@ -292,7 +292,7 @@ bool is_player_key(SDL_Keycode key)
 {
     switch (key)
     {
-    case SDLK_F1: case SDLK_F3: case SDLK_F5: case SDLK_F6: case SDLK_F7: case SDLK_F9: case SDLK_F11: case SDLK_F12:
+    case SDLK_F1: case SDLK_F2: case SDLK_F3: case SDLK_F5: case SDLK_F6: case SDLK_F7: case SDLK_F9: case SDLK_F11: case SDLK_F12:
     case SDLK_P: case SDLK_PAUSE: case SDLK_TAB: case SDLK_M:
     case SDLK_ESCAPE: case SDLK_MINUS: case SDLK_KP_MINUS: case SDLK_EQUALS: case SDLK_PLUS: case SDLK_KP_PLUS:
         return true;

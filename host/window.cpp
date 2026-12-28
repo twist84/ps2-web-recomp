@@ -67,6 +67,7 @@ constexpr Uint64 kMessageMs = 2000;
 constexpr const char *kHelp =
     "F1    Show or hide this list\n"
     "Esc   Menu, or Start and Select together\n"
+    "F2    Frames per second\n"
     "F3    Performance in the title bar\n"
     "F5    Quick save\n"
     "F6 F7 Choose a quick save slot\n"
@@ -78,6 +79,9 @@ constexpr const char *kHelp =
     "- + M Volume and mute";
 
 s_window_options g_window_options;
+// The window outside of fullscreen, and what else comes back the next time
+window_place::s_place g_place;
+std::string g_fps_text;
 controls::s_controls g_controls;
 std::mutex g_message_mutex;
 std::string g_message;
@@ -100,7 +104,7 @@ bool g_pad_used[2] = {};
 bool g_pad_lost[2] = {};
 
 // The menu over the game. Only the thread that handles events touches it.
-enum class e_item { resume, save, load, slot, volume, fullscreen, screenshot, save_and_quit, quit };
+enum class e_item { resume, save, load, slot, volume, fullscreen, fps, screenshot, save_and_quit, quit };
 bool g_menu = false, g_paused_before_menu = false;
 e_item g_item = e_item::resume;
 game_menu::c_buttons g_buttons[2];
@@ -120,14 +124,45 @@ bool refresh_overlay() {
     if (g_menu) text = menu_text();
     else if (g_help) text = kHelp;
     else {
+        if (g_place.m_fps && !g_paused && !g_closing) text = g_fps_text;
         const std::lock_guard<std::mutex> lock(g_message_mutex);
-        if (SDL_GetTicks() < g_message_until) text = g_message;
+        if (SDL_GetTicks() < g_message_until) text += (text.empty() ? "" : "\n") + g_message;
         if (const char *state = g_closing ? nullptr : g_wait == e_wait::pad ? "Gamepad disconnected\nConnect it again, or press P to go on" : g_paused ? "Paused" : g_fast ? "Fast-forward" : nullptr) text += (text.empty() ? "" : "\n") + std::string(state);
     }
     if (text == g_overlay_text) return false;
     g_overlay_text = text;
     if (g_gpu_present) ps2::set_overlay(player::draw_overlay(text));
     return true;
+}
+
+// Counts the game's frames, not the pictures on the screen. Fast-forward skips most of those.
+void count_fps()
+{
+    static Uint64 start = 0;
+    static std::uint64_t first = 0;
+    if (!g_place.m_fps || g_paused)
+    {
+        start = 0;
+        return;
+    }
+    const Uint64 now = SDL_GetTicks();
+    const auto frames = ps2::frames_run();
+    // Loading a save goes back in time.
+    if (!start || frames < first)
+    {
+        start = now;
+        first = frames;
+    }
+    if (now - start < 1000) { return; }
+    g_fps_text = std::to_string(std::lround(static_cast<double>(frames - first) * 1000.0 / static_cast<double>(now - start))) + " fps";
+    start = now;
+    first = frames;
+}
+
+void toggle_fps()
+{
+    g_place.m_fps = !g_place.m_fps;
+    g_fps_text.clear();
 }
 
 void pause_game(bool paused) {
@@ -272,7 +307,6 @@ void take_screenshot() {
     });
 }
 
-window_place::s_place g_place;
 // Asked for on the command line, which says nothing about the next time.
 bool g_fullscreen_once = false;
 
@@ -373,6 +407,7 @@ std::vector<e_item> menu_items() {
     if (kept) items.insert(items.end(), {e_item::save, e_item::load, e_item::slot});
     if (g_audio) items.push_back(e_item::volume);
     items.push_back(e_item::fullscreen);
+    items.push_back(e_item::fps);
     if (kept) items.insert(items.end(), {e_item::screenshot, e_item::save_and_quit});
     items.push_back(e_item::quit);
     return items;
@@ -386,6 +421,7 @@ std::string item_text(e_item item) {
     case e_item::slot: return player::slot_text(g_window_options.m_game, g_slot);
     case e_item::volume: return g_muted ? "Volume: muted" : "Volume: " + std::to_string(g_volume) + "%";
     case e_item::fullscreen: return SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN ? "Leave fullscreen" : "Fullscreen";
+    case e_item::fps: return g_place.m_fps ? "FPS counter: on" : "FPS counter: off";
     case e_item::screenshot: return "Screenshot";
     case e_item::save_and_quit: return "Save and quit";
     case e_item::quit: return "Quit without saving";
@@ -431,6 +467,7 @@ void choose_item() {
     case e_item::slot: return choose_slot(1);
     case e_item::volume: return set_volume(g_volume, !g_muted);
     case e_item::fullscreen: return toggle_fullscreen();
+    case e_item::fps: return toggle_fps();
     case e_item::screenshot: close_menu(); return take_screenshot();
     case e_item::save_and_quit: return close_game(can_save());
     case e_item::quit: return close_game(false);
@@ -485,6 +522,10 @@ void press_hotkey(const SDL_KeyboardEvent &key) {
     if (key.repeat) return;
     switch (key.key) {
     case SDLK_F1: g_help = !g_help; break;
+    case SDLK_F2:
+        toggle_fps();
+        if (!g_place.m_fps) show_message("FPS counter off");
+        break;
     case SDLK_F3:
         g_stats = !g_stats;
         g_restart_stats = true;
@@ -686,6 +727,7 @@ void count_play_time(bool ending)
 void poll() {
     count_play_time(false);
     note_place(false);
+    count_fps();
     bool refresh_pads = false, pad_left = false;
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
