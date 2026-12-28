@@ -11,6 +11,9 @@
 
 #ifdef _WIN32
 #include <iterator>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <winioctl.h>
 #endif

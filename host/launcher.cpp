@@ -2668,9 +2668,9 @@ void c_launcher::draw_space()
     {
         label(m_space->m_leftovers.empty() ? "No game left any." : disk_space::bytes_text(m_space->m_leftover_bytes) + " of games that are gone", x + 1, 270, 180, 24, k_small, k_muted);
         std::error_code ec;
-        const auto free = fs::space(m_root, ec).available;
+        const auto unused = fs::space(m_root, ec).available;
         label("Tools for all games " + disk_space::bytes_text(m_space->m_tools) + "    /    Backups " + (m_space->m_backups ? disk_space::bytes_text(m_space->m_backups) : "none") +
-              (ec ? std::string() : "    /    Free on this disk " + disk_space::bytes_text(free)), 27, 362, edge - 27, 24, k_small, k_muted);
+              (ec ? std::string() : "    /    Free on this disk " + disk_space::bytes_text(unused)), 27, 362, edge - 27, 24, k_small, k_muted);
     }
 }
 
