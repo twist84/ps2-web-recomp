@@ -38,6 +38,10 @@ bool write_unfinished(const s_game& game, const std::vector<std::uint8_t>& state
 void write_save_picture(const s_game& game, std::vector<std::uint32_t>& pixels, std::uint32_t width, std::uint32_t height, float aspect);
 // Marks the state written to unfinished_save() with the game's build and puts it and its picture in the slot.
 bool keep_save(const s_game& game, int slot = 1);
+// The same, but what was in the slot goes to quick_saves::k_undo. replaced tells whether there was something.
+bool replace_save(const s_game& game, int slot, bool& replaced);
+// Removes what can be undone and what a crash left unfinished.
+void forget_undo(const s_game& game);
 // Why the quick save cannot be loaded, empty when it can.
 std::string save_problem(const s_game& game, int slot = 1);
 // "Slot 2: 28 Dec 2026, 10:30"

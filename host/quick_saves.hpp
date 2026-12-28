@@ -13,8 +13,11 @@ inline constexpr int k_slots = 5;
 // Written when the game is closed and every few minutes while it runs, next to the slots that the player chooses
 inline constexpr int k_continue = 0;
 
+// What the last save or load replaced, only while the game runs
+inline constexpr int k_undo = -1;
+
 inline fs::path folder_of(const fs::path& game) { return game / "quick-saves"; }
-inline std::string slot_name(int slot) { return slot == k_continue ? "continue" : "slot-" + std::to_string(slot); }
+inline std::string slot_name(int slot) { return slot == k_continue ? "continue" : slot == k_undo ? "undo" : "slot-" + std::to_string(slot); }
 
 inline fs::path state(const fs::path& game, int slot) { return folder_of(game) / (slot_name(slot) + ".state"); }
 // SDL before 3.4 writes no PNG.
@@ -50,6 +53,31 @@ inline int latest(const fs::path& game, bool with_continue = false)
         found = slot;
     }
     return found;
+}
+
+// Exchanges two saves with their pictures, where the second may be missing. Gives false if nothing changed.
+inline bool exchange(const fs::path& game, int first, int second)
+{
+    const auto aside = folder_of(game) / "exchange.tmp";
+    const auto turn = [&aside](const fs::path& a, const fs::path& b)
+    {
+        std::error_code ec;
+        const bool have_a = fs::exists(a, ec), have_b = fs::exists(b, ec);
+        if (have_a) { fs::rename(a, aside, ec); }
+        if (ec) { return false; }
+        if (have_b) { fs::rename(b, a, ec); }
+        if (ec)
+        {
+            if (have_a) { fs::rename(aside, a, ec); }
+            return false;
+        }
+        if (have_a) { fs::rename(aside, b, ec); }
+        return true;
+    };
+    std::error_code ec;
+    if (!fs::exists(state(game, first), ec) || !turn(state(game, first), state(game, second))) { return false; }
+    for (const bool png : {true, false}) { turn(picture(game, first, png), picture(game, second, png)); }
+    return true;
 }
 
 // Gives whether nothing is left of it.

@@ -91,6 +91,22 @@ static bool check_game_folder(const fs::path& folder)
     {
         return false;
     }
+    // What a save replaces can be brought back, and the save itself after that. An empty slot replaces nothing.
+    bool replaced = true;
+    const auto undo = player::quick_save(game, quick_saves::k_undo);
+    if (!write(player::unfinished_save(game), "older") || !player::replace_save(game, 4, replaced) || replaced || fs::exists(undo)) { return false; }
+    player::write_save_picture(game, view, 640, 448, 4.0f / 3.0f);
+    const auto pictures = [&folder](int slot) { return fs::exists(quick_saves::picture(folder, slot)) + fs::exists(quick_saves::picture(folder, slot, false)); };
+    if (!write(player::unfinished_save(game), "newer") || !player::replace_save(game, 4, replaced) || !replaced ||
+        !read(player::quick_save(game, 4)).starts_with("newer") || !read(undo).starts_with("older") || pictures(4) != 1 || pictures(quick_saves::k_undo) != 0 ||
+        !quick_saves::exchange(folder, quick_saves::k_undo, 4) || !read(player::quick_save(game, 4)).starts_with("older") ||
+        !read(undo).starts_with("newer") || pictures(4) != 0 || pictures(quick_saves::k_undo) != 1 || !player::save_problem(game, 4).empty())
+    {
+        return false;
+    }
+    write(player::unfinished_save(game), "left by a crash");
+    player::forget_undo(game);
+    if (fs::exists(undo) || fs::exists(player::unfinished_save(game)) || quick_saves::exchange(folder, quick_saves::k_undo, 4) || !quick_saves::erase(folder, 4)) { return false; }
     // The save from closing is not one of the slots.
     if (player::save_problem(game, quick_saves::k_continue).empty() || !write(player::unfinished_save(game), "closed") ||
         !player::keep_save(game, quick_saves::k_continue) || !player::save_problem(game, quick_saves::k_continue).empty() ||

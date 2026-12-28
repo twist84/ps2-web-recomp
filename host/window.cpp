@@ -104,7 +104,7 @@ bool g_pad_used[2] = {};
 bool g_pad_lost[2] = {};
 
 // The menu over the game. Only the thread that handles events touches it.
-enum class e_item { resume, save, load, slot, volume, fullscreen, fps, screenshot, save_and_quit, quit };
+enum class e_item { resume, save, load, slot, undo, volume, fullscreen, fps, screenshot, save_and_quit, quit };
 bool g_menu = false, g_paused_before_menu = false;
 e_item g_item = e_item::resume;
 game_menu::c_buttons g_buttons[2];
@@ -207,37 +207,109 @@ void take_save_picture() {
 }
 
 // Asked for while the game was saving by itself, and done right after that
-enum class e_state { none, save, load };
+enum class e_state : std::uint8_t { none, save, load, undo };
 e_state g_asked = e_state::none;
 std::atomic<bool> g_autosaving{false};
 
-void quick_state(bool loading) {
+// The last save or load. Undoing it twice brings it back.
+// Four bytes, which every processor can read and write at once
+struct alignas(4) s_undo {
+    e_state m_what = e_state::none;
+    std::uint8_t m_slot = 0;
+    bool m_undone = false;
+};
+std::atomic<s_undo> g_undo{s_undo{}};
+
+bool begin_state(e_state what) {
+    if (g_closing) return false;
+    if (!g_state_busy.exchange(true)) return true;
+    if (g_autosaving) g_asked = what;
+    return false;
+}
+
+void save_game() {
     const player::s_game &game = g_window_options.m_game;
     if (game.m_folder.empty()) return show_message("Quick saves need a game folder");
-    if (loading)
-        if (const std::string problem = player::save_problem(game, g_slot); !problem.empty()) return show_message(problem);
     static std::string path;
     static int slot;
-    if (g_closing) return;
-    if (g_state_busy.exchange(true)) {
-        if (g_autosaving) g_asked = loading ? e_state::load : e_state::save;
-        return;
-    }
+    if (!begin_state(e_state::save)) return;
     slot = g_slot;
-    path = (loading ? player::quick_save(game, slot) : player::unfinished_save(game)).string();
-    if (!loading) take_save_picture();
-    const bool asked = ps2::request_state_operation(loading, path.c_str(), [](bool load, bool success) {
-        if (!load) success = success && player::keep_save(g_window_options.m_game, slot);
-        // the snapshot brings back the buttons that were held when it was taken
-        if (load) g_reload_pads = true;
-        if (load && success) g_resumed = true;
-        const std::string place = "slot " + std::to_string(slot);
-        show_message(success ? (load ? "Loaded " : "Saved in ") + place : (load ? "Could not load " : "Could not save in ") + place);
+    path = player::unfinished_save(game).string();
+    take_save_picture();
+    const bool asked = ps2::request_state_operation(false, path.c_str(), [](bool, bool success) {
+        bool replaced = false;
+        success = success && player::replace_save(g_window_options.m_game, slot, replaced);
+        if (success && replaced) g_undo = {e_state::save, static_cast<std::uint8_t>(slot), false};
+        show_message((success ? "Saved in slot " : "Could not save in slot ") + std::to_string(slot));
         g_state_busy = false;
     });
     if (!asked) g_state_busy = false;
-    // two frames after a load, as interlaced fields are shown in pairs
-    else if (g_paused) g_steps = loading ? 2 : 1;
+    else if (g_paused) g_steps = 1;
+}
+
+// Loads a slot, or goes back to before the last load.
+void load_game(bool undo) {
+    const player::s_game &game = g_window_options.m_game;
+    if (game.m_folder.empty()) return show_message("Quick saves need a game folder");
+    if (const std::string problem = player::save_problem(game, undo ? quick_saves::k_undo : g_slot); !problem.empty()) return show_message(undo ? "Nothing to undo" : problem);
+    static std::string here, path, done;
+    static s_undo next;
+    static bool kept;
+    if (!begin_state(undo ? e_state::undo : e_state::load)) return;
+    next = undo ? g_undo.load() : s_undo{e_state::load, static_cast<std::uint8_t>(g_slot), true};
+    next.m_undone = !next.m_undone;
+    done = !undo ? "Loaded slot " + std::to_string(g_slot) : next.m_undone ? "Load undone" : "Loaded again";
+    // Where the game is now can be gone back to.
+    here = player::unfinished_save(game).string();
+    path = player::quick_save(game, undo ? quick_saves::k_undo : g_slot).string();
+    take_save_picture();
+    const bool asked = ps2::request_state_operation(false, here.c_str(), [](bool, bool saved) {
+        kept = saved;
+        ps2::request_state_operation(true, path.c_str(), [](bool, bool success) {
+            // the snapshot brings back the buttons that were held when it was taken
+            g_reload_pads = true;
+            if (success) {
+                g_resumed = true;
+                if (kept && player::keep_save(g_window_options.m_game, quick_saves::k_undo)) g_undo = next;
+            }
+            // two frames after a load, as interlaced fields are shown in pairs
+            if (g_paused) g_steps = 2;
+            show_message(success ? done : "Could not load");
+            g_state_busy = false;
+        });
+        if (g_paused) g_steps = 1;
+    });
+    if (!asked) g_state_busy = false;
+    else if (g_paused) g_steps = 1;
+}
+
+void undo_state() {
+    if (g_undo.load().m_what == e_state::load) return load_game(true);
+    if (g_undo.load().m_what != e_state::save) return show_message("Nothing to undo");
+    if (!begin_state(e_state::undo)) return;
+    s_undo undo = g_undo;
+    const std::string save = "Save in slot " + std::to_string(undo.m_slot);
+    if (quick_saves::exchange(g_window_options.m_game.m_folder, quick_saves::k_undo, undo.m_slot)) {
+        undo.m_undone = !undo.m_undone;
+        g_undo = undo;
+        show_message(save + (undo.m_undone ? " undone" : " is back"));
+    }
+    else show_message("Could not undo the save");
+    g_state_busy = false;
+}
+
+std::string undo_text() {
+    const s_undo undo = g_undo;
+    return (undo.m_undone ? "Redo " : "Undo ") + (undo.m_what == e_state::load ? std::string("load") : "save in slot " + std::to_string(undo.m_slot));
+}
+
+void change_state(e_state what) {
+    switch (what) {
+    case e_state::none: return;
+    case e_state::save: return save_game();
+    case e_state::load: return load_game(false);
+    case e_state::undo: return undo_state();
+    }
 }
 
 bool can_save() { return !g_window_options.m_game.m_folder.empty() && ps2::frame_count() != 0; }
@@ -252,7 +324,7 @@ void autosave() {
     static Uint64 last = 0, played = 0;
     const Uint64 now = SDL_GetTicks(), passed = now - last;
     last = now;
-    if (g_asked != e_state::none && !g_state_busy) quick_state(std::exchange(g_asked, e_state::none) == e_state::load);
+    if (!g_state_busy) change_state(std::exchange(g_asked, e_state::none));
     if (g_paused || g_closing || !g_window_options.m_save_on_close) return;
     // Not the time that the computer slept
     played += std::min<Uint64>(passed, 1000);
@@ -446,6 +518,7 @@ std::vector<e_item> menu_items() {
     std::vector<e_item> items{e_item::resume};
     const bool kept = !g_window_options.m_game.m_folder.empty();
     if (kept) items.insert(items.end(), {e_item::save, e_item::load, e_item::slot});
+    if (g_undo.load().m_what != e_state::none) items.push_back(e_item::undo);
     if (g_audio) items.push_back(e_item::volume);
     items.push_back(e_item::fullscreen);
     items.push_back(e_item::fps);
@@ -460,6 +533,7 @@ std::string item_text(e_item item) {
     case e_item::save: return "Save";
     case e_item::load: return "Load";
     case e_item::slot: return player::slot_text(g_window_options.m_game, g_slot);
+    case e_item::undo: return undo_text();
     case e_item::volume: return g_muted ? "Volume: muted" : "Volume: " + std::to_string(g_volume) + "%";
     case e_item::fullscreen: return SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN ? "Leave fullscreen" : "Fullscreen";
     case e_item::fps: return g_place.m_fps ? "FPS counter: on" : "FPS counter: off";
@@ -503,9 +577,10 @@ void close_menu() {
 void choose_item() {
     switch (g_item) {
     case e_item::resume: return close_menu();
-    case e_item::save: close_menu(); return quick_state(false);
-    case e_item::load: close_menu(); return quick_state(true);
+    case e_item::save: close_menu(); return save_game();
+    case e_item::load: close_menu(); return load_game(false);
     case e_item::slot: return choose_slot(1);
+    case e_item::undo: close_menu(); return undo_state();
     case e_item::volume: return set_volume(g_volume, !g_muted);
     case e_item::fullscreen: return toggle_fullscreen();
     case e_item::fps: return toggle_fps();
@@ -573,10 +648,10 @@ void press_hotkey(const SDL_KeyboardEvent &key) {
         if (!g_stats) name_window();
         show_message(g_stats ? "Performance in the title bar" : "Performance off");
         break;
-    case SDLK_F5: quick_state(false); break;
+    case SDLK_F5: save_game(); break;
     case SDLK_F6: choose_slot(-1); break;
     case SDLK_F7: choose_slot(1); break;
-    case SDLK_F9: quick_state(true); break;
+    case SDLK_F9: load_game(false); break;
     case SDLK_ESCAPE: open_menu(); break;
     case SDLK_F11: toggle_fullscreen(); break;
     case SDLK_F12: take_screenshot(); break;
@@ -1079,6 +1154,7 @@ void close_window()
     ps2::set_audio_sink({});
     if (g_screenshot.joinable()) { g_screenshot.join(); }
     if (g_autosave.joinable()) { g_autosave.join(); }
+    player::forget_undo(g_window_options.m_game);
     if (g_audio) { SDL_DestroyAudioStream(g_audio); }
     g_audio = nullptr;
     g_audio_stalled = false;
@@ -1155,6 +1231,7 @@ bool open_window(const s_window_options &options)
     for (const auto &problem : problems) std::fprintf(stderr, "[window] controls.txt: %s\n", problem.c_str());
     // Memory that is new costs the most time when it is first written, so do that before the game runs.
     if (options.m_save_on_close && !options.m_game.m_folder.empty()) { g_autosave_state.resize(48u << 20); }
+    player::forget_undo(options.m_game);
     g_resumed = options.m_resumed;
     g_opened = SDL_GetTicks();
     g_slot = options.m_slot ? options.m_slot : quick_saves::latest(options.m_game.m_folder);

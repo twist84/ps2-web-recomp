@@ -156,6 +156,31 @@ bool keep_save(const s_game& game, int slot)
     return kept;
 }
 
+bool replace_save(const s_game& game, int slot, bool& replaced)
+{
+    std::error_code ec;
+    replaced = fs::exists(quick_save(game, slot), ec);
+    // An empty slot has nothing to go back to, so what could be undone before still can.
+    if (!replaced) { return keep_save(game, slot); }
+    // Only a finished save takes the place of the old one.
+    quick_saves::erase(game.m_folder, quick_saves::k_undo);
+    if (!keep_save(game, quick_saves::k_undo))
+    {
+        replaced = false;
+        return false;
+    }
+    return quick_saves::exchange(game.m_folder, quick_saves::k_undo, slot);
+}
+
+void forget_undo(const s_game& game)
+{
+    if (game.m_folder.empty()) { return; }
+    quick_saves::erase(game.m_folder, quick_saves::k_undo);
+    std::error_code ec;
+    fs::remove(quick_saves::folder_of(game.m_folder) / "state.tmp", ec);
+    fs::remove(unfinished_picture(game), ec);
+}
+
 std::string slot_text(const s_game& game, int slot)
 {
     const auto text = "Slot " + std::to_string(slot) + ": ";
