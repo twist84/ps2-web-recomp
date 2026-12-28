@@ -91,7 +91,7 @@ public:
 
 private:
     // How ps2ctl's own messages begin, and what the window says instead
-    static constexpr std::array<std::pair<std::string_view, std::string_view>, 19> k_stages{{
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 20> k_stages{{
         {"Importing disc image", "Copying the disc"},
         {"Reading ISO filesystem", "Reading the disc"},
         {"Building recompiler tools", "Building the translator"},
@@ -108,6 +108,7 @@ private:
         {"Installing Emscripten", "Installing the browser tools"},
         {"Checking browser tools", "Checking the browser tools"},
         {"Backing up ", "Making the backup"},
+        {"Restoring ", "Unpacking the backup"},
         {"Verifying backup", "Checking the backup"},
         {"Downloading the update", "Downloading the update"},
         {"Building the launcher", "Building the launcher"},

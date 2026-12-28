@@ -517,6 +517,49 @@ class PortTests(Case):
         self.assertFalse(build.exists())
         self.assertTrue(self.game.exists() and (self.root / 'generated' / 'mygame').exists())
 
+    @unittest.skipUnless(shutil.which('7z') or shutil.which('zip'), 'needs an archiver')
+    def test_backup_and_restore(self):
+        self.port(self.disc())
+        restore = lambda *args, check=True: self.ctl('restore', *args, check=check, env=self.env)
+        self.assertIn('No backups yet', restore().stdout)
+        card, code = self.game / 'mygame.ps2', self.root / 'generated' / 'mygame'
+        card.write_text('then')
+        self.ctl('backup', 'mygame', env=self.env)
+        archive = next((self.root / 'backups').glob('*.zip'))
+        self.assertIn(archive.name, restore().stdout)
+        files = lambda: sorted(p.relative_to(self.root).as_posix() for top in (self.game, code) for p in top.rglob('*'))
+        before = files()
+        card.write_text('now')
+        (self.game / 'extra.txt').write_text('x')
+        # Not over a game that is there, unless told to.
+        self.assertIn('--replace', restore(archive.name, check=False).stderr)
+        self.assertEqual(card.read_text(), 'now')
+        restore(archive.name, '--replace')
+        self.assertEqual((card.read_text(), files()), ('then', before))
+        self.assertFalse(list(self.root.glob('build/native-mygame*')))
+        self.ctl('delete', 'mygame', '--yes', env=self.env)
+        # Any name will do for a file from elsewhere.
+        other = self.tmp / 'other.zip'
+        shutil.copy(archive, other)
+        restore(other)
+        self.assertEqual((card.read_text(), files()), ('then', before))
+        for names in (['readme.txt'], ['games/a/boot.txt', 'games/b/boot.txt'], ['games/a/disc.iso'], ['games/a.b/boot.txt']):
+            with self.subTest(names=names):
+                with zipfile.ZipFile(other, 'w') as wrong:
+                    for name in names:
+                        wrong.writestr(name, 'x')
+                self.assertIn('restore failed', restore(other, '--replace', check=False).stderr)
+        # A restore that was cut short while the games changed places
+        work = self.root / 'backups' / '.restoring'
+        self.assertFalse(work.exists())
+        for folder in ('games', 'generated'):
+            (work / 'previous' / folder).mkdir(parents=True)
+            (self.root / folder / 'mygame').rename(work / 'previous' / folder / 'mygame')
+        code.mkdir()
+        (code / 'half.cpp').write_text('x')
+        restore(other, check=False)
+        self.assertEqual((card.read_text(), files(), work.exists()), ('then', before, False))
+
     def test_saves(self):
         self.port(self.disc())
         run = lambda card: self.ctl('run', 'mygame', env=self.env | {'PS2_TEST_CARD': card})

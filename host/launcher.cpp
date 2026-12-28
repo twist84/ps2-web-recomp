@@ -5,6 +5,7 @@
 #include "disk_space.hpp"
 #include "error_report.hpp"
 #include "game_code.hpp"
+#include "game_backup.hpp"
 #include "game_files.hpp"
 #include "game_move.hpp"
 #include "game_title.hpp"
@@ -93,8 +94,8 @@ constexpr std::array<std::array<e_control, 8>, 3> k_control_columns{{
     {e_control::left_stick_up, e_control::left_stick_down, e_control::left_stick_left, e_control::left_stick_right,
      e_control::right_stick_up, e_control::right_stick_down, e_control::right_stick_left, e_control::right_stick_right}}};
 
-enum class e_page { library, add_game, settings, graphics, controls, patches, rename, saves, space };
-enum class e_pick { disc, import_patch, patch, compiler, destination, cover, card, export_card };
+enum class e_page { library, add_game, settings, graphics, controls, patches, rename, saves, space, backups };
+enum class e_pick { disc, import_patch, patch, compiler, destination, cover, card, export_card, backup };
 
 struct s_graphics
 {
@@ -390,6 +391,9 @@ private:
     void play(bool fullscreen);
     // Starts the game from a quick save, or from where it was closed.
     void play_from(int slot);
+    void show_backups();
+    void draw_backups();
+    void restore(const fs::path& path);
     void play_in_browser();
     // The games that have a native build
     strings built_games() const;
@@ -488,6 +492,8 @@ private:
     std::size_t m_card = 0;
     // When each quick save was made, in words, or empty
     std::array<std::string, quick_saves::k_slots + 1> m_slots;
+    std::vector<game_backup::s_backup> m_backups;
+    std::size_t m_backup = 0;
     // There is a save from closing the selected game.
     bool m_can_continue = false;
     int m_slot = 1;
@@ -1124,7 +1130,13 @@ void c_launcher::dropped(const strings& paths)
     const auto kind = extension(path);
     const auto any = [&kind](std::initializer_list<std::string_view> kinds) { return std::find(kinds.begin(), kinds.end(), kind) != kinds.end(); };
     stop_waiting();
-    if (any({".iso", ".bin", ".img", ".cue", ".zip", ".7z"}))
+    // A disc can come in a ZIP too, so the name or the page tells.
+    if (kind == ".zip" && (m_page == e_page::backups || !game_backup::named(path).m_id.empty()))
+    {
+        show_backups();
+        restore(path);
+    }
+    else if (any({".iso", ".bin", ".img", ".cue", ".zip", ".7z"}))
     {
         choose_disc(chosen);
         show(e_page::add_game, "Import and play");
@@ -1197,12 +1209,13 @@ void c_launcher::start(const strings& args)
     if (m_batch) { ++m_batch->m_started; }
     else { m_failure.clear(); }
     m_progress.start(clock_now());
-    m_command_game = args.size() > 1 && !args[1].starts_with("--") ? args[1] : "";
+    m_command_game = args.size() < 2 || args[1].starts_with("--") ? "" : command == "restore" ? game_backup::named(text_path(args[1])).m_id : args[1];
     m_browser_setup = command == "setup" && std::find(args.begin(), args.end(), "--native-only") == args.end();
     clear_log("");
     report(command == "serve" ? "Browser server    /    " + title(m_command_game) :
            command == "run" ? "Native session    /    " + title(m_command_game) :
            command == "backup" ? "Backing up " + title(m_command_game) :
+           command == "restore" ? "Restoring " + (m_command_game.empty() ? "a game" : title(m_command_game)) :
            command == "delete" ? "Deleting " + title(m_command_game) :
            command == "port" ? "Importing " + title(m_command_game) :
            command == "improve" ? "Improving " + title(m_command_game) :
@@ -1269,7 +1282,7 @@ void c_launcher::cancel()
 std::string c_launcher::task() const
 {
     return m_command == "setup" ? "The setup" : m_command == "update" ? "The update" :
-        m_command == "backup" ? "The backup of " + title(m_command_game) : "Building " + title(m_command_game);
+        m_command == "backup" ? "The backup of " + title(m_command_game) : m_command == "restore" ? "Restoring the backup" : "Building " + title(m_command_game);
 }
 
 void c_launcher::cancelled()
@@ -1283,9 +1296,11 @@ void c_launcher::cancelled()
     }
     // Windows can take a moment to let go of an ended program's files.
     for (int i = 0; !m_command_game.empty() && i < 20 && !game_files::remove_unfinished(m_root, m_command_game); ++i) { SDL_Delay(50); }
+    for (int i = 0; m_command == "restore" && i < 20 && !game_backup::clear_unfinished(m_root); ++i) { SDL_Delay(50); }
     load_library();
     if (m_page == e_page::patches && !m_selected.empty()) { show_patches(); }
     report(m_command == "backup" ? "Backup cancelled" :
+           m_command == "restore" ? "Restore cancelled. The library stays as it was." :
            m_command == "setup" ? "Setup cancelled. Start it again to continue." :
            m_command == "update" ? "Update cancelled. The launcher stays as it was." :
            m_command == "port" ? "Import cancelled. Import again to continue." :
@@ -1360,6 +1375,13 @@ void c_launcher::finish(const c_launcher_process::s_result& result)
     {
         report("Verified backup saved in backups", false);
     }
+    else if (m_command == "restore")
+    {
+        // Its display name came along with it.
+        load_library();
+        if (!m_command_game.empty()) { select(m_command_game); }
+        report((m_command_game.empty() ? "The game" : title(m_command_game)) + " is back in the library", false);
+    }
     else if (m_command == "delete")
     {
         std::error_code ec;
@@ -1375,12 +1397,13 @@ void c_launcher::finish(const c_launcher_process::s_result& result)
     {
         report(m_command_game.empty() ? "Leftovers removed" : "Builds removed. The next play compiles " + title(m_command_game) + " again.", false);
     }
-    notify(m_command == "setup" ? m_status + "." : m_command == "backup" ? "The backup of " + title(m_command_game) + " is saved." :
+    notify(m_command == "setup" ? m_status + "." : m_command == "backup" ? "The backup of " + title(m_command_game) + " is saved." : m_command == "restore" ? m_status + "." :
            title(m_command_game) + " is ready.", false);
     load_library();
     if (m_page == e_page::patches && !m_selected.empty()) { show_patches(); }
     if (m_page == e_page::saves && !m_selected.empty()) { show_saves(); }
     if (m_page == e_page::space) { measure_space(); }
+    if (m_page == e_page::backups) { show_backups(); }
 }
 
 void c_launcher::clear_log(const std::string& text)
@@ -1573,6 +1596,7 @@ void c_launcher::pick(e_pick kind)
     static constexpr SDL_DialogFileFilter k_patches[] = {{"PCSX2 patches", "pnach"}, {"All files", "*"}};
     static constexpr SDL_DialogFileFilter k_pictures[] = {{"Pictures", "png;jpg;jpeg;bmp"}, {"All files", "*"}};
     static constexpr SDL_DialogFileFilter k_cards[] = {{"PS2 memory cards", "ps2"}, {"All files", "*"}};
+    static constexpr SDL_DialogFileFilter k_backups[] = {{"Backups", "zip"}, {"All files", "*"}};
     static constexpr SDL_DialogFileFilter k_compilers[] = {{"LLVM compiler", "exe"}};
     m_picking = true;
     auto* request = new s_picked{kind, m_selected, {}, {}};
@@ -1594,6 +1618,9 @@ void c_launcher::pick(e_pick kind)
     case e_pick::card:
         SDL_ShowOpenFileDialog(dialog_closed, request, m_window, k_cards, 2, nullptr, false);
         break;
+    case e_pick::backup:
+        SDL_ShowOpenFileDialog(dialog_closed, request, m_window, k_backups, 2, path_text(game_backup::folder_of(m_root)).c_str(), false);
+        break;
     case e_pick::export_card:
         SDL_ShowSaveFileDialog(dialog_closed, request, m_window, k_cards, 1, (m_selected + ".ps2").c_str());
         break;
@@ -1614,6 +1641,7 @@ void c_launcher::picked(const s_picked& result)
                      result.m_kind == e_pick::card ? "No file dialog found. Install zenity, or drop the card on this window." :
                      result.m_kind == e_pick::export_card ? "No file dialog found. Install zenity, or copy the card from the game's folder." :
                      result.m_kind == e_pick::cover ? "No file dialog found. Install zenity, or drop the picture on this window." :
+                     result.m_kind == e_pick::backup ? "No file dialog found. Install zenity, or drop the backup on this window." :
                      "No file dialog found. Install zenity, or enter the path.");
 #else
         return error("Could not open the file dialog: " + result.m_problem);
@@ -1642,6 +1670,9 @@ void c_launcher::picked(const s_picked& result)
         break;
     case e_pick::card:
         replace_card(result.m_game, path, path_text(path.filename()));
+        break;
+    case e_pick::backup:
+        restore(path);
         break;
     case e_pick::export_card:
     {
@@ -1958,7 +1989,7 @@ bool c_launcher::can_close()
     if (!moving() && (!m_process.running() || m_command == "serve")) { return true; }
     if (measured())
     {
-        m_dialog = s_dialog{"PS2 Web Recomp", m_command == "backup" ? "A backup is still being made." :
+        m_dialog = s_dialog{"PS2 Web Recomp", m_command == "backup" ? "A backup is still being made." : m_command == "restore" ? "A backup is still being restored." :
             m_command == "setup" ? "The setup is still running. It continues from where it was when you start it again." :
             m_command == "update" ? "An update is still being installed. Without it the launcher stays as it was." :
             "A game is still being built. The next build continues from where this one was.", "Stop and close", [this]
@@ -2257,7 +2288,7 @@ void c_launcher::draw_game_menu()
         m_open_game_menu = false;
     }
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2{px(10), px(8)});
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{px(8), px(8)});
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{px(8), px(5)});
     if (ImGui::BeginPopup("game menu"))
     {
         if (busy()) { ImGui::CloseCurrentPopup(); }
@@ -2290,6 +2321,7 @@ void c_launcher::draw_game_menu()
         if (ImGui::MenuItem("Rename...", "F2")) { show_rename(); }
         if (ImGui::MenuItem("Move...", nullptr, false, !m_picking)) { pick(e_pick::destination); }
         if (ImGui::MenuItem("Back up game")) { start({"backup", m_selected}); }
+        if (ImGui::MenuItem("Backups...")) { show_backups(); }
         ImGui::Separator();
         if (ImGui::MenuItem("Delete game...")) { delete_game(); }
         ImGui::EndPopup();
@@ -2403,6 +2435,7 @@ void c_launcher::draw_add_game()
     section_combo("##import section", m_import_sections, 212, 300, edge - 459);
     label("You can also drop the files on this window.", 27, 340, 500, 24, k_small, k_muted);
     if (button("Import and play", edge - 216, 300, 216, 50, true, !busy())) { import_game(false); }
+    if (button("Restore a backup...", edge - 216, 358, 216, 36, false, !busy())) { show_backups(); }
 }
 
 void c_launcher::draw_graphics()
@@ -2552,6 +2585,79 @@ void c_launcher::draw_rename()
         return show(e_page::library, "Play");
     }
     if (button("Rename", edge - 148, 304, 148, 40, true, !busy()) || entered) { save_name(); }
+}
+
+void c_launcher::show_backups()
+{
+    m_backups = game_backup::list(m_root);
+    const auto newest = std::find_if(m_backups.begin(), m_backups.end(), [this](const auto& backup) { return backup.m_id == m_selected; });
+    m_backup = newest == m_backups.end() ? 0 : static_cast<std::size_t>(newest - m_backups.begin());
+    if (m_page == e_page::backups) { return; }
+    show(e_page::backups, nullptr);
+    report("Ready", false);
+}
+
+void c_launcher::restore(const fs::path& path)
+{
+    const auto backup = game_backup::named(path);
+    std::error_code ec;
+    const auto file = path_text(path);
+    if (backup.m_id.empty() || !fs::exists(m_root / "games" / text_path(backup.m_id), ec)) { return start({"restore", file}); }
+    m_dialog = s_dialog{"Restore a backup", "Replace " + title(backup.m_id) + " with the backup from " + card_files::stamp_text(backup.m_stamp) + "?\n\n"
+        "Memory cards, quick saves, patches and options go back to how they were then. What was saved since is lost, "
+        "unless you make another backup first.\n\nClose any other programs using the game first. The next play compiles it again.", "Replace",
+        [this, file] { start({"restore", file, "--replace"}); }};
+}
+
+void c_launcher::draw_backups()
+{
+    const float edge = right(), w = edge - 26 - 212;
+    label("Backups", 26, 72, edge - 26, 46, k_title, k_ink);
+    label("Each holds a game with its disc and saves.", 27, 120, 460, 24, k_small, k_muted);
+    ImGui::SetCursorPos({px(k_margin), px(146)});
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
+    ImGui::BeginChild("backups", {px(w), px(210)}, ImGuiChildFlags_NavFlattened);
+    ImGui::BeginDisabled(busy());
+    for (std::size_t i = 0; i < m_backups.size(); ++i)
+    {
+        const auto& backup = m_backups[i];
+        const bool here = i == m_backup;
+        const auto at = ImGui::GetCursorScreenPos();
+        ImGui::PushID(static_cast<int>(i));
+        if (row("", here, px(30), 8, ImGuiSelectableFlags_SelectOnNav)) { m_backup = i; }
+        const auto color = ImGui::GetColorU32(here ? k_mint : k_ink);
+        const float y = std::floor(at.y + (px(30) - ImGui::GetFontSize()) / 2);
+        const auto name = title(backup.m_id), size = disk_space::bytes_text(backup.m_bytes);
+        ImGui::PushClipRect(at, {at.x + px(w - 270), at.y + px(30)}, true);
+        ImGui::GetWindowDrawList()->AddText({at.x + px(8), y}, color, name.c_str());
+        ImGui::PopClipRect();
+        ImGui::GetWindowDrawList()->AddText({at.x + px(w - 260), y}, color, card_files::stamp_text(backup.m_stamp).c_str());
+        ImGui::GetWindowDrawList()->AddText({std::floor(at.x + px(w - 14) - ImGui::CalcTextSize(size.c_str()).x), y}, color, size.c_str());
+        ImGui::PopID();
+    }
+    ImGui::EndDisabled();
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+    if (m_backups.empty()) { label("No backups yet", 34, 148, 300, 28, k_normal, k_muted); }
+    const float x = edge - 200;
+    const auto* chosen = m_backup < m_backups.size() ? &m_backups[m_backup] : nullptr;
+    if (button("Restore", x, 146, 200, 40, chosen != nullptr, !busy() && chosen)) { restore(chosen->m_path); }
+    if (button("Other file...", x, 194, 200, 40, false, !busy() && !m_picking)) { pick(e_pick::backup); }
+    if (button("Delete...", x, 242, 200, 40, false, !busy() && chosen))
+    {
+        m_dialog = s_dialog{"Delete backup", "Delete the backup of " + title(chosen->m_id) + " from " + card_files::stamp_text(chosen->m_stamp) +
+            "?\n\nThis cannot be undone. The game in the library stays.", "Delete",
+            [this, path = chosen->m_path]
+            {
+                std::error_code ec;
+                const bool gone = fs::remove(path, ec);
+                show_backups();
+                if (!gone) { return error("Could not delete the backup"); }
+                report("Backup deleted", false);
+            }};
+    }
+    if (button("Back up this game", x, 306, 200, 50, false, !busy() && !m_selected.empty())) { start({"backup", m_selected}); }
+    if (!m_selected.empty()) { label("Selected in the library: " + title(m_selected), 27, 362, edge - 27, 24, k_small, k_muted); }
 }
 
 void c_launcher::draw_saves()
@@ -2917,6 +3023,7 @@ void c_launcher::draw()
     case e_page::rename: draw_rename(); break;
     case e_page::saves: draw_saves(); break;
     case e_page::space: draw_space(); break;
+    case e_page::backups: draw_backups(); break;
     }
     draw_status();
     draw_log();

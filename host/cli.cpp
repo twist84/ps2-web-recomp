@@ -52,6 +52,7 @@
 // These use the Windows headers the way they are set up above.
 #include "card_files.hpp"
 #include "disk_space.hpp"
+#include "game_backup.hpp"
 #include "game_code.hpp"
 #include "game_files.hpp"
 #include "game_title.hpp"
@@ -97,6 +98,7 @@ void print_usage()
         "  run <name> [--no-build] [runtime-options]  Update VU1 programs and play\n"
         "  saves <name> [restore|import|export FILE]  List, put back or exchange memory cards\n"
         "  backup <name>                              Create and verify a game ZIP\n"
+        "  restore [<backup.zip> [--replace]]         List the backups, or put a game back from one\n"
         "  delete <name> --yes                        Permanently remove a game and its builds\n"
         "  space [<name> --remove-builds | --remove-leftovers [--yes]]\n"
         "                                             Show what games take up on the disk, and free some of it\n"
@@ -1499,15 +1501,56 @@ void backup_game(const std::string& id)
     std::cout << "Backup saved: " << (backups / filename).string() << '\n';
 }
 
-fs::path archived_disc_image(const fs::path& source, const fs::path& destination)
+void unpack(const fs::path& source, const fs::path& destination)
 {
     // CMake unpacks both formats too, though not every compression method 7-Zip knows.
     const auto archiver = seven_zip();
     const int result = archiver ? run_process({archiver->string(), "x", "-y", "-bsp1", "-o" + destination.string(), source.string()}) :
         run_process({"cmake", "-E", "chdir", destination.string(), "cmake", "-E", "tar", "xf", source.string()});
     if (result != 0)
-        throw std::runtime_error(archiver ? "could not extract disc archive" :
-            "could not extract disc archive; installing 7-Zip (7z, 7zz or 7za on PATH) may help");
+        throw std::runtime_error(archiver ? "could not extract the archive" :
+            "could not extract the archive; installing 7-Zip (7z, 7zz or 7za on PATH) may help");
+}
+
+// Puts a backup back in the library, over a game with the same name only when asked to.
+void restore_game(const std::string& file, bool replace)
+{
+    fs::path archive = unquote_path(file);
+    // A name from the list is enough.
+    if (!fs::exists(archive) && !archive.has_parent_path()) { archive = game_backup::folder_of(g_root) / archive; }
+    if (!fs::is_regular_file(archive)) { throw std::runtime_error("There is no backup " + archive.string()); }
+    archive = fs::absolute(archive);
+    game_files::require_plain(game_backup::folder_of(g_root));
+    if (!game_backup::clear_unfinished(g_root))
+    {
+        throw std::runtime_error("The last restore did not finish. Look in " + game_backup::work_folder(g_root).string());
+    }
+    // The name says which game it is, so that nobody waits for a long unpacking first.
+    const auto expected = game_backup::named(archive).m_id;
+    if (!replace && !expected.empty() && fs::exists(g_root / "games" / expected))
+    {
+        throw std::runtime_error(expected + " is already in the library. Add --replace to put the backup in its place.");
+    }
+    const auto unpacked = game_backup::work_folder(g_root) / "new";
+    fs::create_directories(unpacked);
+    try
+    {
+        std::cout << "Restoring " << archive.filename().string() << '\n' << std::flush;
+        unpack(archive, unpacked);
+        const auto id = game_backup::put_in_place(g_root, unpacked, replace);
+        std::cout << "Restored " << id << '\n';
+    }
+    catch (...)
+    {
+        game_backup::clear_unfinished(g_root);
+        throw;
+    }
+    game_backup::clear_unfinished(g_root);
+}
+
+fs::path archived_disc_image(const fs::path& source, const fs::path& destination)
+{
+    unpack(source, destination);
 
     std::vector<fs::path> candidates;
     for (const auto& entry : fs::recursive_directory_iterator(destination))
@@ -4110,6 +4153,35 @@ int main_impl(int argc, char** argv)
         catch (const std::exception& ex)
         {
             std::cerr << command << " failed: " << ex.what() << '\n';
+            return 1;
+        }
+    }
+    if (command == "restore")
+    {
+        if (argc == 2)
+        {
+            const auto backups = game_backup::list(g_root);
+            for (const auto& backup : backups)
+            {
+                std::cout << backup.m_path.filename().string() << "  " << disk_space::bytes_text(backup.m_bytes) << '\n';
+            }
+            if (backups.empty()) std::cout << "No backups yet. Make one with: ps2ctl backup <name>\n";
+            return 0;
+        }
+        const bool replace = argc == 4 && std::string_view(argv[3]) == "--replace";
+        if (argc != 3 && !replace)
+        {
+            std::cerr << "Usage: ps2ctl restore [<backup.zip> [--replace]]\n";
+            return 2;
+        }
+        try
+        {
+            restore_game(argv[2], replace);
+            return 0;
+        }
+        catch (const std::exception& ex)
+        {
+            std::cerr << "restore failed: " << ex.what() << '\n';
             return 1;
         }
     }
