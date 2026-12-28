@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
-# Standalone pinned SDL3 WebGPU package setup. Builds for Linux x86-64 and Windows x64, or for the browser
+# Standalone pinned SDL3 WebGPU package setup; also consumed by the launcher
+# and by ps2ctl. Builds for Linux x86-64 and Windows x64, or for the browser
 # with -DPS2_WASM=ON -DPS2_EMSDK=<sdk>. An up to date package is left alone;
 # -DPS2_CHECK_ONLY=ON fails instead of building when there is none.
 if(NOT DEFINED PS2_ROOT)
