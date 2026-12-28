@@ -1524,6 +1524,7 @@ void c_launcher::show_saves()
         return card_files::stamp_text(card_files::stamp_of(static_cast<std::time_t>(SDL_NS_TO_SECONDS(info.modify_time))));
     };
     m_card_time = card_files::problem(card).empty() ? written(card) : "";
+    quick_saves::move_old(folder);
     for (int slot = 1; slot <= quick_saves::k_slots; ++slot) { m_slots[static_cast<std::size_t>(slot - 1)] = written(quick_saves::state(folder, slot)); }
     show_slot(quick_saves::latest(folder));
     m_cards = card_files::copies(folder);

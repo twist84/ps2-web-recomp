@@ -65,7 +65,7 @@ bool write_picture(const fs::path& path, std::vector<std::uint32_t>& pixels, std
     return saved;
 }
 
-fs::path unfinished_picture(const s_game& game) { return game.m_folder / "quicksave.picture.tmp"; }
+fs::path unfinished_picture(const s_game& game) { return quick_saves::folder_of(game.m_folder) / "picture.tmp"; }
 
 fs::path volume_path(const s_game& game) { return game.m_folder / "volume.txt"; }
 
@@ -81,6 +81,7 @@ s_game find_game(const std::string& disc, const std::string& executable, const s
     const fs::path folder = path.parent_path();
     if (path.filename() != "disc.iso" && !fs::exists(folder / "entries.txt", ec)) { return game; }
     game.m_folder = folder;
+    quick_saves::move_old(folder);
     game.m_name = game_title::read(folder);
     if (game.m_name.empty()) { game.m_name = path_text(folder.filename()); }
     game.m_build = fingerprint(executable, patches);
@@ -110,7 +111,13 @@ std::uint64_t fingerprint(const std::string& executable, const std::vector<ps2::
 
 fs::path quick_save(const s_game& game, int slot) { return quick_saves::state(game.m_folder, slot); }
 
-fs::path unfinished_save(const s_game& game) { return game.m_folder / "quicksave.state.tmp"; }
+fs::path unfinished_save(const s_game& game)
+{
+    const auto folder = quick_saves::folder_of(game.m_folder);
+    std::error_code ec;
+    fs::create_directories(folder, ec);
+    return folder / "state.tmp";
+}
 
 void write_save_picture(const s_game& game, std::vector<std::uint32_t>& pixels, std::uint32_t width, std::uint32_t height, float aspect)
 {

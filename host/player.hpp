@@ -30,6 +30,7 @@ s_game find_game(const std::string& disc, const std::string& executable, const s
 std::uint64_t fingerprint(const std::string& executable, const std::vector<ps2::Patch>& patches);
 
 std::filesystem::path quick_save(const s_game& game, int slot = 1);
+// Makes the folder for it as well.
 std::filesystem::path unfinished_save(const s_game& game);
 // Keeps a small picture for the save that is about to be made.
 void write_save_picture(const s_game& game, std::vector<std::uint32_t>& pixels, std::uint32_t width, std::uint32_t height, float aspect);

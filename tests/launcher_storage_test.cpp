@@ -4,6 +4,7 @@
 #include "../host/game_move.hpp"
 #include "../host/game_title.hpp"
 #include "../host/library_view.hpp"
+#include "../host/quick_saves.hpp"
 #include "../host/play_time.hpp"
 
 #include <cassert>
@@ -114,6 +115,22 @@ void disk_usage(const fs::path& parent)
     assert(disk_space::leftovers(root).empty());
 }
 
+void old_quick_saves(const fs::path& root)
+{
+    const auto game = root / "quick";
+    write(game / "quicksave.state", "one");
+    write(game / "quicksave.png", "picture one");
+    write(game / "quicksave-3.state", "three");
+    quick_saves::move_old(game);
+    assert(read(game / "quick-saves" / "slot-1.state") == "one" && read(quick_saves::picture(game, 1)) == "picture one");
+    assert(read(quick_saves::state(game, 3)) == "three" && !fs::exists(quick_saves::state(game, 2)));
+    assert(!fs::exists(game / "quicksave.state") && !fs::exists(game / "quicksave.png") && !fs::exists(game / "quicksave-3.state"));
+    // Neither of two saves for a slot gets lost.
+    write(game / "quicksave.state", "older");
+    quick_saves::move_old(game);
+    assert(read(quick_saves::state(game, 1)) == "one" && read(game / "quicksave.state") == "older");
+}
+
 std::string card_data(char contents)
 {
     std::string data(static_cast<std::size_t>(card_files::k_bytes), contents);
@@ -213,6 +230,7 @@ int main()
     memory_cards(root);
     titles(root);
     library();
+    old_quick_saves(root);
     disk_usage(root);
     move_out_and_back(root, elsewhere);
 
