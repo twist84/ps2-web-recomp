@@ -3,6 +3,7 @@
 #include "play_time.hpp"
 #include "quick_saves.hpp"
 #include "window.hpp"
+#include "window_place.hpp"
 #include "ps2/system.hpp"
 #include "../runtime/src/iop/sio2.hpp"
 
@@ -235,6 +236,31 @@ static bool check_menu_buttons()
     return moves.next(held, 5450) == e_move::confirm && moves.next(held, 5460) == e_move::none;
 }
 
+static bool check_window_place(const fs::path& folder)
+{
+    using namespace window_place;
+    const std::vector<SDL_Rect> screens{{0, 0, 1920, 1040}, {-1280, 0, 1280, 1000}};
+    const auto moved = [&screens](SDL_Rect window, SDL_Rect expected)
+    {
+        const auto place = fit(window, screens);
+        return SDL_RectsEqual(&place, &expected);
+    };
+    // Partly outside or across both screens is fine, out of reach is not.
+    if (!moved({-1200, 50, 800, 600}, {-1200, 50, 800, 600}) || !moved({1800, 900, 800, 600}, {1800, 900, 800, 600}) || !moved({-1200, 0, 3000, 900}, {-1200, 0, 3000, 900}) ||
+        !moved({3000, 100, 800, 600}, {560, 220, 800, 600}) || !moved({100, -300, 800, 600}, {560, 220, 800, 600}) || !moved({0, 0, 5000, 3000}, {0, 20, 1920, 1000}))
+    {
+        return false;
+    }
+    write(folder, {{-1200, 50, 800, 600}, true, false, 133});
+    const auto place = window_place::read(folder);
+    const bool same = place.m_window.x == -1200 && place.m_window.y == 50 && place.m_window.w == 800 && place.m_window.h == 600;
+    if (!same || !place.m_maximized || place.m_fullscreen || place.m_aspect != 133) { return false; }
+    ::write(file_of(folder), "size x 3\nsize -5 10\nnonsense\n");
+    const bool ignored = window_place::read(folder).m_window.w == 0;
+    fs::remove(file_of(folder));
+    return ignored;
+}
+
 static void press(SDL_Keycode key, SDL_Scancode place = SDL_SCANCODE_UNKNOWN)
 {
     SDL_Event event{};
@@ -292,7 +318,7 @@ int main()
     std::error_code ec;
     const fs::path folder = fs::temp_directory_path() / ("ps2-window-test-" + std::to_string(SDL_GetPerformanceCounter()));
     if (!fs::create_directories(folder)) { return 1; }
-    if (!check_game_folder(folder))
+    if (!check_game_folder(folder) || !check_window_place(folder))
     {
         std::fprintf(stderr, "Game folder check failed\n");
         fs::remove_all(folder, ec);
@@ -435,6 +461,8 @@ int main()
         }
         return 0;
     });
+    const bool placed = window_place::read(folder).m_window.w > 0;
+    if (!placed) { std::fprintf(stderr, "The window's place was not kept\n"); }
     fs::remove_all(folder, ec);
-    return result || SDL_WasInit(0) != 0;
+    return result || !placed || SDL_WasInit(0) != 0;
 }

@@ -4,6 +4,7 @@
 #include "game_menu.hpp"
 #include "play_time.hpp"
 #include "quick_saves.hpp"
+#include "window_place.hpp"
 
 #include "ps2/state_request.hpp"
 #include "ps2/system.hpp"
@@ -269,6 +270,91 @@ void take_screenshot() {
         const std::string name = player::write_screenshot(g_window_options.m_game, pixels, width, height, ps2::g_options.display_aspect());
         show_message(name.empty() ? "Could not save the screenshot" : "Screenshot saved");
     });
+}
+
+window_place::s_place g_place;
+// Asked for on the command line, which says nothing about the next time.
+bool g_fullscreen_once = false;
+
+// The window as it is, or as it was before it filled the screen.
+void note_place(bool ending)
+{
+    static Uint64 due = 0;
+    static SDL_Rect seen{};
+    const Uint64 now = SDL_GetTicks();
+    if (!ending && now < due) { return; }
+    due = now + 500;
+    const auto flags = SDL_GetWindowFlags(g_window);
+    if (flags & SDL_WINDOW_MINIMIZED) { return; }
+    if (flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED))
+    {
+        if (!(flags & SDL_WINDOW_FULLSCREEN)) { g_place.m_maximized = true; }
+        seen = {};
+        return;
+    }
+    SDL_Rect window{};
+    if (!SDL_GetWindowPosition(g_window, &window.x, &window.y) || !SDL_GetWindowSize(g_window, &window.w, &window.h)) { return; }
+    // The size can change a moment before the window counts as maximized or fullscreen.
+    if (ending || SDL_RectsEqual(&window, &seen))
+    {
+        g_place.m_window = window;
+        g_place.m_maximized = false;
+    }
+    seen = window;
+}
+
+void keep_place()
+{
+    if (g_window_options.m_game.m_folder.empty()) { return; }
+    note_place(true);
+    const bool fullscreen = SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN;
+    if (!fullscreen || !g_fullscreen_once) { g_place.m_fullscreen = fullscreen; }
+    window_place::write(g_window_options.m_game.m_folder, g_place);
+}
+
+int aspect_percent() { return static_cast<int>(std::lround(ps2::g_options.display_aspect() * 100.0f)); }
+
+SDL_Window* create_window(SDL_WindowFlags flags)
+{
+    SDL_Rect window{0, 0, ps2::g_options.widescreen ? 1280 : 960, ps2::g_options.widescreen ? 1280 * 9 / ps2::g_options.wide_units : 720};
+    g_place = g_window_options.m_game.m_folder.empty() ? window_place::s_place{} : window_place::read(g_window_options.m_game.m_folder);
+    const bool known = g_place.m_window.w > 0;
+    if (known)
+    {
+        window.x = g_place.m_window.x;
+        window.y = g_place.m_window.y;
+        if (g_place.m_aspect == aspect_percent())
+        {
+            window.w = g_place.m_window.w;
+            window.h = g_place.m_window.h;
+        }
+        std::vector<SDL_Rect> screens;
+        const auto add = [&screens](SDL_DisplayID id) { SDL_Rect screen; if (SDL_GetDisplayUsableBounds(id, &screen)) { screens.push_back(screen); } };
+        const auto main = SDL_GetPrimaryDisplay();
+        add(main);
+        int count = 0;
+        SDL_DisplayID* ids = SDL_GetDisplays(&count);
+        for (int i = 0; i < count; ++i) { if (ids[i] != main) { add(ids[i]); } }
+        SDL_free(ids);
+        window = window_place::fit(window, screens);
+    }
+    g_place.m_window = known ? window : SDL_Rect{};
+    g_place.m_aspect = aspect_percent();
+    g_fullscreen_once = flags & SDL_WINDOW_FULLSCREEN;
+    if (g_place.m_maximized) { flags |= SDL_WINDOW_MAXIMIZED; }
+    if (g_place.m_fullscreen) { flags |= SDL_WINDOW_FULLSCREEN; }
+    const auto properties = SDL_CreateProperties();
+    SDL_SetNumberProperty(properties, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, static_cast<Sint64>(flags));
+    SDL_SetNumberProperty(properties, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, window.w);
+    SDL_SetNumberProperty(properties, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, window.h);
+    if (known)
+    {
+        SDL_SetNumberProperty(properties, SDL_PROP_WINDOW_CREATE_X_NUMBER, window.x);
+        SDL_SetNumberProperty(properties, SDL_PROP_WINDOW_CREATE_Y_NUMBER, window.y);
+    }
+    SDL_Window* created = SDL_CreateWindowWithProperties(properties);
+    SDL_DestroyProperties(properties);
+    return created;
 }
 
 void name_window() {
@@ -599,6 +685,7 @@ void count_play_time(bool ending)
 
 void poll() {
     count_play_time(false);
+    note_place(false);
     bool refresh_pads = false, pad_left = false;
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
@@ -904,6 +991,7 @@ bool test_audio_queue_impl()
 
 void close_window()
 {
+    keep_place();
     ps2::set_audio_sink({});
     if (g_screenshot.joinable()) { g_screenshot.join(); }
     if (g_audio) { SDL_DestroyAudioStream(g_audio); }
@@ -943,18 +1031,17 @@ bool test_window_audio_queue()
 bool open_window(const s_window_options &options)
 {
     g_window_options = options;
-    const bool fullscreen = options.m_fullscreen;
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD))
     {
         std::fprintf(stderr, "SDL: %s\n", SDL_GetError());
         return false;
     }
     SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
-    if (fullscreen) { flags |= SDL_WINDOW_FULLSCREEN; }
+    if (options.m_fullscreen) { flags |= SDL_WINDOW_FULLSCREEN; }
 #if defined(__APPLE__) && !defined(PS2_SDL_GPU)
     if (!std::getenv("PS2_SDL_RENDERER")) { flags |= SDL_WINDOW_METAL; }
 #endif
-    g_window = SDL_CreateWindow("ps2-web-recomp", ps2::g_options.widescreen ? 1280 : 960, ps2::g_options.widescreen ? 1280 * 9 / ps2::g_options.wide_units : 720, flags);
+    g_window = create_window(flags);
     if (!g_window)
     {
         std::fprintf(stderr, "SDL: %s\n", SDL_GetError());
@@ -987,7 +1074,7 @@ bool open_window(const s_window_options &options)
     if (!options.m_message.empty()) { show_message(options.m_message, 8000); }
     name_window();
     fill_free_ports();
-    if (fullscreen) { SDL_HideCursor(); }
+    if (SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN) { SDL_HideCursor(); }
     return true;
 }
 
