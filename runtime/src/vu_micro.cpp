@@ -789,6 +789,7 @@ void code_changed(int unit) {
 }
 
 void register_programs(const Program *programs, std::uint32_t count) {
+    std::fprintf(stderr, "[vu1] Registering %u compiled programs\n", count);
     for (std::uint32_t i = 0; i < count; ++i)
         if (programs[i].function) g_programs[programs[i].key] = programs[i].function;
 }
@@ -1211,7 +1212,7 @@ void vcallms(Cpu &, std::uint32_t address) { vu::run(0, address); }
 
 }
 
-__attribute__((weak)) void register_generated_vu() {}
+__attribute__((weak)) void register_generated_vu() { std::fprintf(stderr, "[vu1] No compiled programs registered\n"); }
 
 namespace ps2::vu {
 

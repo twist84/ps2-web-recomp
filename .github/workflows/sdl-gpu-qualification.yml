@@ -52,13 +52,13 @@ jobs:
             -DPS2_SDL_GPU=ON -DPS2_NATIVE_WGPU=OFF -DPS2_BUILD_TESTS=ON \
             -DPS2_WGPU_DIR="$RUNNER_TEMP/nonexistent-wgpu" \
             -DSDL3_DIR="$SDL3_DIR" -DDawn_DIR="$DAWN_DIR"
-          cmake --build build/qualification-native --target sdl_gpu_test sdl3_window_test ps2ctl -- -k 0 -j 4
+          cmake --build build/qualification-native --target sdl_gpu_test sdl3_window_test iop_runtime_test vurecomp ps2ctl -- -k 0 -j 4
       - name: Require offscreen pixel and transfer parity
         run: |
           ctest --test-dir build/qualification-native -R '^sdl_gpu_[123]x$' --output-on-failure
           PS2_SDL_GPU_BATCH_UNIFORMS=0 ctest --test-dir build/qualification-native -R '^sdl_gpu_1x$' --output-on-failure
           PS2_NO_DEINTERLACE=1 ctest --test-dir build/qualification-native -R '^sdl_gpu_[123]x$' --output-on-failure
-          ctest --test-dir build/qualification-native -R '^sdl3_window$' --output-on-failure
+          ctest --test-dir build/qualification-native -R '^(sdl3_window|iop_runtime)$' --output-on-failure
       - name: Check the workbench on synthetic discs
         run: ctest --test-dir build/qualification-native -R '^workbench$' --no-tests=error --output-on-failure
       - name: Require desktop presentation
