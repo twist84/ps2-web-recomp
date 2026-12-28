@@ -1,0 +1,92 @@
+name: Launcher
+on:
+  pull_request:
+    paths:
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'host/**'
+      - 'runtime/src/gs/gs.cpp'
+      - 'runtime/include/ps2/state.hpp'
+      - 'tests/launcher_*'
+      - 'tests/update_itself.sh'
+      - '.github/workflows/launcher-windows.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  launcher:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build the workbench with MSVC
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%i"
+          if not defined VSROOT exit /b 1
+          call "%VSROOT%\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64 || exit /b 1
+          if exist "%VSROOT%\VC\Tools\Llvm\x64\bin\clang-cl.exe" set "PATH=%VSROOT%\VC\Tools\Llvm\x64\bin;%PATH%"
+          cmake "-DPS2_ROOT=%CD:\=/%" -P cmake/setup_sdl_webgpu.cmake
+          if errorlevel 1 exit /b 1
+          set "GS_FLAGS=/nologo /std:c++20 /EHsc /Zs /DPS2_GPU /DPS2_SDL_GPU /Iruntime/include /Irecomp"
+          if exist "%VSROOT%\VC\Tools\Llvm\x64\bin\clang-cl.exe" (
+            "%VSROOT%\VC\Tools\Llvm\x64\bin\clang-cl.exe" %GS_FLAGS% -Werror=deprecated-declarations runtime/src/gs/gs.cpp
+          ) else (
+            cl %GS_FLAGS% /we4996 runtime/src/gs/gs.cpp
+          )
+          if errorlevel 1 exit /b 1
+          cmake -S . -B build/windows -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=cl -DPS2_BUILD_TESTS=ON -DPS2_SDL_GPU=OFF -DPS2_NATIVE_WGPU=OFF
+          if errorlevel 1 exit /b 1
+          cmake --build build/windows --config Release --target ps2launcher launcher_output_test launcher_progress_test launcher_report_test launcher_storage_test launcher_process_test -- -k 0
+      - name: Check output, processes and game folders
+        run: ctest --test-dir build/windows -C Release -R '^launcher_' --no-tests=error --output-on-failure
+      - name: Open the window
+        shell: bash
+        run: ./build/windows/ps2launcher.exe --screenshot launcher.bmp && test -s launcher.bmp
+      # Outside the developer prompt, the way a launcher started from the desktop does it
+      - name: Update itself
+        shell: bash
+        run: |
+          tests/update_itself.sh build/windows
+          ./build/windows/ps2launcher.exe --screenshot updated.bmp && test -s updated.bmp
+      - uses: actions/upload-artifact@v4
+        with:
+          name: launcher-windows
+          path: launcher.bmp
+
+  unix:
+    name: launcher (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install build dependencies
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update
+            sudo apt-get install -y g++-14 ninja-build libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev libxrender-dev libwayland-dev libxkbcommon-dev libegl-dev libgl-dev libdbus-1-dev zlib1g-dev xvfb xauth
+            echo "CXX=g++-14" >> "$GITHUB_ENV"
+          else
+            command -v ninja || brew install ninja
+          fi
+      - name: Build the launcher
+        run: |
+          cmake -S . -B build/workbench -G Ninja -DCMAKE_BUILD_TYPE=Release -DPS2_BUILD_TESTS=ON -DPS2_SDL_GPU=OFF -DPS2_NATIVE_WGPU=OFF
+          cmake --build build/workbench --target ps2launcher launcher_output_test launcher_progress_test launcher_report_test launcher_storage_test launcher_process_test -- -k 0
+      - name: Check output, processes and game folders
+        run: ctest --test-dir build/workbench -R '^launcher_' --no-tests=error --output-on-failure
+      - name: Open the window
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then run="xvfb-run -a"; fi
+          $run build/workbench/ps2launcher --screenshot launcher.bmp && test -s launcher.bmp
+      - name: Update itself
+        run: tests/update_itself.sh build/workbench
+      - uses: actions/upload-artifact@v4
+        with:
+          name: launcher-${{ matrix.os }}
+          path: launcher.bmp

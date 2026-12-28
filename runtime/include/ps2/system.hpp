@@ -121,6 +121,10 @@ struct WindowTarget {
 bool attach_window(const WindowTarget &target);
 void resize_window(std::uint32_t width, std::uint32_t height);
 bool present_frame();
+// Shows the last presented frame again, for a new overlay or window size while the
+// game stands still, or reads it. Call them on the thread that presents.
+bool present_again();
+bool capture_frame(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height);
 void init_graphics();
 void start_render_thread();
 void start_vu_thread();

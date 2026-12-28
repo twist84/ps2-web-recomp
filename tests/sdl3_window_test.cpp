@@ -1,9 +1,21 @@
+#include "controls.hpp"
+#include "play_time.hpp"
+#include "quick_saves.hpp"
 #include "window.hpp"
 #include "ps2/system.hpp"
 #include "../runtime/src/iop/sio2.hpp"
 
 #include <SDL3/SDL.h>
+#include <array>
+#include <chrono>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <thread>
+
+namespace fs = std::filesystem;
 
 // Poll the emulated digital controller, not merely SDL's open handle.
 static bool check_cross_button(int port, bool pressed)
@@ -24,10 +36,230 @@ static bool check_cross_button(int port, bool pressed)
            ((buttons & 0x40u) == 0u) == pressed;
 }
 
+static bool write(const fs::path& path, const std::string& text)
+{
+    return static_cast<bool>(std::ofstream(path, std::ios::binary) << text);
+}
+
+static std::string read(const fs::path& path)
+{
+    std::ifstream input(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+}
+
+// Quick saves only load into a build with the same code and patches.
+static bool check_game_folder(const fs::path& folder)
+{
+    const auto disc = (folder / "disc.iso").string(), code = (folder / "code.elf").string();
+    std::vector<ps2::Patch> patches{{1, 4, 0x100000u, 1u}};
+    if (!write(code, "one")) { return false; }
+    if (!player::find_game((folder / "other.iso").string(), code, patches).m_folder.empty()) { return false; }
+    const auto game = player::find_game(disc, code, patches);
+    if (game.m_folder != folder || game.m_name != folder.filename().string() || player::save_problem(game).empty()) { return false; }
+    if (!write(player::unfinished_save(game), "state") || !player::keep_save(game) || !player::save_problem(game).empty() ||
+        !read(player::quick_save(game)).starts_with("state") || fs::exists(player::unfinished_save(game)))
+    {
+        return false;
+    }
+    patches[0].value = 2;
+    if (player::save_problem(player::find_game(disc, code, patches)).empty()) { return false; }
+    patches[0].value = 1;
+    if (!player::save_problem(player::find_game(disc, code, patches)).empty() || !write(code, "two") ||
+        player::save_problem(player::find_game(disc, code, patches)).empty() || !write(player::quick_save(game), "cut") ||
+        player::save_problem(game).empty())
+    {
+        return false;
+    }
+    // Each slot has its own state and picture, and a save without a picture does not keep the last one's.
+    if (!write(code, "one") || player::save_problem(game, 2) != "Slot 2 is empty" || player::slot_text(game, 2) != "Slot 2: empty") { return false; }
+    std::vector<std::uint32_t> view(640 * 448, 0xff00ff00u);
+    player::write_save_picture(game, view, 640, 448, 4.0f / 3.0f);
+    if (!write(player::unfinished_save(game), "second") || !player::keep_save(game, 2) || !player::save_problem(game, 2).empty() ||
+        !read(player::quick_save(game, 2)).starts_with("second") || read(player::quick_save(game)) != "cut" ||
+        player::slot_text(game, 2).size() < 20 || quick_saves::latest(folder) != 2 ||
+        (!fs::exists(quick_saves::picture(folder, 2)) && !fs::exists(quick_saves::picture(folder, 2, false))) ||
+        !write(player::unfinished_save(game), "again") || !player::keep_save(game, 2) ||
+        fs::exists(quick_saves::picture(folder, 2)) || fs::exists(quick_saves::picture(folder, 2, false)))
+    {
+        return false;
+    }
+    if (!quick_saves::erase(folder, 2) || fs::exists(player::quick_save(game, 2)) || !fs::exists(player::quick_save(game))) { return false; }
+    if (player::read_volume(game) != 100) { return false; }
+    player::write_volume(game, 30);
+    if (player::read_volume(game) != 30) { return false; }
+    std::vector<std::uint32_t> pixels(640 * 448, 0xff0000ffu);
+    const auto first = player::write_screenshot(game, pixels, 640, 448, 4.0f / 3.0f);
+    const auto second = player::write_screenshot(game, pixels, 512, 448, 4.0f / 3.0f);
+    if (first.empty() || second.empty() || first == second || !fs::file_size(folder / "screenshots" / first)) { return false; }
+#if SDL_VERSION_ATLEAST(3, 4, 0)
+    SDL_Surface* wide = SDL_LoadPNG((folder / "screenshots" / first).string().c_str());
+    SDL_Surface* narrow = SDL_LoadPNG((folder / "screenshots" / second).string().c_str());
+    Uint8 red = 0, green = 0;
+    const bool ok = wide && narrow && wide->w == 640 && wide->h == 480 && narrow->w == 597 && narrow->h == 448 &&
+                    SDL_ReadSurfacePixel(wide, 320, 240, &red, &green, nullptr, nullptr) && red == 255 && green == 0;
+    SDL_DestroySurface(wide);
+    SDL_DestroySurface(narrow);
+    if (!ok) { return false; }
+#endif
+    const auto overlay = player::draw_overlay("Paused\nI");
+    return overlay.width > 40 && overlay.width <= 48 && overlay.height > 10 && overlay.height <= 18 &&
+           player::draw_overlay("").height == 0;
+}
+
+// Files, and changes made in the launcher.
+static bool check_controls_file(const fs::path& folder)
+{
+    using enum controls::e_control;
+    const auto game = folder / "game";
+    std::error_code ec;
+    if (!fs::create_directories(game)) { return false; }
+    std::vector<std::string> problems;
+    if (controls::for_game(game, problems) != controls::defaults()) { return false; }
+    auto shared = controls::defaults();
+    shared.m_deadzone = 25;
+    // Taking another control's only input swaps the two.
+    controls::bind_pad(shared, cross, {0, SDL_GAMEPAD_BUTTON_EAST});
+    if (shared[circle].m_pad != std::vector<controls::s_pad_input>{{0, SDL_GAMEPAD_BUTTON_SOUTH}}) { return false; }
+    // One of several is just gone from the other.
+    controls::bind_key(shared, cross, SDL_SCANCODE_KP_8);
+    if (shared[right_stick_up].m_keys != std::vector{SDL_SCANCODE_8} || controls::uses_key(shared, SDL_SCANCODE_Z)) { return false; }
+    controls::bind_pad(shared, l2, {-1, SDL_GAMEPAD_AXIS_RIGHTY});
+    shared[select] = {};
+    if (!controls::save(controls::shared_file(game), shared) || controls::for_game(game, problems) != shared) { return false; }
+    auto own = shared;
+    own.m_deadzone = 0;
+    if (!controls::save(controls::own_file(game), own) || controls::for_game(game, problems) != own || !problems.empty()) { return false; }
+    // Every key with a name comes back from it. Return2, which no keyboard has, shares Return's.
+    for (int i = 1; i < SDL_SCANCODE_COUNT; ++i)
+    {
+        const auto key = static_cast<SDL_Scancode>(i);
+        const std::string name = SDL_GetScancodeName(key);
+        if (!name.empty() && key != SDL_SCANCODE_RETURN2 && SDL_GetScancodeFromName(name.c_str()) != key) { return false; }
+    }
+    if (!write(controls::own_file(game), "# mine\r\nkey cross Left Shift\r\nkey jump A\nkey circle Nothing\npad l1 +lefttrigger\n"
+                                         "pad l1 leftx\npad r1 +leftx\ndeadzone 200\ndeadzone 7\n"))
+    {
+        return false;
+    }
+    const auto edited = controls::for_game(game, problems);
+    const bool ok = problems.size() == 5 && edited.m_deadzone == 7 && edited[l1].m_pad.empty() && edited[r1].m_pad.size() == 1 &&
+                    edited[cross].m_keys == std::vector{SDL_SCANCODE_LSHIFT};
+    fs::remove(controls::shared_file(game), ec);
+    return ok;
+}
+
+// What the controls make of a keyboard and a gamepad.
+static bool check_controls_input(SDL_Gamepad* pad, SDL_Joystick* joystick)
+{
+    using enum controls::e_control;
+    const auto bit = [](controls::e_control control) { return 1u << static_cast<unsigned>(control); };
+    std::array<bool, SDL_SCANCODE_COUNT> keys{};
+    auto set = controls::defaults();
+    const auto axis = [&](SDL_GamepadAxis which, int value)
+    {
+        SDL_SetJoystickVirtualAxis(joystick, which, static_cast<Sint16>(value));
+        SDL_UpdateGamepads();
+    };
+    // The keyboard and a gamepad at rest
+    axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, -32768);
+    axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, -32768);
+    if (controls::read(set, keys.data(), pad) != controls::read(set, nullptr, nullptr)) { return false; }
+    keys[SDL_SCANCODE_E] = keys[SDL_SCANCODE_KP_4] = keys[SDL_SCANCODE_I] = true;
+    auto port = controls::read(set, keys.data(), nullptr);
+    if (port.m_pressed != bit(l3) || port.m_sticks != std::array<std::uint8_t, 4>{0x00, 0x80, 0x80, 0x00}) { return false; }
+    keys = {};
+    // Drift within the deadzone is gone, and the ends stay where they were.
+    axis(SDL_GAMEPAD_AXIS_LEFTX, 3000);
+    if (controls::read(set, nullptr, pad).m_sticks[2] != 0x80) { return false; }
+    set.m_deadzone = 0;
+    if (controls::read(set, nullptr, pad).m_sticks[2] != (3000 + 32768) >> 8) { return false; }
+    set.m_deadzone = 10;
+    axis(SDL_GAMEPAD_AXIS_LEFTX, 32767);
+    if (controls::read(set, nullptr, pad).m_sticks[2] != 0xFF) { return false; }
+    axis(SDL_GAMEPAD_AXIS_LEFTX, -32768);
+    if (controls::read(set, nullptr, pad).m_sticks[2] != 0x00) { return false; }
+    // A stick can press a button, and a trigger passes its pressure on to whatever it drives.
+    controls::bind_pad(set, up, {-1, SDL_GAMEPAD_AXIS_LEFTX});
+    controls::bind_pad(set, cross, {1, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER});
+    axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 0);
+    port = controls::read(set, nullptr, pad);
+    const auto pressure = port.m_pressure[static_cast<std::size_t>(cross)];
+    axis(SDL_GAMEPAD_AXIS_LEFTX, 0);
+    axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, -32768);
+    return port.m_pressed == (bit(up) | bit(cross)) && port.m_sticks[2] == 0x80 && pressure > 100 && pressure < 150 &&
+           controls::read(set, nullptr, pad).m_pressed == 0;
+}
+
+static void press(SDL_Keycode key, SDL_Scancode place = SDL_SCANCODE_UNKNOWN)
+{
+    SDL_Event event{};
+    event.type = SDL_EVENT_KEY_DOWN;
+    event.key.key = key;
+    event.key.scancode = place;
+    event.key.down = true;
+    SDL_PushEvent(&event);
+}
+
+// How long one emulated frame takes while something else happens after 200 ms.
+static Uint64 frame_time(const std::function<void()>& later)
+{
+    std::thread other([&later]
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        later();
+    });
+    const Uint64 start = SDL_GetTicks();
+    ps2::g_options.on_vblank();
+    const Uint64 end = SDL_GetTicks();
+    other.join();
+    return end - start;
+}
+
+static bool check_hotkeys(const fs::path& folder)
+{
+    // A key the game was given does nothing else.
+    press(SDLK_MINUS, SDL_SCANCODE_MINUS);
+    ps2::g_options.on_vblank();
+    if (read(folder / "volume.txt") != "30\n") { return false; }
+    press(SDLK_MINUS, SDL_SCANCODE_KP_MINUS);
+    ps2::g_options.on_vblank();
+    if (read(folder / "volume.txt") != "20\n") { return false; }
+    press(SDLK_P);
+    if (frame_time([] { press(SDLK_P); }) < 190) { return false; }
+    // Closing the window must not wait for the game to go on.
+    press(SDLK_P);
+    const auto closed = frame_time([]
+    {
+        SDL_Event event{};
+        event.type = SDL_EVENT_QUIT;
+        SDL_PushEvent(&event);
+    });
+    return closed >= 190 && ps2::halted();
+}
+
 int main()
 {
-    if (!open_window(false)) { return 1; }
-    const int result = run_window([] {
+    std::error_code ec;
+    const fs::path folder = fs::temp_directory_path() / ("ps2-window-test-" + std::to_string(SDL_GetPerformanceCounter()));
+    if (!fs::create_directories(folder)) { return 1; }
+    if (!check_game_folder(folder))
+    {
+        std::fprintf(stderr, "Game folder check failed\n");
+        fs::remove_all(folder, ec);
+        return 1;
+    }
+    // The game's own controls, with cross and circle swapped and L1 on a key that also sets the volume
+    auto swapped = controls::defaults();
+    controls::bind_pad(swapped, controls::e_control::cross, {0, SDL_GAMEPAD_BUTTON_EAST});
+    controls::bind_key(swapped, controls::e_control::l1, SDL_SCANCODE_MINUS);
+    if (!check_controls_file(folder) || !controls::save(controls::own_file(folder), swapped))
+    {
+        std::fprintf(stderr, "Controls file check failed\n");
+        fs::remove_all(folder, ec);
+        return 1;
+    }
+    if (!open_window({false, false, {folder, "test", 0}, 0, {}})) { return 1; }
+    const int result = run_window([&folder] {
         int count = 0;
         SDL_Window **windows = SDL_GetWindows(&count);
         SDL_Renderer *renderer = count == 1 ? SDL_GetRenderer(windows[0]) : nullptr;
@@ -65,14 +297,14 @@ int main()
         ps2::g_options.on_vblank();
         SDL_Gamepad *pad = SDL_GetGamepadFromID(id);
         SDL_Joystick *joystick = pad ? SDL_GetGamepadJoystick(pad) : nullptr;
-        if (!joystick || !SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_SOUTH, true))
+        if (!joystick || !SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_EAST, true))
         {
             std::fprintf(stderr, "Virtual gamepad button press failed: %s\n", SDL_GetError());
             return 1;
         }
         ps2::g_options.on_vblank();
         if (!check_cross_button(pads, true) ||
-            !SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_SOUTH, false))
+            !SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_EAST, false))
         {
             std::fprintf(stderr, "Guest controller press failed\n");
             return 1;
@@ -81,6 +313,11 @@ int main()
         if (!check_cross_button(pads, false))
         {
             std::fprintf(stderr, "Guest controller release failed\n");
+            return 1;
+        }
+        if (!check_controls_input(pad, joystick))
+        {
+            std::fprintf(stderr, "Controls check failed\n");
             return 1;
         }
         // Occupy both ports and leave one controller waiting for a free slot.
@@ -103,7 +340,18 @@ int main()
         SDL_DetachVirtualJoystick(spare);
         if (second) { SDL_DetachVirtualJoystick(second); }
         ps2::g_options.on_vblank();
+        if (play_time::read(folder).m_last == 0)
+        {
+            std::fprintf(stderr, "Play time was not written\n");
+            return 1;
+        }
+        if (!check_hotkeys(folder))
+        {
+            std::fprintf(stderr, "Hotkey check failed\n");
+            return 1;
+        }
         return 0;
     });
+    fs::remove_all(folder, ec);
     return result || SDL_WasInit(0) != 0;
 }
