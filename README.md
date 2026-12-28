@@ -215,6 +215,8 @@ These keys work while a native game runs, and F1 lists them on the screen:
 
 The menu works with any gamepad: the d-pad or left stick moves, cross or Start chooses, circle goes back. It uses whatever drives Start and Select in the controls. The game does not see the two buttons then. If other buttons are held as well, only the game gets them, because many games restart that way.
 
+When the gamepad you play with disconnects, the game waits until it is back. P goes on without it.
+
 A game has five quick save slots, `slot-1.state` to `slot-5.state` in `games/mygame/quick-saves`, each with a small picture beside it. Saves from before that folder move into it by themselves. It starts with the slot that was saved last, and `--quick-load 2` starts from a slot. Closing the window saves the game as well, as `continue.state`, and `--continue` or **Continue** in the launcher goes on from there. A look of less than half a minute at the start of the game does not replace it. Close the window a second time to leave at once, or start with `--no-save-on-close`. Screenshots go to `games/mygame/screenshots`. A quick save only loads into the game with the executable and patches it was made with; after applying or disabling patches the runner refuses it. The memory card is not part of it, so loading does not undo a save made in the game. `--pause-unfocused` pauses while another window has the focus. Quick saves, screenshots and the kept volume need the game's folder, which the runner knows from `--disc`.
 
 The launcher's **Controls** page changes the keys, the gamepad buttons and the stick deadzone. It writes `games/controls.txt` for all games or `games/mygame/controls.txt` for one, which then ignores the shared file. Both are plain text and can be written by hand:

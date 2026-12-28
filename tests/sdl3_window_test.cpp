@@ -407,7 +407,20 @@ int main()
             std::fprintf(stderr, "Waiting gamepad did not take the free port\n");
             return 1;
         }
+        // A gamepad that nobody touched may go. One that plays holds the game until it is back.
+        SDL_Joystick* playing = SDL_GetGamepadJoystick(SDL_GetGamepadFromID(spare));
+        SDL_SetJoystickVirtualButton(playing, SDL_GAMEPAD_BUTTON_EAST, true);
+        ps2::g_options.on_vblank();
         SDL_DetachVirtualJoystick(spare);
+        SDL_JoystickID returned = 0;
+        const auto away = frame_time([&] { returned = SDL_AttachVirtualJoystick(&desc); });
+        SDL_DetachVirtualJoystick(returned);
+        const auto refused = frame_time([] { press(SDLK_P); });
+        if (away < 190 || refused < 190 || !returned)
+        {
+            std::fprintf(stderr, "A lost gamepad did not hold the game\n");
+            return 1;
+        }
         if (second) { SDL_DetachVirtualJoystick(second); }
         ps2::g_options.on_vblank();
         if (play_time::read(folder).m_last == 0)

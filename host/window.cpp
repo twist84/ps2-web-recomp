@@ -42,6 +42,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -81,7 +82,7 @@ std::mutex g_message_mutex;
 std::string g_message;
 Uint64 g_message_until = 0;
 std::string g_overlay_text;
-bool g_help = false, g_stats = false, g_muted = false, g_redraw = false, g_unfocused_pause = false;
+bool g_help = false, g_stats = false, g_muted = false, g_redraw = false;
 std::atomic<bool> g_reload_pads{false};
 int g_volume = 100;
 int g_slot = 1;
@@ -89,6 +90,13 @@ std::thread g_screenshot;
 // How many frames a held game may still run. A save or load that was asked for happens between two.
 std::atomic<int> g_steps{0};
 std::atomic<bool> g_paused{false}, g_fast{false}, g_closing{false}, g_restart_stats{false};
+
+// A pause that ends by itself when its reason is gone
+enum class e_wait { none, focus, pad };
+e_wait g_wait = e_wait::none;
+// The gamepad is what the player last used in this port.
+bool g_pad_used[2] = {};
+bool g_pad_lost[2] = {};
 
 // The menu over the game. Only the thread that handles events touches it.
 enum class e_item { resume, save, load, slot, volume, fullscreen, screenshot, save_and_quit, quit };
@@ -113,7 +121,7 @@ bool refresh_overlay() {
     else {
         const std::lock_guard<std::mutex> lock(g_message_mutex);
         if (SDL_GetTicks() < g_message_until) text = g_message;
-        if (const char *state = g_closing ? nullptr : g_paused ? "Paused" : g_fast ? "Fast-forward" : nullptr) text += (text.empty() ? "" : "\n") + std::string(state);
+        if (const char *state = g_closing ? nullptr : g_wait == e_wait::pad ? "Gamepad disconnected\nConnect it again, or press P to go on" : g_paused ? "Paused" : g_fast ? "Fast-forward" : nullptr) text += (text.empty() ? "" : "\n") + std::string(state);
     }
     if (text == g_overlay_text) return false;
     g_overlay_text = text;
@@ -124,7 +132,7 @@ bool refresh_overlay() {
 void pause_game(bool paused) {
     if (paused == g_paused) return;
     g_paused = paused;
-    g_unfocused_pause = false;
+    g_wait = e_wait::none;
     if (!paused) g_restart_stats = true;
 }
 
@@ -315,9 +323,9 @@ void open_menu() {
     if (g_menu || g_closing) return;
     g_menu = true;
     g_item = e_item::resume;
-    g_paused_before_menu = g_paused && !g_unfocused_pause;
+    g_paused_before_menu = g_paused && g_wait == e_wait::none;
     pause_game(true);
-    g_unfocused_pause = false;
+    g_wait = e_wait::none;
     for (int port = 0; port < 2; ++port) g_moves[port].reset(read_port(port));
 }
 
@@ -505,6 +513,41 @@ void fill_free_ports()
     SDL_free(ids);
 }
 
+// Holds the game while the gamepad that plays it is away.
+void watch_pads(bool left)
+{
+    bool away = false;
+    for (int port = 0; port < 2; ++port)
+    {
+        if (g_pad_lost[port] && g_pads[port])
+        {
+            g_pad_lost[port] = false;
+            g_pad_used[port] = true;
+        }
+        away = away || g_pad_lost[port];
+    }
+    if (away)
+    {
+        if (!left || g_closing || (g_paused && g_wait != e_wait::focus)) { return; }
+        pause_game(true);
+        g_wait = e_wait::pad;
+    }
+    else if (g_wait == e_wait::pad)
+    {
+        const bool elsewhere = g_window_options.m_pause_unfocused && !(SDL_GetWindowFlags(g_window) & SDL_WINDOW_INPUT_FOCUS);
+        if (elsewhere) { g_wait = e_wait::focus; }
+        else { pause_game(false); }
+    }
+}
+
+// Remembers whether the player uses the gamepad or the keyboard.
+void note_use(int port)
+{
+    static const auto rest = controls::read(controls::defaults(), nullptr, nullptr);
+    if (g_pads[port] && controls::read(g_controls, nullptr, g_pads[port]) != rest) { g_pad_used[port] = true; }
+    else if (port == 0 && controls::read(g_controls, SDL_GetKeyboardState(nullptr), nullptr) != rest) { g_pad_used[port] = false; }
+}
+
 void poll_port(int port) {
     static bool plugged[2] = {};
     SDL_Gamepad *pad = g_pads[port];
@@ -512,6 +555,7 @@ void poll_port(int port) {
         plugged[port] = pad != nullptr;
         ps2::set_pad_connected(port, plugged[port]);
     }
+    note_use(port);
     auto state = read_port(port);
     const Uint64 now = SDL_GetTicks();
     state.m_pressed = g_buttons[port].filter(state.m_pressed, now);
@@ -555,16 +599,16 @@ void count_play_time(bool ending)
 
 void poll() {
     count_play_time(false);
-    bool refresh_pads = false;
+    bool refresh_pads = false, pad_left = false;
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
         if (e.type == SDL_EVENT_QUIT) close_game(saves_on_close());
         if (e.type == SDL_EVENT_KEY_DOWN) press_hotkey(e.key);
         if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST && g_window_options.m_pause_unfocused && !g_paused) {
             pause_game(true);
-            g_unfocused_pause = true;
+            g_wait = e_wait::focus;
         }
-        if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED && g_unfocused_pause) pause_game(false);
+        if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED && g_wait == e_wait::focus) pause_game(false);
         if (e.type == SDL_EVENT_WINDOW_EXPOSED || e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) g_redraw = true;
         if (e.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN) { SDL_HideCursor(); }
         if (e.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN) { SDL_ShowCursor(); }
@@ -575,15 +619,21 @@ void poll() {
         }
         if (e.type == SDL_EVENT_GAMEPAD_ADDED) { refresh_pads = true; }
         if (e.type == SDL_EVENT_GAMEPAD_REMOVED)
-            for (SDL_Gamepad *&pad : g_pads)
-                if (pad && e.gdevice.which == SDL_GetGamepadID(pad)) {
+            for (int port = 0; port < 2; ++port)
+                if (SDL_Gamepad *&pad = g_pads[port]; pad && e.gdevice.which == SDL_GetGamepadID(pad)) {
                     SDL_CloseGamepad(pad);
                     pad = nullptr;
                     refresh_pads = true;
+                    g_pad_lost[port] = std::exchange(g_pad_used[port], false);
+                    pad_left = pad_left || g_pad_lost[port];
                 }
     }
     continue_closing();
-    if (refresh_pads) { fill_free_ports(); }
+    if (refresh_pads)
+    {
+        fill_free_ports();
+        watch_pads(pad_left);
+    }
     const bool fast = SDL_GetKeyboardState(nullptr)[SDL_SCANCODE_TAB] && !controls::uses_key(g_controls, SDL_SCANCODE_TAB) &&
                       !(SDL_GetModState() & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI));
     if (fast != g_fast) g_fast = fast;
