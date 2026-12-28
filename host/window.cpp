@@ -206,6 +206,11 @@ void take_save_picture() {
     if (current_picture(pixels, width, height)) player::write_save_picture(g_window_options.m_game, pixels, width, height, ps2::g_options.display_aspect());
 }
 
+// Asked for while the game was saving by itself, and done right after that
+enum class e_state { none, save, load };
+e_state g_asked = e_state::none;
+std::atomic<bool> g_autosaving{false};
+
 void quick_state(bool loading) {
     const player::s_game &game = g_window_options.m_game;
     if (game.m_folder.empty()) return show_message("Quick saves need a game folder");
@@ -213,7 +218,11 @@ void quick_state(bool loading) {
         if (const std::string problem = player::save_problem(game, g_slot); !problem.empty()) return show_message(problem);
     static std::string path;
     static int slot;
-    if (g_closing || g_state_busy.exchange(true)) return;
+    if (g_closing) return;
+    if (g_state_busy.exchange(true)) {
+        if (g_autosaving) g_asked = loading ? e_state::load : e_state::save;
+        return;
+    }
     slot = g_slot;
     path = (loading ? player::quick_save(game, slot) : player::unfinished_save(game)).string();
     if (!loading) take_save_picture();
@@ -231,12 +240,44 @@ void quick_state(bool loading) {
     else if (g_paused) g_steps = loading ? 2 : 1;
 }
 
+bool can_save() { return !g_window_options.m_game.m_folder.empty() && ps2::frame_count() != 0; }
+
+// The save to continue from is also written while playing, for when the game or the computer
+// crashes. Writing to the disk takes a while, so a thread does that and the game goes on.
+constexpr Uint64 kAutosaveMs = 5 * 60 * 1000;
+std::vector<std::uint8_t> g_autosave_state;
+std::thread g_autosave;
+
+void autosave() {
+    static Uint64 last = 0, played = 0;
+    const Uint64 now = SDL_GetTicks(), passed = now - last;
+    last = now;
+    if (g_asked != e_state::none && !g_state_busy) quick_state(std::exchange(g_asked, e_state::none) == e_state::load);
+    if (g_paused || g_closing || !g_window_options.m_save_on_close) return;
+    // Not the time that the computer slept
+    played += std::min<Uint64>(passed, 1000);
+    if (played < kAutosaveMs || !can_save() || ps2::halted() || g_state_busy.exchange(true)) return;
+    played = 0;
+    g_autosaving = true;
+    // Makes the folder for the picture too.
+    player::unfinished_save(g_window_options.m_game);
+    take_save_picture();
+    const bool asked = ps2::request_state_copy(&g_autosave_state, [](bool success) {
+        if (g_autosave.joinable()) g_autosave.join();
+        g_autosave = std::thread([success] {
+            const player::s_game &game = g_window_options.m_game;
+            if (!success || !player::write_unfinished(game, g_autosave_state) || !player::keep_save(game, quick_saves::k_continue)) std::fprintf(stderr, "[window] Could not save the game by itself\n");
+            g_state_busy = false;
+            g_autosaving = false;
+        });
+    });
+    if (!asked) g_autosaving = g_state_busy = false;
+}
+
 // A game that hangs never saves, and still has to close.
 constexpr Uint64 kCloseMs = 10000;
 Uint64 g_opened = 0, g_close_by = 0;
 bool g_close_saving = false;
-
-bool can_save() { return !g_window_options.m_game.m_folder.empty() && ps2::frame_count() != 0; }
 
 bool saves_on_close() {
     if (!g_window_options.m_save_on_close || !can_save()) return false;
@@ -758,6 +799,7 @@ void poll() {
                 }
     }
     continue_closing();
+    autosave();
     if (refresh_pads)
     {
         fill_free_ports();
@@ -1036,6 +1078,7 @@ void close_window()
     keep_place();
     ps2::set_audio_sink({});
     if (g_screenshot.joinable()) { g_screenshot.join(); }
+    if (g_autosave.joinable()) { g_autosave.join(); }
     if (g_audio) { SDL_DestroyAudioStream(g_audio); }
     g_audio = nullptr;
     g_audio_stalled = false;
@@ -1110,6 +1153,8 @@ bool open_window(const s_window_options &options)
     std::vector<std::string> problems;
     g_controls = controls::for_game(options.m_game.m_folder, problems);
     for (const auto &problem : problems) std::fprintf(stderr, "[window] controls.txt: %s\n", problem.c_str());
+    // Memory that is new costs the most time when it is first written, so do that before the game runs.
+    if (options.m_save_on_close && !options.m_game.m_folder.empty()) { g_autosave_state.resize(48u << 20); }
     g_resumed = options.m_resumed;
     g_opened = SDL_GetTicks();
     g_slot = options.m_slot ? options.m_slot : quick_saves::latest(options.m_game.m_folder);

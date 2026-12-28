@@ -10,7 +10,7 @@ namespace quick_saves
 namespace fs = std::filesystem;
 
 inline constexpr int k_slots = 5;
-// Written when the game is closed, next to the slots that the player chooses
+// Written when the game is closed and every few minutes while it runs, next to the slots that the player chooses
 inline constexpr int k_continue = 0;
 
 inline fs::path folder_of(const fs::path& game) { return game / "quick-saves"; }

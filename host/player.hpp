@@ -32,6 +32,8 @@ std::uint64_t fingerprint(const std::string& executable, const std::vector<ps2::
 std::filesystem::path quick_save(const s_game& game, int slot = 1);
 // Makes the folder for it as well.
 std::filesystem::path unfinished_save(const s_game& game);
+// Writes a copy of the game's state there.
+bool write_unfinished(const s_game& game, const std::vector<std::uint8_t>& state);
 // Keeps a small picture for the save that is about to be made.
 void write_save_picture(const s_game& game, std::vector<std::uint32_t>& pixels, std::uint32_t width, std::uint32_t height, float aspect);
 // Marks the state written to unfinished_save() with the game's build and puts it and its picture in the slot.

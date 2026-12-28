@@ -119,6 +119,14 @@ fs::path unfinished_save(const s_game& game)
     return folder / "state.tmp";
 }
 
+bool write_unfinished(const s_game& game, const std::vector<std::uint8_t>& state)
+{
+    std::ofstream output(unfinished_save(game), std::ios::binary);
+    output.write(reinterpret_cast<const char*>(state.data()), static_cast<std::streamsize>(state.size()));
+    output.close();
+    return output.good();
+}
+
 void write_save_picture(const s_game& game, std::vector<std::uint32_t>& pixels, std::uint32_t width, std::uint32_t height, float aspect)
 {
     constexpr float widest = 480;

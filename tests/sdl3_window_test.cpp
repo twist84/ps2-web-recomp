@@ -85,6 +85,12 @@ static bool check_game_folder(const fs::path& folder)
     {
         return false;
     }
+    // A copy of the state in memory ends up as the same kind of save.
+    if (!player::write_unfinished(game, {'c', 'o', 'p', 'y'}) || !player::keep_save(game, 3) || !player::save_problem(game, 3).empty() ||
+        !read(player::quick_save(game, 3)).starts_with("copy") || !quick_saves::erase(folder, 3))
+    {
+        return false;
+    }
     // The save from closing is not one of the slots.
     if (player::save_problem(game, quick_saves::k_continue).empty() || !write(player::unfinished_save(game), "closed") ||
         !player::keep_save(game, quick_saves::k_continue) || !player::save_problem(game, quick_saves::k_continue).empty() ||

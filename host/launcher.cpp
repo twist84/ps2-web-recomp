@@ -3036,7 +3036,7 @@ void c_launcher::draw_saves()
     {
         const auto& time = m_slots[static_cast<std::size_t>(slot)];
         ImGui::PushID(slot);
-        if (row((slot == quick_saves::k_continue ? std::string("Closed") : std::to_string(slot) + "    ") + "    " + (time.empty() ? "Empty" : time), slot == m_slot, px(25), 8, ImGuiSelectableFlags_SelectOnNav) && slot != m_slot)
+        if (row((slot == quick_saves::k_continue ? std::string("Auto") : std::to_string(slot) + "    ") + "    " + (time.empty() ? "Empty" : time), slot == m_slot, px(25), 8, ImGuiSelectableFlags_SelectOnNav) && slot != m_slot)
         {
             show_slot(slot);
         }
@@ -3053,7 +3053,7 @@ void c_launcher::draw_saves()
     }
     if (button("Delete...", left + 162, 308, 100, 40, false, !busy() && saved))
     {
-        m_dialog = s_dialog{"Quick save", (m_slot == quick_saves::k_continue ? std::string("Delete the save from closing ") : "Delete the quick save in slot " + std::to_string(m_slot) + " of ") + title(m_selected) + "?\n\nThis cannot be undone.", "Delete",
+        m_dialog = s_dialog{"Quick save", (m_slot == quick_saves::k_continue ? std::string("Delete the automatic save of ") : "Delete the quick save in slot " + std::to_string(m_slot) + " of ") + title(m_selected) + "?\n\nThis cannot be undone.", "Delete",
             [this, folder, slot = m_slot]
             {
                 const bool gone = quick_saves::erase(folder, slot);
@@ -3063,7 +3063,7 @@ void c_launcher::draw_saves()
                 report("Quick save deleted", false);
             }};
     }
-    label("F5 saves and F9 loads. F6 and F7 choose the slot.", left + 1, 362, 440, 24, k_small, k_muted);
+    label("Auto is written while you play and when you close the game.", left + 1, 362, 440, 24, k_small, k_muted);
 }
 
 void c_launcher::draw_space()

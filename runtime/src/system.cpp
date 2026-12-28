@@ -63,6 +63,8 @@ std::atomic<int> g_state_operation{0};
 std::mutex g_state_mutex;
 std::string g_state_path;
 void (*g_state_complete)(bool, bool) = nullptr;
+std::vector<std::uint8_t> *g_state_copy = nullptr;
+void (*g_state_copied)(bool) = nullptr;
 
 std::atomic<std::uint32_t> g_video_options{0};
 
@@ -262,6 +264,15 @@ bool request_state_operation(bool loading, const char *path, void (*complete)(bo
     return true;
 }
 
+bool request_state_copy(std::vector<std::uint8_t> *copy, void (*complete)(bool)) {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    if (g_state_operation.load(std::memory_order_acquire)) return false;
+    g_state_copy = copy;
+    g_state_copied = complete;
+    g_state_operation.store(3, std::memory_order_release);
+    return true;
+}
+
 void set_video_options(std::uint32_t options) { g_video_options.store(options, std::memory_order_relaxed); }
 std::uint32_t video_options() { return g_video_options.load(std::memory_order_relaxed); }
 
@@ -337,9 +348,28 @@ void machine_state(state::Stream &s) {
 
 }
 
+// Main memory, and what else a game's state usually holds. Growing to it step by
+// step takes longer than the copying.
+constexpr std::size_t kStateReserve = kRamSize + (16u << 20);
+
+bool copy_state(std::vector<std::uint8_t> &copy) {
+    state::Writer w(std::move(copy));
+    bool ok = true;
+    try {
+        w.out.reserve(kStateReserve);
+        machine_state(w);
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "[state] cannot save: %s\n", e.what());
+        ok = false;
+    }
+    copy = std::move(w.out);
+    return ok;
+}
+
 bool save_state(const std::string &path) {
     try {
         state::Writer w;
+        w.out.reserve(kStateReserve);
         machine_state(w);
         std::ofstream out(path, std::ios::binary);
         out.write(reinterpret_cast<const char *>(w.out.data()), static_cast<std::streamsize>(w.out.size()));
@@ -503,11 +533,13 @@ int run() {
         if (const int operation = g_state_operation.load(std::memory_order_acquire)) {
             // Request fields stay immutable until completion; never serialize
             // from the browser thread while the emulated CPUs are running.
-            const bool loading = operation == 2;
-            const bool success = loading ? load_state(g_state_path) : save_state(g_state_path);
+            const bool loading = operation == 2, copying = operation == 3;
+            const bool success = copying ? copy_state(*g_state_copy) : loading ? load_state(g_state_path) : save_state(g_state_path);
             const auto complete = g_state_complete;
+            const auto copied = g_state_copied;
             g_state_operation.store(0, std::memory_order_release);
-            if (complete) complete(loading, success);
+            if (copying) copied(success);
+            else if (complete) complete(loading, success);
             // A malformed state may have partially replaced machine memory.
             if (loading && !success) halt("Quick load failed. Reload the player to continue safely.");
             if (g_halted) break;
