@@ -1,11 +1,13 @@
 #undef NDEBUG
 #include "../host/card_files.hpp"
 #include "../host/disk_space.hpp"
+#include "../host/game_backup.hpp"
 #include "../host/game_move.hpp"
 #include "../host/game_title.hpp"
 #include "../host/library_view.hpp"
 #include "../host/quick_saves.hpp"
 #include "../host/play_time.hpp"
+#include "../host/screenshots.hpp"
 
 #include <cassert>
 #include <chrono>
@@ -287,6 +289,27 @@ int main()
     assert(std::distance(fs::directory_iterator(base / "backups"), {}) == 2 && fs::exists(base / "backups/a-20260131-235959.zip"));
     assert(fs::exists(base / "backups/a-b-20260131-235959.zip.partial/file"));
     assert(game_files::remove_unfinished(base, "missing"));
+
+    // Backups tell their game and time, also when the ID looks like part of the time.
+    const auto named = [](const char* name) { return game_backup::named(name); };
+    assert(named("a-b-20260131-235959.zip").m_id == "a-b" && named("a-20260131-235959-12.zip").m_stamp == "2026-01-31_23-59-59");
+    assert(named("a-20260131-235959-20270101-000000.zip").m_id == "a-20260131-235959");
+    for (const char* other : {"a.zip", "-20260131-235959.zip", "a-20260131-235959.zip.partial", "a-20260131-235959-.zip", "a-20260131-235959x.zip"})
+    {
+        assert(named(other).m_id.empty());
+    }
+    write(base / "backups/a-20270131-235959.zip", "xy");
+    const auto backups = game_backup::list(base);
+    assert(backups.size() == 2 && backups[0].m_stamp.starts_with("2027") && backups[0].m_bytes == 2 && backups[1].m_id == "a");
+
+    // Screenshots, newest first
+    for (const char* name : {"2026-01-31_10-20-30.png", "2026-01-31_10-20-30_2.png", "2025-12-31_10-20-30.bmp", "notes.txt"})
+    {
+        write(base / "games/a/screenshots" / name, "x");
+    }
+    const auto shots = screenshots::list(base / "games/a");
+    assert(shots.size() == 3 && shots[0].m_path.filename() == "2026-01-31_10-20-30_2.png" && shots[1].m_text == "31 Jan 2026, 10:20:30");
+    assert(screenshots::list(base / "games/b").empty());
 
     // Play time adds up, and a damaged file starts over.
     const auto played = [&] { return play_time::read(base); };

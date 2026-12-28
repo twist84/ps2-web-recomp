@@ -18,6 +18,7 @@
 #include "path_text.hpp"
 #include "play_time.hpp"
 #include "quick_saves.hpp"
+#include "screenshots.hpp"
 #include "self_update.hpp"
 
 #include <imgui.h>
@@ -80,6 +81,7 @@ constexpr float k_cover_width = 218, k_cover_height = 173;
 constexpr int k_cover_pixels = 1200;
 // The place for a quick save's picture
 constexpr float k_slot_width = 200, k_slot_height = 150;
+constexpr float k_shot_width = 428, k_shot_height = 232;
 
 constexpr std::array k_graphics_names{"PS2_SCALE", "PS2_TEXTURE_UPSCALE", "PS2_SPRITE_CLAMP", "PS2_EDGE_AA", "PS2_NO_DEINTERLACE"};
 // The first follows the game's patch, which ps2ctl knows.
@@ -94,7 +96,7 @@ constexpr std::array<std::array<e_control, 8>, 3> k_control_columns{{
     {e_control::left_stick_up, e_control::left_stick_down, e_control::left_stick_left, e_control::left_stick_right,
      e_control::right_stick_up, e_control::right_stick_down, e_control::right_stick_left, e_control::right_stick_right}}};
 
-enum class e_page { library, add_game, settings, graphics, controls, patches, rename, saves, space, backups };
+enum class e_page { library, add_game, settings, graphics, controls, patches, rename, saves, space, backups, screenshots };
 enum class e_pick { disc, import_patch, patch, more_patches, compiler, destination, cover, card, export_card, backup };
 
 struct s_graphics
@@ -402,6 +404,13 @@ private:
     void play(bool fullscreen);
     // Starts the game from a quick save, or from where it was closed.
     void play_from(int slot);
+    // Reads a picture at its size on screen, so that every pixel is sharp. Null when it cannot be read.
+    SDL_Texture* load_picture(const fs::path& path, float w, float h);
+    // Draws it in the middle of a box.
+    void draw_picture(const SDL_Texture* picture, float x, float y, float w, float h);
+    void show_screenshots();
+    void show_shot(std::size_t index);
+    void draw_screenshots();
     void show_backups();
     void draw_backups();
     void restore(const fs::path& path);
@@ -512,6 +521,9 @@ private:
     bool m_can_continue = false;
     int m_slot = 1;
     SDL_Texture* m_slot_picture = nullptr;
+    std::vector<screenshots::s_shot> m_shots;
+    std::size_t m_shot = 0;
+    SDL_Texture* m_shot_picture = nullptr;
     fs::path m_export;
 
     controls::s_controls m_controls;
@@ -626,6 +638,7 @@ c_launcher::~c_launcher()
     if (m_measurer.joinable()) { m_measurer.join(); }
     SDL_DestroyTexture(m_cover);
     SDL_DestroyTexture(m_slot_picture);
+    SDL_DestroyTexture(m_shot_picture);
     for (auto* pad : m_pads) { SDL_CloseGamepad(pad); }
 }
 
@@ -824,13 +837,9 @@ void c_launcher::load_cover()
     SDL_DestroyTexture(m_cover);
     m_cover = nullptr;
     if (m_selected.empty()) { return; }
-    const float pixels = m_scale * SDL_GetWindowPixelDensity(m_window);
     for (const char* name : k_covers)
     {
-        // At its size on screen, so that every pixel is sharp
-        const auto surface = picture::shrink(picture::load(m_root / "games" / text_path(m_selected) / name),
-            static_cast<int>(k_cover_width * pixels), static_cast<int>(k_cover_height * pixels));
-        if (surface) { m_cover = SDL_CreateTextureFromSurface(m_renderer, surface.get()); }
+        m_cover = load_picture(m_root / "games" / text_path(m_selected) / name, k_cover_width, k_cover_height);
         if (m_cover) { return; }
     }
 }
@@ -1614,13 +1623,125 @@ void c_launcher::show_slot(int slot)
     m_slot = slot;
     SDL_DestroyTexture(m_slot_picture);
     m_slot_picture = nullptr;
-    const float pixels = m_scale * SDL_GetWindowPixelDensity(m_window);
     for (const bool png : {true, false})
     {
-        const auto surface = picture::shrink(picture::load(quick_saves::picture(m_root / "games" / text_path(m_selected), slot, png)),
-            static_cast<int>(k_slot_width * pixels), static_cast<int>(k_slot_height * pixels));
-        if (surface && !m_slot_picture) { m_slot_picture = SDL_CreateTextureFromSurface(m_renderer, surface.get()); }
+        if (!m_slot_picture) { m_slot_picture = load_picture(quick_saves::picture(m_root / "games" / text_path(m_selected), slot, png), k_slot_width, k_slot_height); }
     }
+}
+
+SDL_Texture* c_launcher::load_picture(const fs::path& path, float w, float h)
+{
+    const float pixels = m_scale * SDL_GetWindowPixelDensity(m_window);
+    const auto surface = picture::shrink(picture::load(path), static_cast<int>(w * pixels), static_cast<int>(h * pixels));
+    return surface ? SDL_CreateTextureFromSurface(m_renderer, surface.get()) : nullptr;
+}
+
+void c_launcher::draw_picture(const SDL_Texture* picture, float x, float y, float w, float h)
+{
+    const auto origin = ImGui::GetWindowPos();
+    const auto at = [&](float left, float top) { return ImVec2{origin.x + px(left), origin.y + px(top)}; };
+    ImGui::GetWindowDrawList()->AddRectFilled(at(x, y), at(x + w, y + h), k_panel);
+    if (!picture) { return; }
+    const float density = m_scale * SDL_GetWindowPixelDensity(m_window);
+    const float width = static_cast<float>(picture->w) / density, height = static_cast<float>(picture->h) / density;
+    const float left = x + (w - width) / 2, top = y + (h - height) / 2;
+    ImGui::GetWindowDrawList()->AddImage(static_cast<ImTextureID>(reinterpret_cast<std::intptr_t>(picture)), at(left, top), at(left + width, top + height));
+}
+
+void c_launcher::show_screenshots()
+{
+    m_shots = screenshots::list(m_root / "games" / text_path(m_selected));
+    show_shot(0);
+    if (m_page == e_page::screenshots) { return; }
+    show(e_page::screenshots, nullptr);
+    report("Ready", false);
+}
+
+void c_launcher::show_shot(std::size_t index)
+{
+    m_shot = index;
+    SDL_DestroyTexture(m_shot_picture);
+    m_shot_picture = index < m_shots.size() ? load_picture(m_shots[index].m_path, k_shot_width, k_shot_height) : nullptr;
+}
+
+// Puts a picture on the clipboard, as the two kinds that programs paste.
+static bool copy_picture(const fs::path& path)
+{
+    const auto surface = picture::load(path);
+    if (!surface) { return false; }
+    using t_data = std::array<std::vector<char>, 2>;
+    static constexpr const char* k_kinds[] = {"image/png", "image/bmp"};
+    auto data = std::make_unique<t_data>();
+    const picture::t_surface plain(SDL_ConvertSurface(surface.get(), SDL_PIXELFORMAT_BGR24));
+    for (std::size_t i = 0; plain && i < data->size(); ++i)
+    {
+        SDL_IOStream* stream = SDL_IOFromDynamicMem();
+        if (!stream) { return false; }
+        if (i ? SDL_SaveBMP_IO(plain.get(), stream, false) : SDL_SavePNG_IO(plain.get(), stream, false))
+        {
+            (*data)[i].resize(static_cast<std::size_t>(std::max<Sint64>(SDL_TellIO(stream), 0)));
+            SDL_SeekIO(stream, 0, SDL_IO_SEEK_SET);
+            (*data)[i].resize(SDL_ReadIO(stream, (*data)[i].data(), (*data)[i].size()));
+        }
+        SDL_CloseIO(stream);
+        if ((*data)[i].empty()) { return false; }
+    }
+    if (!plain) { return false; }
+    // SDL asks for the data while this program has the clipboard, and frees it afterwards, also when this fails.
+    return SDL_SetClipboardData([](void* user, const char* kind, std::size_t* size) -> const void*
+    {
+        const auto& parts = *static_cast<const t_data*>(user);
+        *size = 0;
+        if (!kind) { return nullptr; }
+        const auto& part = parts[std::string_view(kind) == k_kinds[0] ? 0 : 1];
+        *size = part.size();
+        return part.data();
+    }, [](void* user) { delete static_cast<t_data*>(user); }, data.release(), const_cast<const char**>(k_kinds), 2);
+}
+
+void c_launcher::draw_screenshots()
+{
+    const float edge = right(), x = edge - 180, left = 278;
+    label("Screenshots    /    " + title(m_selected), 26, 72, edge - 26, 46, k_title, k_ink);
+    ImGui::SetCursorPos({px(k_margin), px(126)});
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
+    ImGui::BeginChild("screenshots", {px(240), px(k_shot_height)}, ImGuiChildFlags_NavFlattened);
+    for (std::size_t i = 0; i < m_shots.size(); ++i)
+    {
+        ImGui::PushID(static_cast<int>(i));
+        if (row(m_shots[i].m_text, i == m_shot, px(29), 8, ImGuiSelectableFlags_SelectOnNav) && i != m_shot) { show_shot(i); }
+        ImGui::PopID();
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+    if (m_shots.empty()) { label("None yet", 34, 128, 200, 28, k_normal, k_muted); }
+    draw_picture(m_shot_picture, left, 126, k_shot_width, k_shot_height);
+    const auto folder = m_root / "games" / text_path(m_selected);
+    const bool any = m_shot < m_shots.size();
+    const auto path = any ? m_shots[m_shot].m_path : fs::path();
+    if (button("Copy", x, 126, 180, 40, any, any))
+    {
+        if (copy_picture(path)) { report("Copied. Paste it anywhere.", false); }
+        else { error("Could not copy the screenshot"); }
+    }
+    if (button("Use as cover", x, 174, 180, 40, false, any)) { set_cover(m_selected, path); }
+    if (button("Open", x, 222, 180, 40, false, any) && !open_path(path)) { error(std::string("Could not open the screenshot: ") + SDL_GetError()); }
+    if (button("Folder", x, 270, 180, 40, false, any) && !open_path(screenshots::folder_of(folder))) { error(std::string("Could not open the folder: ") + SDL_GetError()); }
+    if (button("Delete...", x, 318, 180, 40, false, any))
+    {
+        m_dialog = s_dialog{"Screenshot", "Delete the screenshot from " + m_shots[m_shot].m_text + "?\n\nThis cannot be undone.", "Delete",
+            [this, path, at = m_shot]
+            {
+                std::error_code ec;
+                const bool gone = fs::remove(path, ec);
+                show_screenshots();
+                // The next older one, to go through them
+                if (!m_shots.empty()) { show_shot(std::min(at, m_shots.size() - 1)); }
+                if (!gone) { return error("Could not delete the screenshot"); }
+                report("Screenshot deleted", false);
+            }};
+    }
+    label("F12 takes one while you play, and so does the menu that Esc or Start and Select open.", 27, 364, edge - 27, 24, k_small, k_muted);
 }
 
 void c_launcher::replace_card(const std::string& game, const fs::path& source, const std::string& name)
@@ -2400,6 +2521,7 @@ void c_launcher::draw_game_menu()
         if (ImGui::MenuItem("Play in browser")) { play_in_browser(); }
         ImGui::Separator();
         if (ImGui::MenuItem("Saves...")) { show_saves(); }
+        if (ImGui::MenuItem("Screenshots...")) { show_screenshots(); }
         if (ImGui::MenuItem("Patches...")) { show_patches(); }
         if (ImGui::MenuItem("Options..."))
         {
@@ -2829,16 +2951,7 @@ void c_launcher::draw_saves()
     ImGui::EndDisabled();
     ImGui::EndChild();
     ImGui::PopStyleVar();
-    const auto origin = ImGui::GetWindowPos();
-    const auto at = [&](float x, float y) { return ImVec2{origin.x + px(x), origin.y + px(y)}; };
-    ImGui::GetWindowDrawList()->AddRectFilled(at(left + 244, 146), at(left + 244 + k_slot_width, 146 + k_slot_height), k_panel);
-    if (m_slot_picture)
-    {
-        const float density = m_scale * SDL_GetWindowPixelDensity(m_window);
-        const float w = static_cast<float>(m_slot_picture->w) / density, h = static_cast<float>(m_slot_picture->h) / density;
-        const float x = left + 244 + (k_slot_width - w) / 2, y = 146 + (k_slot_height - h) / 2;
-        ImGui::GetWindowDrawList()->AddImage(static_cast<ImTextureID>(reinterpret_cast<std::intptr_t>(m_slot_picture)), at(x, y), at(x + w, y + h));
-    }
+    draw_picture(m_slot_picture, left + 244, 146, k_slot_width, k_slot_height);
     const bool saved = !m_slots[static_cast<std::size_t>(m_slot)].empty();
     if (button("Play from here", left, 308, 150, 40, saved, !busy() && saved))
     {
@@ -3142,6 +3255,7 @@ void c_launcher::draw()
     case e_page::saves: draw_saves(); break;
     case e_page::space: draw_space(); break;
     case e_page::backups: draw_backups(); break;
+    case e_page::screenshots: draw_screenshots(); break;
     }
     draw_status();
     draw_log();
