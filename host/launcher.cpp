@@ -13,6 +13,7 @@
 #include "game_title.hpp"
 #include "launcher_image.hpp"
 #include "launcher_notice.hpp"
+#include "new_games.hpp"
 #include "launcher_process.hpp"
 #include "launcher_progress.hpp"
 #include "patches.hpp"
@@ -120,6 +121,8 @@ struct s_picked
     std::string m_game;
     std::string m_path;
     std::string m_problem;
+    // Where several can be chosen
+    std::vector<std::string> m_paths;
 };
 
 // Sections of a PNACH file to choose from.
@@ -157,11 +160,12 @@ struct s_dialog
     std::string m_dismiss = "Cancel";
 };
 
-// Building all games, one after another
+// Building or adding games, one after another
 struct s_batch
 {
     std::size_t m_total = 0;
     std::size_t m_started = 0;
+    bool m_adding = false;
     strings m_failed;
 };
 
@@ -190,7 +194,11 @@ void SDLCALL dialog_closed(void* userdata, const char* const* files, int)
 {
     const std::unique_ptr<s_picked> result(static_cast<s_picked*>(userdata));
     if (!files) { result->m_problem = SDL_GetError(); }
-    else if (*files) { result->m_path = *files; }
+    else if (*files)
+    {
+        result->m_path = *files;
+        for (; *files; ++files) { result->m_paths.push_back(*files); }
+    }
     {
         const std::lock_guard lock(g_picked_mutex);
         g_picked.push_back(*result);
@@ -213,26 +221,8 @@ bool valid_id(std::string_view id)
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") == std::string_view::npos;
 }
 
-// A game ID made from a file name.
-std::string suggested_id(const fs::path& image)
-{
-    std::string id;
-    for (const char ch : path_text(image.stem()))
-    {
-        if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) { id += ch; }
-        else if (!id.empty() && id.back() != '_') { id += '_'; }
-    }
-    if (!id.empty() && id.back() == '_') { id.pop_back(); }
-    return id;
-}
-
-// The file's extension in small letters
-std::string extension(const fs::path& path)
-{
-    auto text = path_text(path.extension());
-    std::transform(text.begin(), text.end(), text.begin(), [](char ch) { return static_cast<char>(SDL_tolower(static_cast<unsigned char>(ch))); });
-    return text;
-}
+using new_games::extension;
+using new_games::suggested_id;
 
 std::string duration_text(std::uint64_t seconds)
 {
@@ -330,6 +320,7 @@ public:
     void feed_pads();
     // Files dropped on the window, all at once
     void dropped(const strings& paths);
+    void add_games(const std::vector<fs::path>& discs);
     // Looks for a newer version. Only says so when there is one or when it was asked to.
     void look_for_update(bool asked);
     bool looks_for_updates() const { return m_auto_update == 0; }
@@ -423,6 +414,7 @@ private:
     // The games that have a native build
     strings built_games() const;
     void rebuild_all();
+    void start_batch(std::deque<strings> commands);
     void finish_batch();
     void save_name();
     void delete_game();
@@ -1162,9 +1154,16 @@ void c_launcher::dropped(const strings& paths)
 {
     if (paths.empty() || m_dialog) { return; }
     if (busy()) { return explain("PS2 Web Recomp", "Wait for the current command to finish, then drop the file again."); }
-    // A cue sheet names the tracks that were dropped with it.
-    const auto sheet = std::find_if(paths.begin(), paths.end(), [](const auto& path) { return extension(text_path(path)) == ".cue"; });
-    const auto& chosen = sheet != paths.end() ? *sheet : paths.front();
+    std::vector<fs::path> files;
+    for (const auto& path : paths) { files.push_back(text_path(path)); }
+    // Without the tracks that a cue sheet names
+    const auto discs = new_games::discs(files);
+    if (discs.size() > 1)
+    {
+        stop_waiting();
+        return add_games(discs);
+    }
+    const auto chosen = discs.empty() ? paths.front() : path_text(discs.front());
     const auto path = text_path(chosen);
     const auto kind = extension(path);
     const auto any = [&kind](std::initializer_list<std::string_view> kinds) { return std::find(kinds.begin(), kinds.end(), kind) != kinds.end(); };
@@ -1815,11 +1814,11 @@ void c_launcher::pick(e_pick kind)
     static constexpr SDL_DialogFileFilter k_backups[] = {{"Backups", "zip"}, {"All files", "*"}};
     static constexpr SDL_DialogFileFilter k_compilers[] = {{"LLVM compiler", "exe"}};
     m_picking = true;
-    auto* request = new s_picked{kind, m_selected, {}, {}};
+    auto* request = new s_picked{kind, m_selected, {}, {}, {}};
     switch (kind)
     {
     case e_pick::disc:
-        SDL_ShowOpenFileDialog(dialog_closed, request, m_window, k_discs, 2, nullptr, false);
+        SDL_ShowOpenFileDialog(dialog_closed, request, m_window, k_discs, 2, nullptr, true);
         break;
     case e_pick::import_patch:
     case e_pick::patch:
@@ -1869,6 +1868,7 @@ void c_launcher::picked(const s_picked& result)
     switch (result.m_kind)
     {
     case e_pick::disc:
+        if (result.m_paths.size() > 1) { return dropped(result.m_paths); }
         choose_disc(result.m_path);
         break;
     case e_pick::cover:
@@ -1917,6 +1917,34 @@ void c_launcher::choose_disc(const std::string& path)
     // A name the user typed stays.
     if (m_new_id.empty() || m_new_id == suggested_id(text_path(m_disc))) { m_new_id = suggested_id(text_path(path)); }
     m_disc = path;
+}
+
+void c_launcher::add_games(const std::vector<fs::path>& discs)
+{
+    const auto games = new_games::plan(m_root, discs);
+    // As many as fit in the window
+    const auto list = [](const strings& names)
+    {
+        constexpr std::size_t most = 8;
+        std::string text;
+        for (std::size_t i = 0; i < names.size() && i < most; ++i) { text += "\n  -  " + names[i]; }
+        if (names.size() > most) { text += "\n  and " + std::to_string(names.size() - most) + " more"; }
+        return text;
+    };
+    strings known, names;
+    for (const auto& id : games.m_known) { known.push_back(title(id)); }
+    for (const auto& game : games.m_new) { names.push_back(game.m_id); }
+    const auto there = known.empty() ? std::string() : "Already in the library:\n" + list(known);
+    if (names.empty()) { return explain("Add games", there); }
+    m_dialog = s_dialog{"Add games", (names.size() == 1 ? std::string("Add this game?") : "Add these " + std::to_string(names.size()) + " games, one after another?") +
+        " Each one takes a few minutes. You can rename them later.\n" + list(names) + (there.empty() ? "" : "\n\n" + there), "Add",
+        [this, games]
+        {
+            std::deque<strings> commands;
+            for (const auto& game : games.m_new) { commands.push_back({"port", game.m_id, path_text(game.m_disc), "--native-only"}); }
+            show(e_page::library, nullptr);
+            start_batch(std::move(commands));
+        }};
 }
 
 void c_launcher::relocate(const std::string& game, const fs::path& parent)
@@ -2057,10 +2085,16 @@ void c_launcher::rebuild_all()
     if (busy()) { return; }
     const auto games = built_games();
     if (games.empty()) { return error("No game has a native build yet."); }
-    m_next.clear();
-    for (const auto& game : games) { m_next.push_back({"build", game, "--native"}); }
+    std::deque<strings> commands;
+    for (const auto& game : games) { commands.push_back({"build", game, "--native"}); }
+    start_batch(std::move(commands));
+}
+
+void c_launcher::start_batch(std::deque<strings> commands)
+{
+    m_next = std::move(commands);
     m_failure.clear();
-    m_batch = s_batch{games.size(), 0, {}};
+    m_batch = s_batch{m_next.size(), 0, m_next.front().front() == "port", {}};
     const auto first = std::move(m_next.front());
     m_next.pop_front();
     start(first);
@@ -2073,12 +2107,14 @@ void c_launcher::finish_batch()
     {
         const auto next = std::move(m_next.front());
         m_next.pop_front();
+        // The list grows with every game that was added.
+        if (m_batch->m_adding) { load_library(); }
         start(next);
         if (m_process.running()) { return; }
     }
     const auto batch = *std::exchange(m_batch, std::nullopt);
     const auto count = [](std::size_t games) { return std::to_string(games) + (games == 1 ? " game" : " games"); };
-    std::string text = count(batch.m_started - batch.m_failed.size()) + " rebuilt";
+    std::string text = count(batch.m_started - batch.m_failed.size()) + (batch.m_adding ? " added" : " rebuilt");
     if (!batch.m_failed.empty()) { text += ", " + count(batch.m_failed.size()) + " failed"; }
     load_library();
     report(text, !batch.m_failed.empty());
@@ -2087,7 +2123,7 @@ void c_launcher::finish_batch()
     if (batch.m_failed.empty()) { return; }
     std::string names;
     for (const auto& game : batch.m_failed) { names += "\n  -  " + title(game); }
-    explain("Rebuild all", "These games could not be rebuilt:\n" + names + "\n\nCopy report has the output of the first one.");
+    explain(batch.m_adding ? "Add games" : "Rebuild all", (batch.m_adding ? "These games could not be added:\n" : "These games could not be rebuilt:\n") + names + "\n\nCopy report has the output of the first one.");
 }
 
 void c_launcher::save_name()
@@ -2751,7 +2787,7 @@ void c_launcher::draw_add_game()
     if (button("Browse...", edge - 116, 241, 116, 40, false, !busy() && !m_picking)) { pick(e_pick::import_patch); }
     label("Sections", 27, 300, 180, 30, k_normal, k_muted);
     section_combo("##import section", m_import_sections, 212, 300, edge - 459);
-    label("You can also drop the files on this window.", 27, 340, 500, 24, k_small, k_muted);
+    label("You can also drop files on this window, or several discs or a folder of them.", 27, 340, 500, 24, k_small, k_muted);
     if (button("Import and play", edge - 216, 300, 216, 50, true, !busy())) { import_game(false); }
     if (button("Restore a backup...", edge - 216, 358, 216, 36, false, !busy())) { show_backups(); }
 }

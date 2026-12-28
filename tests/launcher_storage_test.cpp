@@ -7,6 +7,7 @@
 #include "../host/game_move.hpp"
 #include "../host/game_title.hpp"
 #include "../host/library_view.hpp"
+#include "../host/new_games.hpp"
 #include "../host/quick_saves.hpp"
 #include "../host/play_time.hpp"
 #include "../host/screenshots.hpp"
@@ -234,6 +235,32 @@ void move_out_and_back(const fs::path& root, const fs::path& elsewhere)
 }
 }
 
+// Several discs, dropped as files or as a folder
+static void check_new_games(const fs::path& parent)
+{
+    const auto root = parent / "new-root", discs = parent / "discs";
+    fs::create_directories(root / "games" / "Known_game");
+    fs::create_directories(root / "games" / "renamed");
+    fs::create_directories(root / "games" / "Half_done");
+    fs::create_directories(discs / "inner");
+    for (const auto* game : {"Known_game", "renamed"}) { write(root / "games" / game / "boot.txt", "x"); }
+    write(root / "games" / "renamed" / "disc-source.txt", path_text(discs / "Old name.iso") + "\t1\t2\n");
+    for (const auto* name : {"Known game.iso", "Old name.iso", "Half done.iso", "two.bin", "two (Track 2).bin", "other.BIN", "notes.txt", "a-20260131-235959.zip", "\xe3\x82\xb2.iso", "Half-done.chd"}) { write(discs / text_path(name), "x"); }
+    write(discs / "two.cue", "FILE \"two.bin\" BINARY\n  TRACK 01 MODE2/2352\nFILE \"two (Track 2).bin\" BINARY\n");
+    write(discs / "inner" / "deeper.iso", "x");
+    const auto found = new_games::discs({discs});
+    assert(found.size() == 7);
+    // A track that was dropped before its sheet, and a file named twice as a folder and by itself
+    assert(new_games::discs({discs / "two.bin", discs / "two.cue"}) == std::vector<fs::path>{discs / "two.cue"});
+    assert(new_games::discs({discs / "notes.txt", discs / "a-20260131-235959.zip"}).empty());
+    const auto games = new_games::plan(root, found);
+    std::vector<std::string> ids;
+    for (const auto& game : games.m_new) { ids.push_back(game.m_id); }
+    std::sort(ids.begin(), ids.end());
+    assert((ids == std::vector<std::string>{"Game", "Half_done", "Half_done_2", "other", "two"}));
+    assert((games.m_known == std::vector<std::string>{"Known_game", "renamed"}));
+}
+
 int main()
 {
     const auto base = fresh(fs::temp_directory_path());
@@ -243,6 +270,7 @@ int main()
     memory_cards(root);
     titles(root);
     library();
+    check_new_games(base);
     old_quick_saves(root);
     disk_usage(root);
     move_out_and_back(root, elsewhere);
