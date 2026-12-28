@@ -2692,7 +2692,7 @@ void c_launcher::draw_library()
         const auto origin = ImGui::GetWindowPos();
         open_game_menu({origin.x + px(272), origin.y + px(89)});
     }
-    if (button("Play", 272, 301, m_can_continue ? 84 : 118, 52, true, ready)) { play(false); }
+    if (button("Play", 272, 301, m_can_continue ? 84.0f : 118.0f, 52, true, ready)) { play(false); }
     // The list is too far up for the interface to find it to the left.
     if (ImGui::IsItemFocused() && !m_occupied &&
         (ImGui::IsKeyPressed(ImGuiKey_LeftArrow, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft, false)))
