@@ -155,6 +155,8 @@ Select a game and open **Options** to choose internal resolution (1x, 2x or 3x),
 
 Until the first save, the launcher reads `PS2_SCALE`, `PS2_TEXTURE_UPSCALE`, `PS2_SPRITE_CLAMP`, `PS2_EDGE_AA` and `PS2_NO_DEINTERLACE` from its environment. Saved settings live in `games/<name>/launcher-graphics.txt` and take precedence for native launches from the GUI. Changing them requires no rebuild or PNACH edits.
 
+**Saves** in a game's menu lists its memory card and the copies that playing made of it. **Use copy** goes back to one of them, **Import** takes over a card from the browser page or PCSX2, which you can also drop on the window, and **Export** saves the chosen card elsewhere. Nothing is lost on the way: the card that was in use becomes a copy. The browser page keeps its own card, which its **Export card** and **Import card** exchange with this one.
+
 **Controls** shows the key and the gamepad input of every PS2 button and stick direction. Click one and press the new key or button, or right-click it or press **Delete** to clear it. An input that another control already uses changes places with the old one. **Applies to** chooses between one set for all games and one for the selected game; saving for all games also removes the selected game's own set. **Stick deadzone** ignores small stick movements, which stops a worn stick from drifting. Changes apply on the next native launch. The browser page keeps its own fixed keys.
 
 For first-time setup on Windows, choose **Setup**, browse to `clang-cl.exe`, and select **Set up native**. Elsewhere this is optional. Then choose **Add game**, pick a disc image, adjust the suggested profile name if needed, and optionally select a PNACH file. **Import and play** builds the native version and starts it on success.
@@ -181,7 +183,9 @@ The keyboard maps the face buttons to Z (cross), X (circle), A (square) and S (t
 
 The native runner, `build/native-mygame/ps2run`, plays the game in a window through SDL3, which handles the window, controllers, sound and, on x86-64 Linux and Windows, the GPU. `ps2ctl run mygame` plays a ported game, first building what is missing or compiling newly recorded vector unit programs (`--no-build` skips that), and `ps2ctl port mygame "My Game.iso" --native-only` builds just the native runner. The keyboard starts out with the page's keys, the arrow keys for the D-pad, I, J, K and L for the left stick and 8, 4, 5 and 6 for the right stick, plus E and R for L3 and R3, and any game controller SDL recognizes works too, the Steam Deck's own controls included, with the same trigger pressure and vibration as in the browser.
 
-The memory card is `games/mygame/mygame.ps2`. Options after the name go to the runner, which can also be started directly:
+The memory card is `games/mygame/mygame.ps2`. `ps2ctl run` copies it to `games/mygame/card-backups` before and after playing whenever it changed. The latest five copies stay, and for earlier days the last one of each, up to twelve in all, which take about 8 MB each. `ps2ctl saves mygame` lists them, `restore` puts one back, and `import` and `export` exchange the card with the page, PCSX2 or another computer. What a replaced card held is kept as another copy.
+
+Options after the name go to the runner, which can also be started directly:
 
 ```bash
 build/native-mygame/ps2run games/mygame/disc/SLUS_123.45 --disc games/mygame/disc.iso --window --memcard mygame.ps2

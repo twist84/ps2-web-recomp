@@ -1,4 +1,5 @@
 #undef NDEBUG
+#include "../host/card_files.hpp"
 #include "../host/game_move.hpp"
 #include "../host/play_time.hpp"
 
@@ -38,6 +39,56 @@ void add_game(const fs::path& root, const std::string& id)
     write(root / "games" / id / (id + ".ps2"), "card");
     write(root / "games" / id / "vu1" / "a.bin", "program");
     write(root / "generated" / id / "table.cpp", "code");
+}
+
+std::string card_data(char contents)
+{
+    std::string data(static_cast<std::size_t>(card_files::k_bytes), contents);
+    return data.replace(0, card_files::k_format.size(), card_files::k_format);
+}
+
+void memory_cards(const fs::path& root)
+{
+    using card_files::e_kept;
+    const auto folder = root / "cards";
+    const auto card = card_files::card(folder, "game");
+    constexpr std::time_t day = 24 * 60 * 60, start = 1'700'000'000;
+    assert(card_files::keep(folder, "game", start) == e_kept::unchanged && card_files::copies(folder).empty());
+    write(card, card_data('a'));
+    assert(card_files::keep(folder, "game", start) == e_kept::yes && card_files::keep(folder, "game", start + 60) == e_kept::unchanged);
+    // A card that is blank, cut short or no card at all is no reason to forget the good one.
+    for (const auto& bad : {std::string(1000, 'x'), card_data('b').substr(0, 5000), std::string(static_cast<std::size_t>(card_files::k_bytes), '\xff')})
+    {
+        write(card, bad);
+        assert(card_files::keep(folder, "game", start + 120) == e_kept::unchanged && !card_files::replace(folder, "game", card).empty());
+    }
+    write(card, card_data('b'));
+    // The clock was set back.
+    assert(card_files::keep(folder, "game", start - day) == e_kept::yes);
+    auto found = card_files::copies(folder);
+    assert(found.size() == 2 && read(found[0].m_path) == card_data('b') && read(found[1].m_path) == card_data('a'));
+
+    // Going back keeps what was there.
+    write(card, card_data('c'));
+    const auto first = found[1].m_path;
+    assert(card_files::replace(folder, "game", first).empty() && read(card) == card_data('a'));
+    found = card_files::copies(folder);
+    assert(found.size() == 3 && read(found[0].m_path) == card_data('c') && fs::exists(first));
+    assert(!card_files::replace(folder, "game", folder / "missing.ps2").empty() && read(card) == card_data('a'));
+    assert(!fs::exists(folder / "game.ps2.new") && !fs::exists(folder / "game.ps2.tmp"));
+
+    // The latest five, and then the last one of each day
+    std::vector<card_files::s_copy> many;
+    for (int date = 28; date > 8; --date)
+    {
+        for (const char* time : {"_20-00-00", "_10-00-00"}) { many.push_back({{}, "2026-11-" + std::string(date < 10 ? "0" : "") + std::to_string(date) + time}); }
+    }
+    const auto old = card_files::surplus(many);
+    assert(many.size() - old.size() == card_files::k_most);
+    const auto gone = [&old](const std::string& stamp) { return std::any_of(old.begin(), old.end(), [&](const auto& copy) { return copy.m_stamp == stamp; }); };
+    assert(!gone("2026-11-27_10-00-00") && !gone("2026-11-26_20-00-00") && gone("2026-11-26_10-00-00") && !gone("2026-11-25_20-00-00") && gone("2026-11-10_20-00-00"));
+    assert(card_files::stamp_text("2026-01-08_09-05-00") == "8 Jan 2026, 09:05");
+    assert(!card_files::is_stamp("2026-01-08") && !card_files::is_stamp("card-backup-from-me"));
 }
 
 void move_out_and_back(const fs::path& root, const fs::path& elsewhere)
@@ -85,6 +136,7 @@ int main()
     const auto root = base / "root";
     const auto elsewhere = base / "elsewhere";
     fs::create_directories(elsewhere);
+    memory_cards(root);
     move_out_and_back(root, elsewhere);
 
     // Neither inside the library nor inside the game itself.

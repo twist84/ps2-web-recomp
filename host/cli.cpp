@@ -49,6 +49,7 @@
 #endif
 
 // These use the Windows headers the way they are set up above.
+#include "card_files.hpp"
 #include "game_code.hpp"
 #include "game_files.hpp"
 #include "process_tree.hpp"
@@ -91,6 +92,7 @@ void print_usage()
         "  serve <name> [port] [--host ADDRESS] [--game DIR] [--record DIR] [--no-open]\n"
         "  serve --build DIR --disc IMAGE [port] [--host ADDRESS] [--game DIR] [--record DIR] [--no-open]\n"
         "  run <name> [--no-build] [runtime-options]  Update VU1 programs and play\n"
+        "  saves <name> [restore|import|export FILE]  List, put back or exchange memory cards\n"
         "  backup <name>                              Create and verify a game ZIP\n"
         "  delete <name> --yes                        Permanently remove a game and its builds\n"
         "  doctor                                     Check local build tools\n"
@@ -3009,6 +3011,64 @@ bool native_runner_ready(const fs::path& build, e_backend backend)
     return set("PS2_SDL_GPU", backend == e_backend::sdl) && set("PS2_NATIVE_WGPU", backend == e_backend::wgpu);
 }
 
+void keep_card(const std::string& name)
+{
+    const auto kept = card_files::keep(g_root / "games" / name, name);
+    if (kept == card_files::e_kept::yes) std::cout << "Kept a copy of the memory card.\n" << std::flush;
+    else if (kept == card_files::e_kept::failed) std::cerr << "Could not keep a copy of the memory card.\n";
+}
+
+int saves_command(int argc, char** argv)
+{
+    const std::string_view action = argc > 3 ? argv[3] : "list";
+    if (argc < 3 || argc > 5 || (action == "list" ? argc > 4 : argc != 5 || (action != "restore" && action != "import" && action != "export")))
+    {
+        std::cerr << "Usage: ps2ctl saves <name> [list]\n"
+                     "       ps2ctl saves <name> restore <copy>     Put a copy from the list back\n"
+                     "       ps2ctl saves <name> import <card.ps2>  Use another card, such as one from the page or PCSX2\n"
+                     "       ps2ctl saves <name> export <card.ps2>\n";
+        return 2;
+    }
+    const std::string name = argv[2];
+    try
+    {
+        const auto game = game_files::data_directory(g_root, name);
+        if (action == "list")
+        {
+            std::cout << (card_files::problem(card_files::card(game, name)).empty() ? "Current card: " : "No card yet: ")
+                      << card_files::card(game, name).string() << '\n';
+            for (const auto& copy : card_files::copies(game)) std::cout << copy.m_stamp << "  " << card_files::stamp_text(copy.m_stamp) << '\n';
+            return 0;
+        }
+        if (action == "export")
+        {
+            const auto target = fs::absolute(unquote_path(argv[4]));
+            const auto problem = card_files::problem(card_files::card(game, name));
+            if (!problem.empty()) throw std::runtime_error("The game has no saves yet.");
+            if (fs::exists(target)) throw std::runtime_error("This file exists already: " + target.string());
+            if (!card_files::copy_whole(card_files::card(game, name), target)) throw std::runtime_error("Could not write " + target.string());
+            std::cout << "Exported the memory card.\n";
+            return 0;
+        }
+        fs::path source;
+        if (action == "import") source = fs::absolute(unquote_path(argv[4]));
+        else
+        {
+            for (const auto& copy : card_files::copies(game))
+                if (copy.m_stamp == argv[4]) source = copy.m_path;
+            if (source.empty()) throw std::runtime_error("There is no such copy. See: ps2ctl saves " + name);
+        }
+        if (const auto problem = card_files::replace(game, name, source); !problem.empty()) throw std::runtime_error(problem);
+        std::cout << "Replaced the memory card. The one before is in the list of copies.\n";
+        return 0;
+    }
+    catch (const std::exception& error)
+    {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}
+
 int run_command(int argc, char** argv)
 {
     if (argc < 3)
@@ -3096,7 +3156,11 @@ int run_command(int argc, char** argv)
     arguments.insert(arguments.end(), extra.begin(), extra.end());
     // The launcher goes by this line: what follows is the game's, and no longer a build.
     std::cout << "Starting " << name << "...\n" << std::flush;
-    return run_process(arguments);
+    // The copy before is for a session that did not get to the one after.
+    keep_card(name);
+    const int result = run_process(arguments);
+    keep_card(name);
+    return result;
 }
 
 // Shell patterns with *, ? and [sets], case insensitive like disc paths.
@@ -3982,6 +4046,7 @@ int main_impl(int argc, char** argv)
             return 1;
         }
     }
+    if (command == "saves") return saves_command(argc, argv);
     if (command == "doctor") return doctor();
     if (command == "version") return print_version(argc > 2 ? argv[2] : "");
     if (command == "port") return port_game(argc, argv);

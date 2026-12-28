@@ -1,5 +1,6 @@
 // A window around ps2ctl. Everything it does to a game runs as a ps2ctl command
 // whose output it shows, apart from moving and renaming the game's folder.
+#include "card_files.hpp"
 #include "controls.hpp"
 #include "error_report.hpp"
 #include "game_code.hpp"
@@ -86,8 +87,8 @@ constexpr std::array<std::array<e_control, 8>, 3> k_control_columns{{
     {e_control::left_stick_up, e_control::left_stick_down, e_control::left_stick_left, e_control::left_stick_right,
      e_control::right_stick_up, e_control::right_stick_down, e_control::right_stick_left, e_control::right_stick_right}}};
 
-enum class e_page { library, add_game, settings, graphics, controls, patches, rename };
-enum class e_pick { disc, import_patch, patch, compiler, destination, cover };
+enum class e_page { library, add_game, settings, graphics, controls, patches, rename, saves };
+enum class e_pick { disc, import_patch, patch, compiler, destination, cover, card, export_card };
 
 struct s_graphics
 {
@@ -339,6 +340,9 @@ private:
     void open_game_menu(ImVec2 position);
     void choose_disc(const std::string& path);
     void show_patches();
+    void show_saves();
+    // Asks before it replaces the game's memory card.
+    void replace_card(const std::string& game, const fs::path& source, const std::string& name);
     void load_sections(const std::string& path, s_sections& sections, const std::string& active = {});
     bool append_section(strings& args, const s_sections& sections, const char* option);
 
@@ -410,6 +414,7 @@ private:
     void draw_control(e_control control, float x, float y);
     void draw_patches();
     void draw_rename();
+    void draw_saves();
     void draw_status();
     void draw_log();
     void draw_dialog();
@@ -456,6 +461,13 @@ private:
     std::string m_llvm;
     std::string m_new_name;
     s_graphics m_graphics;
+
+    // When the game's memory card was last written, in words, or empty without one
+    std::string m_card_time;
+    std::vector<card_files::s_copy> m_cards;
+    // 0 is the card in use, the others are copies.
+    std::size_t m_card = 0;
+    fs::path m_export;
 
     controls::s_controls m_controls;
     // Whether they are the selected game's own.
@@ -1087,7 +1099,13 @@ void c_launcher::dropped(const strings& paths)
         show(e_page::library, nullptr);
         set_cover(m_selected, path);
     }
-    else { error("Drop a disc image, a PNACH file or a cover picture here."); }
+    else if (any({".ps2"}))
+    {
+        if (m_selected.empty()) { return error("Add a game first, then drop its memory card here."); }
+        show_saves();
+        replace_card(m_selected, path, path_text(path.filename()));
+    }
+    else { error("Drop a disc image, a PNACH file, a memory card or a cover picture here."); }
 }
 
 void c_launcher::start(const strings& args)
@@ -1393,6 +1411,36 @@ void c_launcher::show_patches()
     load_sections(m_patch, m_patch_sections, section);
 }
 
+void c_launcher::show_saves()
+{
+    show(e_page::saves, nullptr);
+    report("Ready", false);
+    const auto folder = m_root / "games" / text_path(m_selected);
+    const auto card = card_files::card(folder, m_selected);
+    SDL_PathInfo info{};
+    m_card_time.clear();
+    if (card_files::problem(card).empty() && SDL_GetPathInfo(path_text(card).c_str(), &info))
+    {
+        m_card_time = card_files::stamp_text(card_files::stamp_of(static_cast<std::time_t>(SDL_NS_TO_SECONDS(info.modify_time))));
+    }
+    m_cards = card_files::copies(folder);
+    m_card = 0;
+}
+
+void c_launcher::replace_card(const std::string& game, const fs::path& source, const std::string& name)
+{
+    if (const auto problem = card_files::problem(source); !problem.empty()) { return explain("Memory card", name + "\n\n" + problem); }
+    m_dialog = s_dialog{"Memory card", "Use " + name + " as the memory card of " + game + "?\n\n"
+        "The game then has the saves on that card. The current card stays in the list, so you can go back to it.", "Use this card",
+        [this, game, source]
+        {
+            const auto problem = card_files::replace(m_root / "games" / text_path(game), game, source);
+            if (m_page == e_page::saves) { show_saves(); }
+            if (!problem.empty()) { return explain("Memory card", problem); }
+            report("Memory card replaced for " + game, false);
+        }};
+}
+
 void c_launcher::pick(e_pick kind)
 {
     if (m_picking) { return; }
@@ -1400,6 +1448,7 @@ void c_launcher::pick(e_pick kind)
         {"Disc images and archives", "iso;bin;img;cue;zip;7z"}, {"All files", "*"}};
     static constexpr SDL_DialogFileFilter k_patches[] = {{"PCSX2 patches", "pnach"}, {"All files", "*"}};
     static constexpr SDL_DialogFileFilter k_pictures[] = {{"Pictures", "png;jpg;jpeg;bmp"}, {"All files", "*"}};
+    static constexpr SDL_DialogFileFilter k_cards[] = {{"PS2 memory cards", "ps2"}, {"All files", "*"}};
     static constexpr SDL_DialogFileFilter k_compilers[] = {{"LLVM compiler", "exe"}};
     m_picking = true;
     auto* request = new s_picked{kind, m_selected, {}, {}};
@@ -1418,6 +1467,12 @@ void c_launcher::pick(e_pick kind)
     case e_pick::cover:
         SDL_ShowOpenFileDialog(dialog_closed, request, m_window, k_pictures, 2, nullptr, false);
         break;
+    case e_pick::card:
+        SDL_ShowOpenFileDialog(dialog_closed, request, m_window, k_cards, 2, nullptr, false);
+        break;
+    case e_pick::export_card:
+        SDL_ShowSaveFileDialog(dialog_closed, request, m_window, k_cards, 1, (m_selected + ".ps2").c_str());
+        break;
     case e_pick::destination:
         SDL_ShowOpenFolderDialog(dialog_closed, request, m_window, nullptr, false);
         break;
@@ -1432,6 +1487,8 @@ void c_launcher::picked(const s_picked& result)
 #ifdef __linux__
         SDL_Log("File dialog: %s", result.m_problem.c_str());
         return error(result.m_kind == e_pick::destination ? "No file dialog found. Install zenity to choose a folder." :
+                     result.m_kind == e_pick::card ? "No file dialog found. Install zenity, or drop the card on this window." :
+                     result.m_kind == e_pick::export_card ? "No file dialog found. Install zenity, or copy the card from the game's folder." :
                      result.m_kind == e_pick::cover ? "No file dialog found. Install zenity, or drop the picture on this window." :
                      "No file dialog found. Install zenity, or enter the path.");
 #else
@@ -1459,6 +1516,17 @@ void c_launcher::picked(const s_picked& result)
     case e_pick::compiler:
         m_llvm = path_text(path.parent_path().parent_path());
         break;
+    case e_pick::card:
+        replace_card(result.m_game, path, path_text(path.filename()));
+        break;
+    case e_pick::export_card:
+    {
+        auto target = path;
+        if (!target.has_extension()) { target += ".ps2"; }
+        if (!card_files::copy_whole(m_export, target)) { return error("Could not write " + path_text(target)); }
+        report("Memory card saved as " + path_text(target.filename()), false);
+        break;
+    }
     case e_pick::destination:
         m_dialog = s_dialog{"Move game", "Move the disc, saves, patches and recordings to\n" +
             path_text(path / text_path(result.m_game)) + "?\n\nGenerated code and builds stay here. "
@@ -2019,6 +2087,7 @@ void c_launcher::draw_game_menu()
         if (ImGui::MenuItem("Play fullscreen")) { play(true); }
         if (ImGui::MenuItem("Play in browser")) { play_in_browser(); }
         ImGui::Separator();
+        if (ImGui::MenuItem("Saves...")) { show_saves(); }
         if (ImGui::MenuItem("Patches...")) { show_patches(); }
         if (ImGui::MenuItem("Options..."))
         {
@@ -2026,6 +2095,7 @@ void c_launcher::draw_game_menu()
             show(e_page::graphics, nullptr);
         }
         if (ImGui::MenuItem("Controls...")) { show_controls(); }
+        ImGui::Separator();
         if (ImGui::MenuItem("Rebuild")) { start({"build", m_selected, "--native"}); }
         if (ImGui::MenuItem("Clean build")) { start({"build", m_selected, "--native", "--clean"}); }
         if (ImGui::MenuItem("Rebuild all games")) { rebuild_all(); }
@@ -2299,6 +2369,39 @@ void c_launcher::draw_rename()
     if (button("Rename", edge - 148, 276, 148, 40, true, !busy()) || entered) { save_name(); }
 }
 
+void c_launcher::draw_saves()
+{
+    label("Saves    /    " + m_selected, 26, 72, right() - 26, 46, k_title, k_ink);
+    label("Memory card", 27, 120, 270, 24, k_small, k_muted);
+    ImGui::SetCursorPos({px(k_margin), px(146)});
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
+    ImGui::BeginChild("cards", {px(280), px(210)}, ImGuiChildFlags_NavFlattened);
+    ImGui::BeginDisabled(busy());
+    if (row(m_card_time.empty() ? "No saves yet" : "In use, saved " + m_card_time, m_card == 0, px(30), 8, ImGuiSelectableFlags_SelectOnNav)) { m_card = 0; }
+    for (std::size_t i = 0; i < m_cards.size(); ++i)
+    {
+        ImGui::PushID(m_cards[i].m_stamp.c_str());
+        if (row("Copy from " + card_files::stamp_text(m_cards[i].m_stamp), m_card == i + 1, px(30), 8, ImGuiSelectableFlags_SelectOnNav)) { m_card = i + 1; }
+        ImGui::PopID();
+    }
+    ImGui::EndDisabled();
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+    const auto folder = m_root / "games" / text_path(m_selected);
+    const auto* copy = m_card && m_card <= m_cards.size() ? &m_cards[m_card - 1] : nullptr;
+    if (button("Use copy", 318, 146, 112, 40, copy != nullptr, !busy() && copy))
+    {
+        replace_card(m_selected, copy->m_path, "the copy from " + card_files::stamp_text(copy->m_stamp));
+    }
+    if (button("Export...", 318, 194, 112, 40, false, !busy() && !m_picking && (copy || !m_card_time.empty())))
+    {
+        m_export = copy ? copy->m_path : card_files::card(folder, m_selected);
+        pick(e_pick::export_card);
+    }
+    if (button("Import...", 318, 242, 112, 40, false, !busy() && !m_picking)) { pick(e_pick::card); }
+    label("Playing keeps a copy whenever the card changed.", 27, 362, 420, 24, k_small, k_muted);
+}
+
 void c_launcher::draw_settings()
 {
     const float edge = right();
@@ -2517,6 +2620,7 @@ void c_launcher::draw()
     case e_page::controls: draw_controls(); break;
     case e_page::patches: draw_patches(); break;
     case e_page::rename: draw_rename(); break;
+    case e_page::saves: draw_saves(); break;
     }
     draw_status();
     draw_log();

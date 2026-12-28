@@ -152,6 +152,9 @@ if name == 'mgs_stages':
     for file, text in (('load.txt', '1EF600'), ('b.bin', 'b'), ('a.bin', 'a')): open(os.path.join(args[1], file), 'w').write(text)
 if name == 'eetemplates':  # like the real one, it expects its output folder
     open(os.path.join(args[1], 'T0.txt'), 'w').close()
+if name == 'ps2run' and '--memcard' in args and os.environ.get('PS2_TEST_CARD'):
+    text = b'Sony PS2 Memory Card Format ' + os.environ['PS2_TEST_CARD'].encode()
+    open(args[args.index('--memcard') + 1], 'wb').write(text.ljust(16384 * 528, b' '))
 if name == 'ps2run' and '--misses' in args:
     rounds = int(os.environ.get('PS2_TEST_ROUNDS', '0'))
     seen = sum(line.startswith('ps2run\t') for line in open(os.environ['PS2_TEST_CALLS']))
@@ -493,6 +496,30 @@ class PortTests(Case):
         result, calls = improve(check=False)
         self.assertEqual((result.returncode, calls), (2, []))
         self.assertEqual(self.ctl('improve', '../games/mygame', check=False, env=self.env).returncode, 2)
+
+    def test_saves(self):
+        self.port(self.disc())
+        run = lambda card: self.ctl('run', 'mygame', env=self.env | {'PS2_TEST_CARD': card})
+        saves = lambda *args, check=True: self.ctl('saves', 'mygame', *args, check=check, env=self.env)
+        card = self.game / 'mygame.ps2'
+        self.assertIn('No card yet', saves().stdout)
+        self.assertEqual(run('one').stdout.count('Kept a copy'), 1)
+        self.assertNotIn('Kept a copy', run('one').stdout)
+        run('two')
+        copies = [line.split()[0] for line in saves('list').stdout.splitlines()[1:]]
+        self.assertEqual(len(copies), 2)
+        saves('restore', copies[1])
+        self.assertIn(b'one', card.read_bytes()[:40])
+        exported = self.tmp / 'mine.ps2'
+        saves('export', exported)
+        self.assertEqual(saves('export', exported, check=False).returncode, 1)
+        run('three')
+        saves('import', exported)
+        self.assertEqual(card.read_bytes(), exported.read_bytes())
+        exported.write_text('no card')
+        self.assertEqual(saves('import', exported, check=False).returncode, 1)
+        self.assertEqual(saves('restore', 'nothing', check=False).returncode, 1)
+        self.assertIn(b'one', card.read_bytes()[:40])
 
     def test_cut_short_while_translating(self):
         source = self.disc()
