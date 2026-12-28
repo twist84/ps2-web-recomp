@@ -58,7 +58,7 @@ inline std::uintmax_t folder_bytes(const fs::path& folder, const std::atomic<boo
     {
         std::error_code entry_error;
         if (at->is_symlink(entry_error) || !at->is_regular_file(entry_error)) { continue; }
-        if (at.depth() == 0 && at->path().filename() == "disc.iso" && at->hard_link_count(entry_error) > 1) { continue; }
+        if (at.depth() == 0 && at->path().filename() == "disc.iso" && game_files::shares_data(at->path())) { continue; }
         const auto size = at->file_size(entry_error);
         if (!entry_error) { bytes += size; }
     }

@@ -105,6 +105,15 @@ void disk_usage(const fs::path& parent)
     // The disc is still a file of the user's.
     write(parent / "space-disc.iso", kilo + kilo);
     fs::create_hard_link(parent / "space-disc.iso", root / "games" / "kept" / "disc.iso");
+    assert(game_files::shares_data(root / "games" / "kept" / "disc.iso") && !game_files::shares_data(root / "generated" / "kept" / "table.cpp"));
+    // Deleting a game leaves the image it was made from, even a write-protected one.
+    write(parent / "protected.iso", kilo);
+    fs::create_directories(root / "games" / "locked");
+    fs::create_hard_link(parent / "protected.iso", root / "games" / "locked" / "disc.iso");
+    fs::permissions(parent / "protected.iso", fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write, fs::perm_options::remove);
+    game_files::erase(root, "locked");
+    assert(!fs::exists(root / "games" / "locked") && read(parent / "protected.iso") == kilo);
+    fs::permissions(parent / "protected.iso", fs::perms::owner_write, fs::perm_options::add);
     const std::atomic<bool> go_on = false;
     auto report = disk_space::measure(root, go_on);
     assert(report.m_games.size() == 2 && report.m_games[0].m_id == "kept" && report.m_leftovers == gone);

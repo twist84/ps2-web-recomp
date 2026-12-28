@@ -37,6 +37,14 @@ inline bool is_link(const fs::path& path)
 #endif
 }
 
+// Whether the file has another name elsewhere, like a disc image that was linked instead of copied on Windows
+inline bool shares_data(const fs::path& path)
+{
+    std::error_code ec;
+    const auto names = fs::hard_link_count(path, ec);
+    return !ec && names > 1;
+}
+
 inline void require_plain(const fs::path& path)
 {
     if (is_link(path))
@@ -90,7 +98,7 @@ inline fs::path data_directory(const fs::path& root, const std::string& id)
     return target;
 }
 
-// port links a plain ISO as disc.iso instead of copying it. Removing the folder
+// port links a plain ISO as disc.iso instead of copying it where it can. Removing the folder
 // removes that link and never the image behind it.
 inline void check_tree(const fs::path& path)
 {

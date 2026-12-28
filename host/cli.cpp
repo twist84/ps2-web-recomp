@@ -1668,7 +1668,9 @@ void print_percent(int percent)
 void normalize_disc_source(const fs::path& source, const fs::path& iso, bool link)
 {
     std::error_code ec;
-    if (!fs::is_symlink(iso) && fs::equivalent(source, iso, ec)) throw std::runtime_error("the disc image and the ISO to write are the same file");
+    // Another name for the same data can be made anew without touching the data.
+    if (!fs::is_symlink(iso) && fs::equivalent(source, iso, ec) && !(link && game_files::shares_data(iso)))
+        throw std::runtime_error("the disc image and the ISO to write are the same file");
     fs::create_directories(iso.parent_path());
     fs::path partial = iso;
     partial += ".partial";
@@ -1683,17 +1685,22 @@ void normalize_disc_source(const fs::path& source, const fs::path& iso, bool lin
         else ps2ctl::make_iso(contained, partial, print_percent);
     }
     else if (extension == ".chd") { unpack_chd(source, partial); }
-#ifndef _WIN32
     else if (link && extension != ".cue" && ps2ctl::is_plain_image(source))
     {
+#ifdef _WIN32
+        // Symbolic links need special rights there. A hard link does not, but stays on one drive.
+        fs::create_hard_link(fs::canonical(source), partial, ec);
+        if (!ec) std::cout << "Linked to the disc image, so it takes no extra space.\n" << std::flush;
+        else
+        {
+            std::cout << "Copying the disc image, because its drive cannot be linked to from here.\n" << std::flush;
+            ps2ctl::make_iso(source, partial, print_percent);
+        }
+#else
         fs::create_symlink(fs::canonical(source), partial);
-    }
 #endif
-    else
-    {
-        static_cast<void>(link);
-        ps2ctl::make_iso(source, partial, print_percent);
     }
+    else ps2ctl::make_iso(source, partial, print_percent);
     fs::remove(iso);
     fs::rename(partial, iso);
 }
@@ -2251,7 +2258,7 @@ int port_game(int argc, char** argv, bool cached_only = false)
         const bool linked = fs::is_symlink(iso);
         const bool unfinished = pending_import(game) == "disc";
         // The game's own copy named as the source.
-        const bool own_copy = source.lexically_normal() == iso.lexically_normal() || (!linked && fs::equivalent(source, iso, ec));
+        const bool own_copy = source.lexically_normal() == iso.lexically_normal() || (!linked && !game_files::shares_data(iso) && fs::equivalent(source, iso, ec));
         std::string saved_source;
         {
             std::ifstream saved_source_file(cached_source_path);
