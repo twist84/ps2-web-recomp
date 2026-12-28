@@ -1,20 +1,41 @@
 #include "ps2/vu_ops.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <set>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace fs = std::filesystem;
 
 namespace {
+
+void write_if_changed(const fs::path &path, const std::string &text)
+{
+    std::ifstream input(path, std::ios::binary);
+    if (input && std::string(std::istreambuf_iterator<char>(input), {}) == text)
+    {
+        return;
+    }
+    input.close();
+    std::ofstream output(path, std::ios::binary);
+    output << text;
+    output.close();
+    if (!output)
+    {
+        throw std::runtime_error("Failed to write " + path.string());
+    }
+}
 
 constexpr std::uint32_t kMask = 16383u;
 constexpr int kAcc = 32;
@@ -655,9 +676,14 @@ int main(int argc, char **argv) {
         std::ifstream f(e.path(), std::ios::binary);
         Program p{key, entry, std::vector<std::uint8_t>(kMask + 1)};
         f.read(reinterpret_cast<char *>(p.code.data()), static_cast<std::streamsize>(p.code.size()));
+        if (!f || entry > kMask || (entry & 7u))
+        {
+            std::fprintf(stderr, "%s: invalid VU1 recording, skipped\n", e.path().filename().string().c_str());
+            continue;
+        }
         const auto pcs = ps2::vu::reachable(p.code.data(), kMask, entry);
         if (ps2::vu::program_key(p.code.data(), pcs, entry) != key) {
-            std::fprintf(stderr, "%s: key mismatch, skipped\n", e.path().filename().c_str());
+            std::fprintf(stderr, "%s: key mismatch, skipped\n", e.path().filename().string().c_str());
             continue;
         }
         if (ps2::vu::branch_in_delay_slot(p.code.data(), kMask, entry)) continue;
@@ -681,10 +707,34 @@ int main(int argc, char **argv) {
             if (keys.insert(key).second) programs.push_back(Program{key, target, programs[i].code});
         }
     }
-    std::sort(programs.begin(), programs.end(), [](const Program &a, const Program &b) { return a.key < b.key; });
+    // Keep the previous table order so appending discoveries only changes the
+    // last partial unit and new units. The runtime indexes programs by key.
+    std::map<std::uint64_t, std::size_t> previous;
+    {
+        std::ifstream table(out_dir / "vu1_table.cpp");
+        for (std::string line; std::getline(table, line);)
+        {
+            constexpr std::string_view prefix = "    {0x";
+            if (!line.starts_with(prefix)) continue;
+            std::uint64_t key = 0;
+            const auto result = std::from_chars(line.data() + prefix.size(), line.data() + line.size(), key, 16);
+            if (result.ec == std::errc{})
+            {
+                previous.emplace(key, previous.size());
+            }
+        }
+    }
+    std::sort(programs.begin(), programs.end(), [&previous](const Program &a, const Program &b)
+    {
+        const auto left = previous.find(a.key);
+        const auto right = previous.find(b.key);
+        if (left == previous.end() && right == previous.end()) return a.key < b.key;
+        if (left == previous.end()) return false;
+        if (right == previous.end()) return true;
+        return left->second < right->second;
+    });
     fs::create_directories(out_dir);
-    for (const auto &e : fs::directory_iterator(out_dir))
-        if (e.path().filename().string().rfind("vu1_", 0) == 0) fs::remove(e.path());
+    std::set<fs::path> generated;
     const std::size_t per_file = 16;
     std::vector<std::string> names;
     for (std::size_t first = 0; first < programs.size(); first += per_file) {
@@ -695,7 +745,9 @@ int main(int argc, char **argv) {
             names.push_back(name);
         }
         text += "}\n";
-        std::ofstream(out_dir / std::format("vu1_{:03}.cpp", first / per_file)) << text;
+        const auto path = out_dir / std::format("vu1_{:03}.cpp", first / per_file);
+        write_if_changed(path, text);
+        generated.insert(path);
     }
     std::string table = "#include \"ps2/vu_ops.hpp\"\n\nnamespace gen {\n";
     for (const auto &n : names) table += std::format("void {}(ps2::Vu0Regs &r, std::uint8_t *mem);\n", n);
@@ -703,7 +755,17 @@ int main(int argc, char **argv) {
     for (std::size_t i = 0; i < programs.size(); ++i) table += std::format("    {{0x{:016X}ull, {}}},\n", programs[i].key, names[i]);
     if (programs.empty()) table += "    {0, nullptr},\n";
     table += std::format("}};\n\n}}\n\nvoid register_generated_vu() {{ ps2::vu::register_programs(gen::kVuPrograms, {}u); }}\n", programs.size());
-    std::ofstream(out_dir / "vu1_table.cpp") << table;
+    write_if_changed(out_dir / "vu1_table.cpp", table);
+    for (const auto &e : fs::directory_iterator(out_dir))
+    {
+        const auto stem = e.path().stem().string();
+        if (e.is_regular_file() && e.path().extension() == ".cpp" && stem.starts_with("vu1_") &&
+            stem.size() >= 7 && stem.find_first_not_of("0123456789", 4) == std::string::npos &&
+            !generated.contains(e.path()))
+        {
+            fs::remove(e.path());
+        }
+    }
     std::printf("%zu VU1 programs, %zu of them jump targets\n", programs.size(), programs.size() - recorded);
     return 0;
 }
