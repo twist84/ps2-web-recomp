@@ -26,7 +26,7 @@ int usage() {
                  "usage: ps2run <elf> [--arg text]... [--frames n] [--run n] [--ntsc] [--misses file]\n"
                  "              [--disc image.iso] [--memcard card.ps2] [--pal | --ntsc] [--trace-syscalls] [--trace-io] [--trace-threads]\n"
                  "              [--trace-iop] [--trace-iop-hle] [--frames-dir dir] [--frame-every n]\n"
-                 "              [--press frame:button[+button][:frames]]... [--window] [--fullscreen]\n"
+                 "              [--press frame:button[+button][:frames]]... [--window] [--fullscreen] [--pause-unfocused]\n"
                  "              [--save-state frame:file] [--load-state file] [--widescreen] [--aspect 4:3|16:9|21:9|32:9] [--patches file]\n"
                  "with --load-state, the frames of --frames, --press, --axis and --save-state count on from the snapshot's\n");
     return 2;
@@ -64,7 +64,7 @@ std::filesystem::path learn_in_game_folder() {
 int main(int argc, char **argv) {
     if (argc < 2) return usage();
     std::vector<std::string> args{argv[1]};
-    [[maybe_unused]] bool window = false, fullscreen = false;
+    [[maybe_unused]] bool window = false, fullscreen = false, pause_unfocused = false;
     std::string load_path;
     std::uint64_t run_frames = 0;
     for (int i = 2; i < argc; ++i) {
@@ -109,6 +109,7 @@ int main(int argc, char **argv) {
 #ifdef PS2_WINDOW
         else if (a == "--window") window = true;
         else if (a == "--fullscreen") window = fullscreen = true;
+        else if (a == "--pause-unfocused") pause_unfocused = true;
 #endif
         else if (a == "--frame-every" && i + 1 < argc) ps2::g_options.frame_every = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         else if (a == "--save-state" && i + 1 < argc) {
@@ -123,7 +124,7 @@ int main(int argc, char **argv) {
     }
 
 #ifdef PS2_WINDOW
-    if (window && !open_window(fullscreen)) return 1;
+    if (window && !open_window({fullscreen, pause_unfocused, player::find_game(ps2::g_options.disc_path, argv[1], ps2::g_options.patches)})) return 1;
 #endif
     register_generated_code();
     register_generated_vu();

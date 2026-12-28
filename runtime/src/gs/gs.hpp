@@ -43,6 +43,9 @@ struct State {
     std::uint32_t clut[512];
 };
 
+// Whether the two fields of an interlaced picture are blended. PS2_NO_DEINTERLACE turns it off, unless it is 0.
+bool deinterlacing();
+
 extern State g_state;
 extern std::uint32_t g_setup_generation;
 std::uint8_t *memory();
@@ -82,6 +85,8 @@ bool attach_window(int kind, void *display, std::uint64_t window, void *surface,
 void resize_window(std::uint32_t width, std::uint32_t height);
 bool present();
 bool present(const DisplayRegs &regs);
+bool present_again();
+bool capture_frame(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height);
 void start_thread();
 void flush_and_wait();
 void post_present();

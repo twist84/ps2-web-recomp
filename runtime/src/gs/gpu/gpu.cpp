@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -81,6 +82,19 @@ WGPUBuffer g_blit_params = nullptr;
 #endif
 std::uint32_t g_field = 0, g_last_width = 0, g_last_height = 0;
 bool g_have_previous = false;
+DisplaySource g_shown{};
+
+// Matches Blit in blit.wgsl.
+struct BlitParams {
+    std::uint32_t width, height, current, previous, blend, out_width, out_height, options;
+    std::uint32_t overlay_width, overlay_height, overlay_scale, unused;
+    std::uint32_t overlay[kOverlayWidth / 32 * kOverlayHeight];
+};
+static_assert(sizeof(BlitParams) % 16 == 0);
+BlitParams g_blit_values{};
+
+// The overlay's bits are only read when it has a height.
+std::uint32_t blit_bytes() { return g_blit_values.overlay_height ? sizeof(BlitParams) : offsetof(BlitParams, overlay); }
 std::uint32_t g_scale = 1, g_copy_words = 1u << 20, g_field_words = 1u << 19;
 
 std::uint32_t field_base(std::uint32_t field) { return g_copy_words + (field & 1u) * g_field_words; }
@@ -1111,26 +1125,44 @@ void flush_all() {
     emit_all();
 }
 
-std::array<std::uint32_t, 8> queue_display(const DisplaySource &src, std::uint32_t width, std::uint32_t height)
+void queue_scanout(const DisplaySource &src)
 {
-    flush_all();
     // Large progressive modes can use the whole scratch buffer after GS work.
     const bool paired = static_cast<std::uint64_t>(src.width) * src.height * g_scale * g_scale <= g_field_words;
     const std::uint32_t current = paired ? field_base(g_field) : 0;
     const std::uint32_t previous = paired ? field_base(g_field + 1) : 0;
-    static const bool weave_off = std::getenv("PS2_NO_DEINTERLACE") != nullptr;
-    const bool blend = paired && src.halved && g_have_previous && g_last_width == src.width && g_last_height == src.height && !weave_off;
+    const bool blend = paired && src.halved && g_have_previous && g_last_width == src.width && g_last_height == src.height && deinterlacing();
     const std::uint32_t param = push_params({src.fbp, src.fbw, src.psm, src.dbx, src.dby, src.width, src.height, src.halved ? 1u : 0u, current});
     g_commands.push_back({kDisplay, (src.width * g_scale + 7) / 8, (src.height * g_scale + 7) / 8, param});
-    const float sw = static_cast<float>(width), sh = static_cast<float>(height);
-    const float aspect = g_options.display_aspect();
-    const float vw = std::min(sw, sh * aspect), vh = vw / aspect;
-    const std::array<std::uint32_t, 8> blit = {src.width * g_scale, src.height * g_scale, current, previous, blend ? 1u : 0u, static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), ps2::video_options()};
+    g_blit_values.width = src.width * g_scale;
+    g_blit_values.height = src.height * g_scale;
+    g_blit_values.current = current;
+    g_blit_values.previous = previous;
+    g_blit_values.blend = blend ? 1u : 0u;
     ++g_field;
     g_have_previous = paired;
     g_last_width = src.width;
     g_last_height = src.height;
-    return blit;
+}
+
+void queue_display(const DisplaySource &src, std::uint32_t width, std::uint32_t height, bool again)
+{
+    flush_all();
+    // The fields of the last frame are still in place, unless it was too large to keep.
+    if (!again || !g_have_previous) queue_scanout(src);
+    const float sw = static_cast<float>(width), sh = static_cast<float>(height);
+    const float aspect = g_options.display_aspect();
+    const float vw = std::min(sw, sh * aspect), vh = vw / aspect;
+    BlitParams &blit = g_blit_values;
+    blit.out_width = static_cast<std::uint32_t>(vw);
+    blit.out_height = static_cast<std::uint32_t>(vh);
+    blit.options = ps2::video_options();
+    const Overlay &over = ps2::overlay();
+    blit.overlay_width = over.width;
+    blit.overlay_height = over.height;
+    // 16 pixel letters in a 720 pixel high picture, 24 in a 1080 pixel one
+    blit.overlay_scale = std::max(1u, (blit.out_height + 200u) / 360u);
+    if (over.height) std::copy(over.bits.begin(), over.bits.end(), blit.overlay);
 }
 
 #ifdef PS2_SDL_GPU
@@ -2738,7 +2770,7 @@ bool test_blit(const DisplaySource &src, Uint32 height, std::vector<Uint32> &pix
     check_gpu(texture && pipeline && buffer);
     auto *cmd = SDL_AcquireGPUCommandBuffer(g_device);
     check_gpu(cmd != nullptr);
-    encode_blit(cmd, pipeline, texture, info.width, height, src);
+    encode_blit(cmd, pipeline, texture, info.width, height, src, false);
     auto *copy = SDL_BeginGPUCopyPass(cmd);
     check_gpu(copy != nullptr);
     SDL_GPUTextureRegion region{};
@@ -2785,7 +2817,12 @@ void resize_surface(std::uint32_t, std::uint32_t) {}
 bool has_surface() { return g_window != nullptr; }
 bool present(const DisplaySource &src)
 {
-    return g_window && present_sdl(src);
+    g_shown = src;
+    return g_window && present_sdl(src, false);
+}
+bool present_again()
+{
+    return g_window && g_shown.width && present_sdl(g_shown, true);
 }
 double busy_ms() { return 0; }
 double host_api_ms()
@@ -2973,14 +3010,14 @@ bool attach_surface(const SurfaceTarget &target) {
     g_blit = wgpuDeviceCreateRenderPipeline(g_device, &rd);
     wgpuShaderModuleRelease(module);
     wgpuPipelineLayoutRelease(pipeline_layout);
-    g_blit_params = make_buffer(32, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
+    g_blit_params = make_buffer(sizeof(BlitParams), WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
     WGPUBindGroupEntry be[2] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
     be[0].binding = 0;
     be[0].buffer = g_scratch;
     be[0].size = WGPU_WHOLE_SIZE;
     be[1].binding = 1;
     be[1].buffer = g_blit_params;
-    be[1].size = 32;
+    be[1].size = sizeof(BlitParams);
     WGPUBindGroupDescriptor bd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     bd.layout = layout;
     bd.entryCount = 2;
@@ -2999,10 +3036,10 @@ void resize_surface(std::uint32_t width, std::uint32_t height) {
 
 bool has_surface() { return g_surface != nullptr; }
 
-bool present(const DisplaySource &src) {
+bool present_surface(const DisplaySource &src, bool again) {
     if (!g_surface) return false;
-    const auto blit = queue_display(src, g_surface_width, g_surface_height);
-    wgpuQueueWriteBuffer(g_queue, g_blit_params, 0, blit.data(), sizeof blit);
+    queue_display(src, g_surface_width, g_surface_height, again);
+    wgpuQueueWriteBuffer(g_queue, g_blit_params, 0, &g_blit_values, blit_bytes());
     WGPUSurfaceTexture st = WGPU_SURFACE_TEXTURE_INIT;
     wgpuSurfaceGetCurrentTexture(g_surface, &st);
     if (st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal && st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) {
@@ -3020,6 +3057,13 @@ bool present(const DisplaySource &src) {
     wgpuTextureRelease(st.texture);
     return true;
 }
+
+bool present(const DisplaySource &src) {
+    g_shown = src;
+    return present_surface(src, false);
+}
+
+bool present_again() { return g_shown.width && present_surface(g_shown, true); }
 
 double busy_ms() {
     if (!g_measured) return 0.0;
@@ -3109,6 +3153,21 @@ bool display(const DisplaySource &src, std::vector<std::uint32_t> &rgba, std::ui
     height = src.height * g_scale;
     rgba.resize(static_cast<std::size_t>(width) * height);
     read_back(g_scratch, rgba.size() * 4, rgba.data());
+    return true;
+}
+
+bool capture(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height) {
+    if (!g_shown.width) return false;
+    if (!g_have_previous) return display(g_shown, rgba, width, height);
+    width = g_blit_values.width;
+    height = g_blit_values.height;
+    rgba.resize(static_cast<std::size_t>(width) * height);
+    const std::uint32_t bytes = width * height * 4;
+    read_back(g_scratch, bytes, rgba.data(), g_blit_values.current * 4);
+    if (!g_blit_values.blend) return true;
+    std::vector<std::uint32_t> previous(rgba.size());
+    read_back(g_scratch, bytes, previous.data(), g_blit_values.previous * 4);
+    for (std::size_t i = 0; i < rgba.size(); ++i) rgba[i] = (rgba[i] & previous[i]) + (((rgba[i] ^ previous[i]) & 0xFEFEFEFEu) >> 1);
     return true;
 }
 
