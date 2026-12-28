@@ -66,6 +66,7 @@ enum JobKind : std::uint32_t {
     kJobSifDmaCallback,
     kJobSifReply,
     kJobCdSeek,
+    kJobCdStandby,
     kJobCount
 };
 struct Job {
@@ -127,3 +128,9 @@ extern bool g_trace_hle;
 extern bool g_trace_modules;
 
 }
+
+#ifdef PS2_IOP_RUNTIME_TEST
+namespace ps2::iop {
+bool test_runtime_compatibility();
+}
+#endif

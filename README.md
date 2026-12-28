@@ -278,11 +278,24 @@ stage their DLL beside the native runner. Compiler warnings use the
 appropriate MSVC-style or GNU-style flags. No launcher is required.
 This legacy Windows path has not been independently exercised in CI.
 
-### Native aspect ratios
+### Shared runtime compatibility
+
+The standalone runtime includes CDVD standby completion callbacks and busy
+status, reclamation of the loader's one-shot IOP module-start stacks, SPU2
+ADPCM end/loop and mixer arithmetic corrections, and opt-in IOP/SIF tracing.
+VU1 generation retains existing table order and writes changed units only;
+malformed recordings are rejected. The synthetic native IOP fixture exercises
+standby completion and both module exit paths without game data. These
+changes do not require the launcher.
+
+### Native aspect ratios and progressive scanout
 
 The shared GPU viewport and SDL fallback renderer respect the native aspect
-option. The browser retains its existing 4:3/16:9 selector. The SDL_GPU
-fixtures test viewport borders at all four aspect ratios. `PS2_REQUIRE_SDL_GPU=1`
+option. The browser retains its existing 4:3/16:9 selector. DTV 480p scanout
+uses full progressive rows, not analog field cropping; the queued display
+registers retain the CRT mode and PAL flag for render-thread consumption.
+The SDL_GPU fixtures test viewport borders at all four aspect ratios and
+progressive, NTSC and PAL height calculations. `PS2_REQUIRE_SDL_GPU=1`
 rejects failed requested SDL_GPU initialization instead of silently falling
 back to software GS.
 

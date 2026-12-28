@@ -47,6 +47,7 @@ bool dmac_set_mask(unsigned channel, bool enabled);
 std::uint64_t gs_imr();
 std::uint64_t gs_csr();
 void gs_set_imr(std::uint64_t value);
+std::uint32_t gs_crt_mode();
 void gs_set_crt(std::uint32_t interlace, std::uint32_t mode, std::uint32_t field);
 
 std::uint32_t read32(std::uint32_t a);
