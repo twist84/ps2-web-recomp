@@ -93,6 +93,38 @@ int exit_code(SDL_Process* process, int reported)
 }
 }
 
+namespace
+{
+// The names under which the environment holds a variable
+std::vector<std::string> spellings(SDL_Environment* values, const std::string& name)
+{
+#ifdef _WIN32
+    std::vector<std::string> found;
+    char** entries = SDL_GetEnvironmentVariables(values);
+    for (char** entry = entries; entry && *entry; ++entry)
+    {
+        const std::string text(*entry);
+        const auto other = text.substr(0, text.find('='));
+        if (SDL_strcasecmp(other.c_str(), name.c_str()) == 0) { found.push_back(other); }
+    }
+    SDL_free(entries);
+    return found;
+#else
+    static_cast<void>(values);
+    return {name};
+#endif
+}
+}
+
+std::string inherited_variable(const std::string& name)
+{
+    for (const auto& spelling : spellings(SDL_GetEnvironment(), name))
+    {
+        if (const char* value = SDL_getenv(spelling.c_str())) { return value; }
+    }
+    return {};
+}
+
 c_launcher_process::~c_launcher_process()
 {
     m_stop = true;
@@ -113,6 +145,8 @@ std::string c_launcher_process::start(const std::vector<std::string>& arguments,
     if (!values) { return SDL_GetError(); }
     for (const auto& [name, value] : environment)
     {
+        // Of two spellings, programs would use either.
+        for (const auto& spelling : spellings(values.get(), name)) { SDL_UnsetEnvironmentVariable(values.get(), spelling.c_str()); }
         if (!SDL_SetEnvironmentVariable(values.get(), name.c_str(), value.c_str(), true)) { return SDL_GetError(); }
     }
     std::FILE* file = open_log(log);

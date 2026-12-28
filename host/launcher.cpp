@@ -487,9 +487,8 @@ c_launcher::c_launcher(SDL_Window* window, SDL_Renderer* renderer) : m_window(wi
     constexpr char separator = ':';
 #endif
     // A start from the desktop may not have the same PATH as the build prompt.
-    const char* inherited = SDL_getenv("PATH");
     m_search_path = path_text(text_path(PS2_CMAKE_PATH).parent_path()) + separator +
-        path_text(text_path(PS2_BUILD_TOOL).parent_path()) + separator + (inherited ? inherited : "");
+        path_text(text_path(PS2_BUILD_TOOL).parent_path()) + separator + inherited_variable("PATH");
     m_clear_color = ImGui::ColorConvertU32ToFloat4(k_background);
     load_fonts();
     scale_changed();
