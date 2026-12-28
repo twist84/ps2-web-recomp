@@ -77,7 +77,7 @@ if(WIN32)
     target_link_libraries(ps2_launcher_sdl INTERFACE
         kernel32 user32 gdi32 winmm imm32 ole32 oleaut32 version uuid advapi32 setupapi shell32 dinput8)
 elseif(APPLE)
-    foreach(framework IN ITEMS Carbon Cocoa CoreFoundation CoreGraphics CoreMedia CoreVideo Foundation GameController IOKit
+    foreach(framework IN ITEMS Carbon Cocoa CoreFoundation CoreGraphics CoreMedia CoreVideo Foundation ForceFeedback GameController IOKit
                                Metal QuartzCore)
         target_link_libraries(ps2_launcher_sdl INTERFACE "-framework ${framework}")
     endforeach()

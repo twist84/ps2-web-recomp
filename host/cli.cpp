@@ -707,7 +707,7 @@ std::string vu1_manifest(const fs::path& game)
         if (file.is_regular_file() && file.path().extension() == ".bin")
         {
             rows.push_back(file.path().filename().string() + " " + std::to_string(file.file_size()) + " " +
-                           std::to_string(file.last_write_time().time_since_epoch().count()) + "\n");
+                           std::to_string(static_cast<long long>(file.last_write_time().time_since_epoch().count())) + "\n");
         }
     }
     std::sort(rows.begin(), rows.end());
