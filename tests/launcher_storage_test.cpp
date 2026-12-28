@@ -2,6 +2,7 @@
 #include "../host/card_files.hpp"
 #include "../host/desktop_shortcut.hpp"
 #include "../host/disk_space.hpp"
+#include "../host/game_cover.hpp"
 #include "../host/game_backup.hpp"
 #include "../host/game_move.hpp"
 #include "../host/game_title.hpp"
@@ -311,6 +312,23 @@ int main()
     const auto shots = screenshots::list(base / "games/a");
     assert(shots.size() == 3 && shots[0].m_path.filename() == "2026-01-31_10-20-30_2.png" && shots[1].m_text == "31 Jan 2026, 10:20:30");
     assert(screenshots::list(base / "games/b").empty());
+
+    // Screenshots stand in for a cover, then the saves with the newest first.
+    const auto covered = base / "games/covered";
+    assert(game_cover::chosen(covered).empty() && game_cover::stand_ins(covered).empty());
+    for (const int slot : {quick_saves::k_continue, 2, 4})
+    {
+        fs::create_directories(quick_saves::folder_of(covered));
+        write(quick_saves::picture(covered, slot), "picture");
+        fs::last_write_time(quick_saves::picture(covered, slot), fs::file_time_type::clock::now() - std::chrono::hours(slot == 2 ? 1 : 5 + slot));
+    }
+    assert(game_cover::stand_ins(covered).size() == 3 && game_cover::stand_ins(covered)[0] == quick_saves::picture(covered, 2));
+    assert(game_cover::stand_ins(covered)[1] == quick_saves::picture(covered, quick_saves::k_continue));
+    fs::create_directories(screenshots::folder_of(covered));
+    for (const char* name : {"2026-01-01_10-00-00.png", "2026-01-02_10-00-00.png", "2026-01-03_10-00-00.png", "2026-01-04_10-00-00.png"}) { write(screenshots::folder_of(covered) / name, "x"); }
+    assert(game_cover::stand_ins(covered).size() == 6 && game_cover::stand_ins(covered)[0].filename() == "2026-01-04_10-00-00.png");
+    write(covered / "cover.jpg", "x");
+    assert(game_cover::chosen(covered).size() == 1);
 
     // Shortcuts replace their own kind and nothing else.
     desktop_shortcut::s_shortcut shortcut{base / "50% off" / "ps2launcher", base, "a", "What: a game?", {}};

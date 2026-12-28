@@ -142,7 +142,7 @@ The library also shows how long you have played each game and when you last did.
 
 The list can be in order of name, last play or play time. The search box above it, also reached with **Ctrl+F**, finds games by any part of their title or ID. Enter or the down arrow goes on to the list, and Escape empties the box.
 
-To give a game a cover, drop a PNG, JPEG or BMP picture on the window while the game is selected, or use **Choose cover** in its menu. The launcher keeps a copy as `games/<name>/cover.png` and never looks for covers online. A disc image dropped on the window opens **Add game** with it filled in, and a PNACH file opens **Patches**.
+To give a game a cover, drop a PNG, JPEG or BMP picture on the window while the game is selected, or use **Choose cover** in its menu. The launcher keeps a copy as `games/<name>/cover.png` and never looks for covers online. A game without a cover shows its newest screenshot, or the picture of its newest quick save. A disc image dropped on the window opens **Add game** with it filled in, and a PNACH file opens **Patches**.
 
 A gamepad works too: the D-pad or left stick moves, the A or cross button chooses, B or circle goes back, Y or triangle opens the selected game's menu, and the shoulder buttons change pages. The launcher lets go of gamepads while a native game runs and while another window has the focus.
 

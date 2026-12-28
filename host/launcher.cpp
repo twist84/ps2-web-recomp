@@ -4,6 +4,7 @@
 #include "controls.hpp"
 #include "desktop_shortcut.hpp"
 #include "disk_space.hpp"
+#include "game_cover.hpp"
 #include "error_report.hpp"
 #include "game_code.hpp"
 #include "game_backup.hpp"
@@ -75,8 +76,6 @@ constexpr double k_long_command = 10;
 // How far a stick or trigger goes to be chosen, and to count as let go of.
 constexpr int k_axis_pushed = 20000, k_axis_released = 10000;
 
-// The first is where the launcher puts a cover. The others are for covers put there by hand.
-constexpr std::array k_covers{"cover.png", "cover.jpg", "cover.jpeg", "cover.bmp"};
 // The place for a cover on the banner, and the most pixels a stored one gets.
 constexpr float k_cover_width = 218, k_cover_height = 173;
 constexpr int k_cover_pixels = 1200;
@@ -491,8 +490,9 @@ private:
     std::string m_played;
     // Code found by playing that is not translated yet
     std::size_t m_new_code = 0;
-    // Null without a cover
+    // Null without a cover and anything that could stand in for it
     SDL_Texture* m_cover = nullptr;
+    bool m_cover_chosen = false;
     bool m_reveal_selected = false;
     bool m_open_game_menu = false;
     ImVec2 m_menu_position;
@@ -843,12 +843,21 @@ void c_launcher::load_cover()
 {
     SDL_DestroyTexture(m_cover);
     m_cover = nullptr;
+    m_cover_chosen = false;
     if (m_selected.empty()) { return; }
-    for (const char* name : k_covers)
+    const auto game = m_root / "games" / text_path(m_selected);
+    const auto first = [this](const std::vector<fs::path>& pictures)
     {
-        m_cover = load_picture(m_root / "games" / text_path(m_selected) / name, k_cover_width, k_cover_height);
-        if (m_cover) { return; }
-    }
+        for (const auto& path : pictures)
+        {
+            m_cover = load_picture(path, k_cover_width, k_cover_height);
+            if (m_cover) { return true; }
+        }
+        return false;
+    };
+    const auto chosen = game_cover::chosen(game);
+    m_cover_chosen = !chosen.empty();
+    if (!first(chosen)) { first(game_cover::stand_ins(game)); }
 }
 
 void c_launcher::set_cover(const std::string& game, const fs::path& source)
@@ -859,7 +868,7 @@ void c_launcher::set_cover(const std::string& game, const fs::path& source)
     // The picture may be the very file that this replaces.
     const auto unfinished = folder / "cover.png.tmp";
     std::error_code ec;
-    if (SDL_SavePNG(surface.get(), path_text(unfinished).c_str())) { fs::rename(unfinished, folder / k_covers[0], ec); }
+    if (SDL_SavePNG(surface.get(), path_text(unfinished).c_str())) { fs::rename(unfinished, folder / game_cover::k_names[0], ec); }
     else { ec = std::make_error_code(std::errc::io_error); }
     if (ec)
     {
@@ -874,10 +883,10 @@ void c_launcher::set_cover(const std::string& game, const fs::path& source)
 void c_launcher::remove_cover()
 {
     bool failed = false;
-    for (const char* name : k_covers)
+    for (const auto& path : game_cover::chosen(m_root / "games" / text_path(m_selected)))
     {
         std::error_code ec;
-        fs::remove(m_root / "games" / text_path(m_selected) / name, ec);
+        fs::remove(path, ec);
         failed |= static_cast<bool>(ec);
     }
     load_cover();
@@ -1772,6 +1781,8 @@ void c_launcher::draw_screenshots()
                 show_screenshots();
                 // The next older one, to go through them
                 if (!m_shots.empty()) { show_shot(std::min(at, m_shots.size() - 1)); }
+                // It may have been the one that stands in for a cover.
+                load_cover();
                 if (!gone) { return error("Could not delete the screenshot"); }
                 report("Screenshot deleted", false);
             }};
@@ -1983,13 +1994,22 @@ void c_launcher::make_shortcut()
     if (!desktop || !fs::is_directory(text_path(desktop), ec)) { return error("No desktop folder found"); }
     const auto game = m_root / "games" / text_path(m_selected);
     desktop_shortcut::s_shortcut shortcut{m_tool.parent_path() / self_update::k_programs[1], m_root, m_selected, title(m_selected), {}};
-    for (const char* name : k_covers)
+    auto pictures = game_cover::chosen(game);
+    const auto others = game_cover::stand_ins(game);
+    pictures.insert(pictures.end(), others.begin(), others.end());
+    for (const auto& picture : pictures)
     {
-        if (!shortcut.m_icon.empty() || !fs::is_regular_file(game / name, ec)) { continue; }
-        shortcut.m_icon = fs::absolute(game / name);
+        // A copy, because a screenshot or a save can be deleted
 #ifdef _WIN32
-        shortcut.m_icon = save_icon(game / name, game / "shortcut.ico") ? fs::absolute(game / "shortcut.ico") : fs::path();
+        const auto icon = game / "shortcut.ico";
+        const bool made = save_icon(picture, icon);
+#else
+        const auto icon = game / ("shortcut" + path_text(picture.extension()));
+        const bool made = fs::copy_file(picture, icon, fs::copy_options::overwrite_existing, ec);
 #endif
+        if (!made) { continue; }
+        shortcut.m_icon = fs::absolute(icon);
+        break;
     }
     const auto path = desktop_shortcut::place(text_path(desktop), shortcut);
     if (!desktop_shortcut::write(path, shortcut)) { return error("Could not write " + path_text(path)); }
@@ -2615,7 +2635,7 @@ void c_launcher::draw_game_menu()
         }
         if (ImGui::MenuItem("Disk space...")) { show_space(); }
         if (ImGui::MenuItem("Choose cover...", nullptr, false, !m_picking)) { pick(e_pick::cover); }
-        if (m_cover && ImGui::MenuItem("Remove cover")) { remove_cover(); }
+        if (m_cover_chosen && ImGui::MenuItem("Remove cover")) { remove_cover(); }
         if (ImGui::MenuItem("Rename...", "F2")) { show_rename(); }
         if (ImGui::MenuItem("Move...", nullptr, false, !m_picking)) { pick(e_pick::destination); }
         if (ImGui::MenuItem("Back up game")) { start({"backup", m_selected}); }
