@@ -1,5 +1,12 @@
 #include "window.hpp"
 
+#include "controls.hpp"
+#include "game_menu.hpp"
+#include "play_time.hpp"
+#include "quick_saves.hpp"
+#include "window_place.hpp"
+
+#include "ps2/state_request.hpp"
 #include "ps2/system.hpp"
 #include "ps2/video.hpp"
 #ifdef PS2_SDL_GPU
@@ -31,45 +38,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <mutex>
+#include <optional>
+#include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
-
-enum Button : std::uint16_t {
-    kSelect = 1u << 0, kL3 = 1u << 1, kR3 = 1u << 2, kStart = 1u << 3,
-    kUp = 1u << 4, kRight = 1u << 5, kDown = 1u << 6, kLeft = 1u << 7,
-    kL2 = 1u << 8, kR2 = 1u << 9, kL1 = 1u << 10, kR1 = 1u << 11,
-    kTriangle = 1u << 12, kCircle = 1u << 13, kCross = 1u << 14, kSquare = 1u << 15,
-};
-
-struct KeyBinding {
-    SDL_Scancode key;
-    std::uint16_t button;
-};
-
-constexpr KeyBinding kKeys[] = {
-    {SDL_SCANCODE_UP, kUp},         {SDL_SCANCODE_DOWN, kDown},     {SDL_SCANCODE_LEFT, kLeft},
-    {SDL_SCANCODE_RIGHT, kRight},   {SDL_SCANCODE_Z, kCross},       {SDL_SCANCODE_X, kCircle},
-    {SDL_SCANCODE_A, kSquare},      {SDL_SCANCODE_S, kTriangle},    {SDL_SCANCODE_Q, kL1},
-    {SDL_SCANCODE_W, kR1},          {SDL_SCANCODE_1, kL2},          {SDL_SCANCODE_2, kR2},
-    {SDL_SCANCODE_RETURN, kStart},  {SDL_SCANCODE_BACKSPACE, kSelect},
-};
-
-struct PadBinding {
-    SDL_GamepadButton button;
-    std::uint16_t mask;
-};
-
-constexpr PadBinding kPadButtons[] = {
-    {SDL_GAMEPAD_BUTTON_SOUTH, kCross},          {SDL_GAMEPAD_BUTTON_EAST, kCircle},
-    {SDL_GAMEPAD_BUTTON_WEST, kSquare},         {SDL_GAMEPAD_BUTTON_NORTH, kTriangle},
-    {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, kL1},  {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, kR1},
-    {SDL_GAMEPAD_BUTTON_LEFT_STICK, kL3},     {SDL_GAMEPAD_BUTTON_RIGHT_STICK, kR3},
-    {SDL_GAMEPAD_BUTTON_BACK, kSelect},      {SDL_GAMEPAD_BUTTON_START, kStart},
-    {SDL_GAMEPAD_BUTTON_DPAD_UP, kUp},       {SDL_GAMEPAD_BUTTON_DPAD_DOWN, kDown},
-    {SDL_GAMEPAD_BUTTON_DPAD_LEFT, kLeft},   {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, kRight},
-};
 
 SDL_Window *g_window = nullptr;
 SDL_Renderer *g_renderer = nullptr;
@@ -85,6 +62,489 @@ std::uint64_t g_last = 0;
 std::atomic<bool> g_audio_stalled{false};
 std::vector<std::uint32_t> g_pixels;
 bool g_gpu_present = false;
+
+constexpr Uint64 kMessageMs = 2000;
+constexpr const char *kHelp =
+    "F1    Show or hide this list\n"
+    "Esc   Menu, or Start and Select together\n"
+    "F2    Frames per second\n"
+    "F3    Performance in the title bar\n"
+    "F5    Quick save\n"
+    "F6 F7 Choose a quick save slot\n"
+    "F9    Quick load\n"
+    "F11   Fullscreen\n"
+    "F12   Screenshot\n"
+    "P     Pause\n"
+    "Tab   Fast-forward while held\n"
+    "- + M Volume and mute";
+
+s_window_options g_window_options;
+// The window outside of fullscreen, and what else comes back the next time
+window_place::s_place g_place;
+std::string g_fps_text;
+controls::s_controls g_controls;
+std::mutex g_message_mutex;
+std::string g_message;
+Uint64 g_message_until = 0;
+std::string g_overlay_text;
+bool g_help = false, g_stats = false, g_muted = false, g_redraw = false;
+std::atomic<bool> g_reload_pads{false};
+int g_volume = 100;
+int g_slot = 1;
+std::thread g_screenshot;
+// How many frames a held game may still run. A save or load that was asked for happens between two.
+std::atomic<int> g_steps{0};
+std::atomic<bool> g_paused{false}, g_fast{false}, g_closing{false}, g_restart_stats{false};
+
+// A pause that ends by itself when its reason is gone
+enum class e_wait { none, focus, pad };
+e_wait g_wait = e_wait::none;
+// The gamepad is what the player last used in this port.
+bool g_pad_used[2] = {};
+bool g_pad_lost[2] = {};
+
+// The menu over the game. Only the thread that handles events touches it.
+enum class e_item { resume, save, load, slot, volume, fullscreen, fps, screenshot, save_and_quit, quit };
+bool g_menu = false, g_paused_before_menu = false;
+e_item g_item = e_item::resume;
+game_menu::c_buttons g_buttons[2];
+game_menu::c_moves g_moves[2];
+std::string menu_text();
+
+// From any thread.
+void show_message(const std::string &text, Uint64 ms = kMessageMs) {
+    const std::lock_guard<std::mutex> lock(g_message_mutex);
+    g_message = text;
+    g_message_until = SDL_GetTicks() + ms;
+}
+
+// Brings the text on the picture up to date and tells whether it changed.
+bool refresh_overlay() {
+    std::string text;
+    if (g_menu) text = menu_text();
+    else if (g_help) text = kHelp;
+    else {
+        if (g_place.m_fps && !g_paused && !g_closing) text = g_fps_text;
+        const std::lock_guard<std::mutex> lock(g_message_mutex);
+        if (SDL_GetTicks() < g_message_until) text += (text.empty() ? "" : "\n") + g_message;
+        if (const char *state = g_closing ? nullptr : g_wait == e_wait::pad ? "Gamepad disconnected\nConnect it again, or press P to go on" : g_paused ? "Paused" : g_fast ? "Fast-forward" : nullptr) text += (text.empty() ? "" : "\n") + std::string(state);
+    }
+    if (text == g_overlay_text) return false;
+    g_overlay_text = text;
+    if (g_gpu_present) ps2::set_overlay(player::draw_overlay(text));
+    return true;
+}
+
+// Counts the game's frames, not the pictures on the screen. Fast-forward skips most of those.
+void count_fps()
+{
+    static Uint64 start = 0;
+    static std::uint64_t first = 0;
+    if (!g_place.m_fps || g_paused)
+    {
+        start = 0;
+        return;
+    }
+    const Uint64 now = SDL_GetTicks();
+    const auto frames = ps2::frames_run();
+    // Loading a save goes back in time.
+    if (!start || frames < first)
+    {
+        start = now;
+        first = frames;
+    }
+    if (now - start < 1000) { return; }
+    g_fps_text = std::to_string(std::lround(static_cast<double>(frames - first) * 1000.0 / static_cast<double>(now - start))) + " fps";
+    start = now;
+    first = frames;
+}
+
+void toggle_fps()
+{
+    g_place.m_fps = !g_place.m_fps;
+    g_fps_text.clear();
+}
+
+void pause_game(bool paused) {
+    if (paused == g_paused) return;
+    g_paused = paused;
+    g_wait = e_wait::none;
+    if (!paused) g_restart_stats = true;
+}
+
+// Keeps the emulation thread between two frames.
+bool held() {
+    if (!g_paused || g_closing) return false;
+    if (g_steps == 0) return true;
+    --g_steps;
+    return false;
+}
+
+// What the game shows right now. False before its first picture.
+bool current_picture(std::vector<std::uint32_t> &pixels, std::uint32_t &width, std::uint32_t &height) {
+    if (g_gpu_present) return ps2::capture_frame(pixels, width, height);
+    if (!g_texture || g_pixels.size() != static_cast<std::size_t>(g_tex_w) * g_tex_h) return false;
+    pixels = g_pixels;
+    width = g_tex_w;
+    height = g_tex_h;
+    return true;
+}
+
+void choose_slot(int step) {
+    if (g_window_options.m_game.m_folder.empty()) return show_message("Quick saves need a game folder");
+    g_slot = (g_slot - 1 + step + quick_saves::k_slots) % quick_saves::k_slots + 1;
+    show_message(player::slot_text(g_window_options.m_game, g_slot));
+}
+
+// Saves or loads between two frames, and says how it went. One at a time.
+std::atomic<bool> g_state_busy{false};
+std::atomic<bool> g_resumed{false};
+
+void take_save_picture() {
+    std::vector<std::uint32_t> pixels;
+    std::uint32_t width = 0, height = 0;
+    if (current_picture(pixels, width, height)) player::write_save_picture(g_window_options.m_game, pixels, width, height, ps2::g_options.display_aspect());
+}
+
+void quick_state(bool loading) {
+    const player::s_game &game = g_window_options.m_game;
+    if (game.m_folder.empty()) return show_message("Quick saves need a game folder");
+    if (loading)
+        if (const std::string problem = player::save_problem(game, g_slot); !problem.empty()) return show_message(problem);
+    static std::string path;
+    static int slot;
+    if (g_closing || g_state_busy.exchange(true)) return;
+    slot = g_slot;
+    path = (loading ? player::quick_save(game, slot) : player::unfinished_save(game)).string();
+    if (!loading) take_save_picture();
+    const bool asked = ps2::request_state_operation(loading, path.c_str(), [](bool load, bool success) {
+        if (!load) success = success && player::keep_save(g_window_options.m_game, slot);
+        // the snapshot brings back the buttons that were held when it was taken
+        if (load) g_reload_pads = true;
+        if (load && success) g_resumed = true;
+        const std::string place = "slot " + std::to_string(slot);
+        show_message(success ? (load ? "Loaded " : "Saved in ") + place : (load ? "Could not load " : "Could not save in ") + place);
+        g_state_busy = false;
+    });
+    if (!asked) g_state_busy = false;
+    // two frames after a load, as interlaced fields are shown in pairs
+    else if (g_paused) g_steps = loading ? 2 : 1;
+}
+
+// A game that hangs never saves, and still has to close.
+constexpr Uint64 kCloseMs = 10000;
+Uint64 g_opened = 0, g_close_by = 0;
+bool g_close_saving = false;
+
+bool can_save() { return !g_window_options.m_game.m_folder.empty() && ps2::frame_count() != 0; }
+
+bool saves_on_close() {
+    if (!g_window_options.m_save_on_close || !can_save()) return false;
+    // A short look at the game from its start is no reason to lose the place to continue from.
+    constexpr Uint64 look = 30000;
+    std::error_code ec;
+    return g_resumed || SDL_GetTicks() - g_opened >= look || !std::filesystem::exists(player::quick_save(g_window_options.m_game, quick_saves::k_continue), ec);
+}
+
+void close_game(bool save) {
+    g_menu = false;
+    // Asked again, so it may not take any longer.
+    if (g_closing || !save) {
+        g_closing = true;
+        ps2::halt("window closed");
+        return;
+    }
+    g_closing = true;
+    g_close_by = SDL_GetTicks() + kCloseMs;
+    show_message("Saving...", kCloseMs);
+}
+
+// Each time events are looked at while the game closes
+void continue_closing() {
+    if (!g_closing || ps2::halted()) return;
+    if (SDL_GetTicks() >= g_close_by) {
+        std::fprintf(stderr, "[window] The game did not save in time\n");
+        return ps2::halt("window closed");
+    }
+    // A quick save may still be under way.
+    if (g_close_saving || g_state_busy.exchange(true)) return;
+    static std::string path;
+    // Makes the folder for the picture too.
+    path = player::unfinished_save(g_window_options.m_game).string();
+    take_save_picture();
+    g_close_saving = ps2::request_state_operation(false, path.c_str(), [](bool, bool success) {
+        if (!success || !player::keep_save(g_window_options.m_game, quick_saves::k_continue)) std::fprintf(stderr, "[window] Could not save the game to continue it\n");
+        ps2::halt("window closed");
+    });
+    if (!g_close_saving) g_state_busy = false;
+}
+
+void set_volume(int volume, bool muted) {
+    if (!g_audio) return show_message("No sound device");
+    g_volume = std::clamp(volume, 0, 100);
+    g_muted = muted;
+    // squared, so that equal steps sound about equal
+    const float level = static_cast<float>(g_volume) / 100.0f;
+    SDL_SetAudioStreamGain(g_audio, g_muted ? 0.0f : level * level);
+    show_message(g_muted ? "Muted" : "Volume " + std::to_string(g_volume) + "%");
+}
+
+void change_volume(int step) {
+    set_volume(g_volume + step, false);
+    if (g_audio) player::write_volume(g_window_options.m_game, g_volume);
+}
+
+void take_screenshot() {
+    if (g_window_options.m_game.m_folder.empty()) return show_message("Screenshots need a game folder");
+    std::vector<std::uint32_t> pixels;
+    std::uint32_t width = 0, height = 0;
+    if (!current_picture(pixels, width, height)) return show_message("Nothing to capture yet");
+    // Compressing takes several frames' time.
+    if (g_screenshot.joinable()) g_screenshot.join();
+    g_screenshot = std::thread([pixels = std::move(pixels), width, height]() mutable {
+        const std::string name = player::write_screenshot(g_window_options.m_game, pixels, width, height, ps2::g_options.display_aspect());
+        show_message(name.empty() ? "Could not save the screenshot" : "Screenshot saved");
+    });
+}
+
+// Asked for on the command line, which says nothing about the next time.
+bool g_fullscreen_once = false;
+
+// The window as it is, or as it was before it filled the screen.
+void note_place(bool ending)
+{
+    static Uint64 due = 0;
+    static SDL_Rect seen{};
+    const Uint64 now = SDL_GetTicks();
+    if (!ending && now < due) { return; }
+    due = now + 500;
+    const auto flags = SDL_GetWindowFlags(g_window);
+    if (flags & SDL_WINDOW_MINIMIZED) { return; }
+    if (flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED))
+    {
+        if (!(flags & SDL_WINDOW_FULLSCREEN)) { g_place.m_maximized = true; }
+        seen = {};
+        return;
+    }
+    SDL_Rect window{};
+    if (!SDL_GetWindowPosition(g_window, &window.x, &window.y) || !SDL_GetWindowSize(g_window, &window.w, &window.h)) { return; }
+    // The size can change a moment before the window counts as maximized or fullscreen.
+    if (ending || SDL_RectsEqual(&window, &seen))
+    {
+        g_place.m_window = window;
+        g_place.m_maximized = false;
+    }
+    seen = window;
+}
+
+void keep_place()
+{
+    if (g_window_options.m_game.m_folder.empty()) { return; }
+    note_place(true);
+    const bool fullscreen = SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN;
+    if (!fullscreen || !g_fullscreen_once) { g_place.m_fullscreen = fullscreen; }
+    window_place::write(g_window_options.m_game.m_folder, g_place);
+}
+
+int aspect_percent() { return static_cast<int>(std::lround(ps2::g_options.display_aspect() * 100.0f)); }
+
+SDL_Window* create_window(SDL_WindowFlags flags)
+{
+    SDL_Rect window{0, 0, ps2::g_options.widescreen ? 1280 : 960, ps2::g_options.widescreen ? 1280 * 9 / ps2::g_options.wide_units : 720};
+    g_place = g_window_options.m_game.m_folder.empty() ? window_place::s_place{} : window_place::read(g_window_options.m_game.m_folder);
+    const bool known = g_place.m_window.w > 0;
+    if (known)
+    {
+        window.x = g_place.m_window.x;
+        window.y = g_place.m_window.y;
+        if (g_place.m_aspect == aspect_percent())
+        {
+            window.w = g_place.m_window.w;
+            window.h = g_place.m_window.h;
+        }
+        std::vector<SDL_Rect> screens;
+        const auto add = [&screens](SDL_DisplayID id) { SDL_Rect screen; if (SDL_GetDisplayUsableBounds(id, &screen)) { screens.push_back(screen); } };
+        const auto main = SDL_GetPrimaryDisplay();
+        add(main);
+        int count = 0;
+        SDL_DisplayID* ids = SDL_GetDisplays(&count);
+        for (int i = 0; i < count; ++i) { if (ids[i] != main) { add(ids[i]); } }
+        SDL_free(ids);
+        window = window_place::fit(window, screens);
+    }
+    g_place.m_window = known ? window : SDL_Rect{};
+    g_place.m_aspect = aspect_percent();
+    g_fullscreen_once = flags & SDL_WINDOW_FULLSCREEN;
+    if (g_place.m_maximized) { flags |= SDL_WINDOW_MAXIMIZED; }
+    if (g_place.m_fullscreen) { flags |= SDL_WINDOW_FULLSCREEN; }
+    const auto properties = SDL_CreateProperties();
+    SDL_SetNumberProperty(properties, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, static_cast<Sint64>(flags));
+    SDL_SetNumberProperty(properties, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, window.w);
+    SDL_SetNumberProperty(properties, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, window.h);
+    if (known)
+    {
+        SDL_SetNumberProperty(properties, SDL_PROP_WINDOW_CREATE_X_NUMBER, window.x);
+        SDL_SetNumberProperty(properties, SDL_PROP_WINDOW_CREATE_Y_NUMBER, window.y);
+    }
+    SDL_Window* created = SDL_CreateWindowWithProperties(properties);
+    SDL_DestroyProperties(properties);
+    return created;
+}
+
+void name_window() {
+    const std::string &name = g_window_options.m_game.m_name;
+    SDL_SetWindowTitle(g_window, name.empty() ? "PS2 Web Recomp" : (name + " - PS2 Web Recomp").c_str());
+}
+
+void toggle_fullscreen() {
+    if (!SDL_SetWindowFullscreen(g_window, !(SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN)))
+        std::fprintf(stderr, "SDL fullscreen: %s\n", SDL_GetError());
+}
+
+std::vector<e_item> menu_items() {
+    std::vector<e_item> items{e_item::resume};
+    const bool kept = !g_window_options.m_game.m_folder.empty();
+    if (kept) items.insert(items.end(), {e_item::save, e_item::load, e_item::slot});
+    if (g_audio) items.push_back(e_item::volume);
+    items.push_back(e_item::fullscreen);
+    items.push_back(e_item::fps);
+    if (kept) items.insert(items.end(), {e_item::screenshot, e_item::save_and_quit});
+    items.push_back(e_item::quit);
+    return items;
+}
+
+std::string item_text(e_item item) {
+    switch (item) {
+    case e_item::resume: return "Resume";
+    case e_item::save: return "Save";
+    case e_item::load: return "Load";
+    case e_item::slot: return player::slot_text(g_window_options.m_game, g_slot);
+    case e_item::volume: return g_muted ? "Volume: muted" : "Volume: " + std::to_string(g_volume) + "%";
+    case e_item::fullscreen: return SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN ? "Leave fullscreen" : "Fullscreen";
+    case e_item::fps: return g_place.m_fps ? "FPS counter: on" : "FPS counter: off";
+    case e_item::screenshot: return "Screenshot";
+    case e_item::save_and_quit: return "Save and quit";
+    case e_item::quit: return "Quit without saving";
+    }
+    return {};
+}
+
+std::string menu_text() {
+    std::string text;
+    for (const e_item item : menu_items()) {
+        const bool here = item == g_item;
+        text += (text.empty() ? "" : "\n") + std::string(here ? "> " : "  ") + item_text(item);
+        if (here && (item == e_item::slot || item == e_item::volume)) text += "  < >";
+    }
+    return text;
+}
+
+controls::s_port read_port(int port) { return controls::read(g_controls, port == 0 ? SDL_GetKeyboardState(nullptr) : nullptr, g_pads[port]); }
+
+void open_menu() {
+    if (g_menu || g_closing) return;
+    g_menu = true;
+    g_item = e_item::resume;
+    g_paused_before_menu = g_paused && g_wait == e_wait::none;
+    pause_game(true);
+    g_wait = e_wait::none;
+    for (int port = 0; port < 2; ++port) g_moves[port].reset(read_port(port));
+}
+
+void close_menu() {
+    if (!g_menu) return;
+    g_menu = false;
+    pause_game(g_paused_before_menu);
+    // The button that chose something is not meant for the game.
+    for (auto &buttons : g_buttons) buttons.hide();
+}
+
+void choose_item() {
+    switch (g_item) {
+    case e_item::resume: return close_menu();
+    case e_item::save: close_menu(); return quick_state(false);
+    case e_item::load: close_menu(); return quick_state(true);
+    case e_item::slot: return choose_slot(1);
+    case e_item::volume: return set_volume(g_volume, !g_muted);
+    case e_item::fullscreen: return toggle_fullscreen();
+    case e_item::fps: return toggle_fps();
+    case e_item::screenshot: close_menu(); return take_screenshot();
+    case e_item::save_and_quit: return close_game(can_save());
+    case e_item::quit: return close_game(false);
+    }
+}
+
+void move_in_menu(game_menu::e_move move) {
+    if (!g_menu) return;
+    const auto items = menu_items();
+    const auto count = items.size();
+    const auto at = static_cast<std::size_t>(std::find(items.begin(), items.end(), g_item) - items.begin());
+    const int side = move == game_menu::e_move::left ? -1 : 1;
+    switch (move) {
+    case game_menu::e_move::none: return;
+    case game_menu::e_move::up: g_item = items[(at + count - 1) % count]; return;
+    case game_menu::e_move::down: g_item = items[(at + 1) % count]; return;
+    case game_menu::e_move::left:
+    case game_menu::e_move::right:
+        if (g_item == e_item::slot) choose_slot(side);
+        if (g_item == e_item::volume) change_volume(side * 10);
+        return;
+    case game_menu::e_move::confirm: return choose_item();
+    case game_menu::e_move::back: return close_menu();
+    }
+}
+
+// Keys that also drive the controller already move the menu that way.
+void press_menu_key(const SDL_KeyboardEvent &key) {
+    switch (key.key) {
+    case SDLK_UP: return move_in_menu(game_menu::e_move::up);
+    case SDLK_DOWN: return move_in_menu(game_menu::e_move::down);
+    case SDLK_LEFT: return move_in_menu(game_menu::e_move::left);
+    case SDLK_RIGHT: return move_in_menu(game_menu::e_move::right);
+    default: break;
+    }
+    if (key.repeat) return;
+    switch (key.key) {
+    case SDLK_RETURN:
+    case SDLK_KP_ENTER: return move_in_menu(game_menu::e_move::confirm);
+    case SDLK_ESCAPE: return move_in_menu(game_menu::e_move::back);
+    case SDLK_F11: return toggle_fullscreen();
+    default: break;
+    }
+}
+
+void press_hotkey(const SDL_KeyboardEvent &key) {
+    if (key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) return;
+    if (controls::uses_key(g_controls, key.scancode)) return;
+    if (g_menu) return press_menu_key(key);
+    if (key.key == SDLK_MINUS || key.key == SDLK_KP_MINUS) return change_volume(-10);
+    if (key.key == SDLK_EQUALS || key.key == SDLK_PLUS || key.key == SDLK_KP_PLUS) return change_volume(10);
+    if (key.repeat) return;
+    switch (key.key) {
+    case SDLK_F1: g_help = !g_help; break;
+    case SDLK_F2:
+        toggle_fps();
+        if (!g_place.m_fps) show_message("FPS counter off");
+        break;
+    case SDLK_F3:
+        g_stats = !g_stats;
+        g_restart_stats = true;
+        if (!g_stats) name_window();
+        show_message(g_stats ? "Performance in the title bar" : "Performance off");
+        break;
+    case SDLK_F5: quick_state(false); break;
+    case SDLK_F6: choose_slot(-1); break;
+    case SDLK_F7: choose_slot(1); break;
+    case SDLK_F9: quick_state(true); break;
+    case SDLK_ESCAPE: open_menu(); break;
+    case SDLK_F11: toggle_fullscreen(); break;
+    case SDLK_F12: take_screenshot(); break;
+    case SDLK_P:
+    case SDLK_PAUSE: pause_game(!g_paused); break;
+    case SDLK_M: set_volume(g_volume, !g_muted); break;
+    default: break;
+    }
+}
 
 bool create_renderer() {
     g_renderer = SDL_CreateRenderer(g_window, nullptr);
@@ -141,18 +601,13 @@ bool attach_gpu() {
 #endif
 }
 
-std::uint8_t axis(SDL_Gamepad *pad, SDL_GamepadAxis a) {
-    const int v = SDL_GetGamepadAxis(pad, a);
-    return static_cast<std::uint8_t>(std::clamp((v + 32768) >> 8, 0, 255));
-}
-
 void rumble(int port) {
     static double last_strong[2] = {};
     static bool last_weak[2] = {};
     static Uint64 sent[2] = {};
     SDL_Gamepad *pad = g_pads[port];
     if (!pad) return;
-    const std::uint16_t motors = ps2::pad_rumble(port);
+    const std::uint16_t motors = g_paused ? std::uint16_t{0} : ps2::pad_rumble(port);
     const double strong = (motors >> 8) < 16 ? 0.0 : std::sqrt((motors >> 8) / 255.0);
     const bool weak = motors & 1u;
     const Uint64 now = SDL_GetTicks();
@@ -185,6 +640,41 @@ void fill_free_ports()
     SDL_free(ids);
 }
 
+// Holds the game while the gamepad that plays it is away.
+void watch_pads(bool left)
+{
+    bool away = false;
+    for (int port = 0; port < 2; ++port)
+    {
+        if (g_pad_lost[port] && g_pads[port])
+        {
+            g_pad_lost[port] = false;
+            g_pad_used[port] = true;
+        }
+        away = away || g_pad_lost[port];
+    }
+    if (away)
+    {
+        if (!left || g_closing || (g_paused && g_wait != e_wait::focus)) { return; }
+        pause_game(true);
+        g_wait = e_wait::pad;
+    }
+    else if (g_wait == e_wait::pad)
+    {
+        const bool elsewhere = g_window_options.m_pause_unfocused && !(SDL_GetWindowFlags(g_window) & SDL_WINDOW_INPUT_FOCUS);
+        if (elsewhere) { g_wait = e_wait::focus; }
+        else { pause_game(false); }
+    }
+}
+
+// Remembers whether the player uses the gamepad or the keyboard.
+void note_use(int port)
+{
+    static const auto rest = controls::read(controls::defaults(), nullptr, nullptr);
+    if (g_pads[port] && controls::read(g_controls, nullptr, g_pads[port]) != rest) { g_pad_used[port] = true; }
+    else if (port == 0 && controls::read(g_controls, SDL_GetKeyboardState(nullptr), nullptr) != rest) { g_pad_used[port] = false; }
+}
+
 void poll_port(int port) {
     static bool plugged[2] = {};
     SDL_Gamepad *pad = g_pads[port];
@@ -192,65 +682,63 @@ void poll_port(int port) {
         plugged[port] = pad != nullptr;
         ps2::set_pad_connected(port, plugged[port]);
     }
-    std::uint16_t pressed = 0;
-    std::uint8_t l2 = 0xFF, r2 = 0xFF;
-    std::uint8_t lx = 0x80, ly = 0x80, rx = 0x80, ry = 0x80;
-    if (port == 0) {
-        const bool *keys = SDL_GetKeyboardState(nullptr);
-        for (const KeyBinding &b : kKeys)
-            if (keys[b.key]) pressed |= b.button;
-        if (keys[SDL_SCANCODE_J]) lx = 0x00;
-        if (keys[SDL_SCANCODE_L]) lx = 0xFF;
-        if (keys[SDL_SCANCODE_I]) ly = 0x00;
-        if (keys[SDL_SCANCODE_K]) ly = 0xFF;
-        if (keys[SDL_SCANCODE_4] || keys[SDL_SCANCODE_KP_4]) rx = 0x00;
-        if (keys[SDL_SCANCODE_6] || keys[SDL_SCANCODE_KP_6]) rx = 0xFF;
-        if (keys[SDL_SCANCODE_8] || keys[SDL_SCANCODE_KP_8]) ry = 0x00;
-        if (keys[SDL_SCANCODE_5] || keys[SDL_SCANCODE_KP_5]) ry = 0xFF;
+    note_use(port);
+    auto state = read_port(port);
+    const Uint64 now = SDL_GetTicks();
+    state.m_pressed = g_buttons[port].filter(state.m_pressed, now);
+    if (g_buttons[port].opened()) {
+        if (g_menu) close_menu();
+        else open_menu();
     }
-    if (pad) {
-        for (const PadBinding &b : kPadButtons)
-            if (SDL_GetGamepadButton(pad, b.button)) pressed |= b.mask;
-        const auto trigger = [&](SDL_GamepadAxis a, std::uint16_t bit, std::uint8_t &pressure) {
-            const int v = SDL_GetGamepadAxis(pad, a);
-            if (v <= 2000 || (pressed & bit)) return;
-            pressed |= bit;
-            pressure = static_cast<std::uint8_t>(std::max(1, v * 255 / 32767));
-        };
-        trigger(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, kL2, l2);
-        trigger(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, kR2, r2);
-        if (lx == 0x80) lx = axis(pad, SDL_GAMEPAD_AXIS_LEFTX);
-        if (ly == 0x80) ly = axis(pad, SDL_GAMEPAD_AXIS_LEFTY);
-        if (rx == 0x80) rx = axis(pad, SDL_GAMEPAD_AXIS_RIGHTX);
-        if (ry == 0x80) ry = axis(pad, SDL_GAMEPAD_AXIS_RIGHTY);
+    if (g_menu) {
+        move_in_menu(g_moves[port].next(state, now));
+        // To the game, nothing is touched while the menu is open.
+        state = controls::read(g_controls, nullptr, nullptr);
     }
     rumble(port);
-    static std::uint64_t last[2] = {~0ull, ~0ull};
-    const std::uint64_t state = pressed | (static_cast<std::uint64_t>(rx) << 16) | (static_cast<std::uint64_t>(ry) << 24) | (static_cast<std::uint64_t>(lx) << 32) |
-                                (static_cast<std::uint64_t>(ly) << 40) | (static_cast<std::uint64_t>(l2) << 48) | (static_cast<std::uint64_t>(r2) << 56);
+    static std::optional<controls::s_port> last[2];
+    if (port == 0 && g_reload_pads.exchange(false)) last[0] = last[1] = std::nullopt;
     if (state == last[port]) return;
     last[port] = state;
-    ps2::set_pad_pressure(8, l2, port);
-    ps2::set_pad_pressure(9, r2, port);
-    ps2::set_pad_buttons(pressed, port);
-    ps2::set_pad_axis(0, rx, port);
-    ps2::set_pad_axis(1, ry, port);
-    ps2::set_pad_axis(2, lx, port);
-    ps2::set_pad_axis(3, ly, port);
+    for (std::size_t i = 0; i < state.m_pressure.size(); ++i) ps2::set_pad_pressure(static_cast<int>(i), state.m_pressure[i], port);
+    ps2::set_pad_buttons(state.m_pressed, port);
+    for (std::size_t i = 0; i < state.m_sticks.size(); ++i) ps2::set_pad_axis(static_cast<int>(i), state.m_sticks[i], port);
+}
+
+// Adds the time since the last call to the game's play time, once a minute and at the end.
+void count_play_time(bool ending)
+{
+    static Uint64 last = SDL_GetTicks();
+    static Uint64 played = 0;
+    // The first write is what the launcher calls last played.
+    static Uint64 due = 0;
+    const auto& folder = g_window_options.m_game.m_folder;
+    if (folder.empty()) { return; }
+    const Uint64 now = SDL_GetTicks();
+    // A longer gap means that the computer slept.
+    if (!g_paused) { played += std::min<Uint64>(now - last, 5000); }
+    last = now;
+    if (now < due && !ending) { return; }
+    play_time::add(folder, played / 1000, std::time(nullptr));
+    played %= 1000;
+    due = now + 60000;
 }
 
 void poll() {
-    bool refresh_pads = false;
+    count_play_time(false);
+    note_place(false);
+    count_fps();
+    bool refresh_pads = false, pad_left = false;
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
-        if (e.type == SDL_EVENT_QUIT) ps2::halt("window closed");
-        if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_F11 && !e.key.repeat) {
-            const bool full = SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN;
-            if (!SDL_SetWindowFullscreen(g_window, !full))
-            {
-                std::fprintf(stderr, "SDL fullscreen: %s\n", SDL_GetError());
-            }
+        if (e.type == SDL_EVENT_QUIT) close_game(saves_on_close());
+        if (e.type == SDL_EVENT_KEY_DOWN) press_hotkey(e.key);
+        if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST && g_window_options.m_pause_unfocused && !g_paused) {
+            pause_game(true);
+            g_wait = e_wait::focus;
         }
+        if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED && g_wait == e_wait::focus) pause_game(false);
+        if (e.type == SDL_EVENT_WINDOW_EXPOSED || e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) g_redraw = true;
         if (e.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN) { SDL_HideCursor(); }
         if (e.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN) { SDL_ShowCursor(); }
         if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED && g_gpu_present &&
@@ -260,16 +748,57 @@ void poll() {
         }
         if (e.type == SDL_EVENT_GAMEPAD_ADDED) { refresh_pads = true; }
         if (e.type == SDL_EVENT_GAMEPAD_REMOVED)
-            for (SDL_Gamepad *&pad : g_pads)
-                if (pad && e.gdevice.which == SDL_GetGamepadID(pad)) {
+            for (int port = 0; port < 2; ++port)
+                if (SDL_Gamepad *&pad = g_pads[port]; pad && e.gdevice.which == SDL_GetGamepadID(pad)) {
                     SDL_CloseGamepad(pad);
                     pad = nullptr;
                     refresh_pads = true;
+                    g_pad_lost[port] = std::exchange(g_pad_used[port], false);
+                    pad_left = pad_left || g_pad_lost[port];
                 }
     }
-    if (refresh_pads) { fill_free_ports(); }
+    continue_closing();
+    if (refresh_pads)
+    {
+        fill_free_ports();
+        watch_pads(pad_left);
+    }
+    const bool fast = SDL_GetKeyboardState(nullptr)[SDL_SCANCODE_TAB] && !controls::uses_key(g_controls, SDL_SCANCODE_TAB) &&
+                      !(SDL_GetModState() & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI));
+    if (fast != g_fast) g_fast = fast;
     poll_port(0);
     poll_port(1);
+}
+
+void draw_texture() {
+    SDL_SetRenderDrawColor(g_renderer, 0, 0, 0, 255);
+    SDL_RenderClear(g_renderer);
+    SDL_RenderTexture(g_renderer, g_texture, nullptr, nullptr);
+    if (!g_overlay_text.empty()) {
+        // the box of the GPU presenter's shader, in the picture's own pixels
+        const auto lines = static_cast<float>(1 + std::count(g_overlay_text.begin(), g_overlay_text.end(), '\n'));
+        std::size_t columns = 0;
+        for (std::size_t at = 0; at <= g_overlay_text.size();) {
+            const std::size_t end = std::min(g_overlay_text.find('\n', at), g_overlay_text.size());
+            columns = std::max(columns, end - at);
+            at = end + 1;
+        }
+        const SDL_FRect box{8.0f, 8.0f, static_cast<float>(columns) * 8.0f + 10.0f, lines * 10.0f + 8.0f};
+        SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderDrawColor(g_renderer, 0, 0, 0, 192);
+        SDL_RenderFillRect(g_renderer, &box);
+        SDL_SetRenderDrawColor(g_renderer, 255, 255, 255, 255);
+        player::draw_lines(g_renderer, g_overlay_text, 13.0f, 13.0f);
+    }
+    SDL_RenderPresent(g_renderer);
+}
+
+// While the game stands still: a message that came or went, or a window that needs painting.
+void redraw() {
+    if (!refresh_overlay() && !g_redraw) return;
+    g_redraw = false;
+    if (g_gpu_present) ps2::present_again();
+    else if (g_texture) draw_texture();
 }
 
 void show_pixels(const std::uint32_t *rgba, std::uint32_t w, std::uint32_t h) {
@@ -283,9 +812,8 @@ void show_pixels(const std::uint32_t *rgba, std::uint32_t w, std::uint32_t h) {
         g_tex_h = h;
     }
     SDL_UpdateTexture(g_texture, nullptr, rgba, static_cast<int>(w * 4));
-    SDL_RenderClear(g_renderer);
-    SDL_RenderTexture(g_renderer, g_texture, nullptr, nullptr);
-    SDL_RenderPresent(g_renderer);
+    if (rgba != g_pixels.data()) g_pixels.assign(rgba, rgba + static_cast<std::size_t>(w) * h);
+    draw_texture();
 }
 
 void present() {
@@ -311,6 +839,10 @@ struct PaceTimer {
 
 void pace() {
     const PaceTimer timer;
+    if (g_fast) {
+        g_last = 0;
+        return;
+    }
     if (g_audio)
     {
         // A stalled device must not block the emulation thread during shutdown.
@@ -383,16 +915,20 @@ double resident_mb() {
 }
 
 void show_speed() {
-    static std::uint64_t start = 0, frames = 0;
+    static std::uint64_t start = 0, frames = 0, emulated_start = 0;
     static double cpu_start = 0.0, gpu_start = 0.0, emu_start = 0.0, vu_start = 0.0, gs_start = 0.0;
     static std::uint64_t interpreted_start = 0;
 #ifdef PS2_SDL_GPU
     static double host_start_ms = -1.0;
 #endif
+    if (!g_stats) return;
+    if (g_restart_stats.exchange(false)) start = frames = 0;
     const auto emu_idle = [] { return ps2::thread_waited_ms(0) + g_paced_ms.load(); };
     const std::uint64_t now = SDL_GetPerformanceCounter();
+    const std::uint64_t emulated = ps2::frames_run();
     if (!start) {
         start = now;
+        emulated_start = emulated;
         cpu_start = process_cpu_seconds();
         gpu_start = ps2::gpu_busy_ms();
 #ifdef PS2_SDL_GPU
@@ -408,6 +944,8 @@ void show_speed() {
     if (seconds < 1.0) return;
     const double cpu = process_cpu_seconds(), gpu = ps2::gpu_busy_ms(), emu = emu_idle(), vu = ps2::vu_thread_idle_ms(), gs = ps2::thread_waited_ms(2);
     const std::uint64_t interpreted = ps2::vu1_interpreted_calls();
+    // Fast-forward draws only some of the frames, and loading a state goes back in time.
+    const std::uint64_t ran = emulated > emulated_start ? emulated - emulated_start : 0;
     char title[320];
     char gpu_usage[32] = "n/a";
     if (gpu > 0.0 && gpu >= gpu_start)
@@ -415,8 +953,9 @@ void show_speed() {
         std::snprintf(gpu_usage, sizeof gpu_usage, "%.0f%%", (gpu - gpu_start) / (seconds * 10.0));
     }
     const double queued = g_audio ? SDL_GetAudioStreamQueued(g_audio) / static_cast<double>(kAudioBytesPerMs) : 0.0;
-    std::snprintf(title, sizeof title, "ps2-web-recomp  %.1f fps  CPU %.0f%%  GPU %s  idle emu %.0f%% vu %.0f%% gs %.0f%%  RAM %.0f MB  audio %.0f ms",
-                  static_cast<double>(frames) / seconds, (cpu - cpu_start) / seconds * 100.0, gpu_usage,
+    const std::string &name = g_window_options.m_game.m_name;
+    std::snprintf(title, sizeof title, "%.64s  %.1f fps  CPU %.0f%%  GPU %s  idle emu %.0f%% vu %.0f%% gs %.0f%%  RAM %.0f MB  audio %.0f ms",
+                  name.empty() ? "PS2 Web Recomp" : name.c_str(), static_cast<double>(ran) / seconds, (cpu - cpu_start) / seconds * 100.0, gpu_usage,
                   (emu - emu_start) / (seconds * 10.0), (vu - vu_start) / (seconds * 10.0), (gs - gs_start) / (seconds * 10.0), resident_mb(), queued);
     if (interpreted > interpreted_start) {
         const std::size_t used = std::strlen(title);
@@ -435,6 +974,7 @@ void show_speed() {
     SDL_SetWindowTitle(g_window, title);
     start = now;
     frames = 0;
+    emulated_start = emulated;
     emu_start = emu;
     vu_start = vu;
     gs_start = gs;
@@ -443,14 +983,26 @@ void show_speed() {
     gpu_start = gpu;
 }
 
-void on_vblank() {
+void before_present() {
     show_speed();
+    refresh_overlay();
+}
+
+void on_vblank() {
     poll();
+    before_present();
     present();
+    while (held()) {
+        redraw();
+        SDL_Delay(4);
+        poll();
+    }
     pace();
 }
 
 void queue_audio(const std::int16_t *samples, std::size_t frames) {
+    // faster than the device plays, so it would only crackle
+    if (g_fast) { return; }
     const int queued = SDL_GetAudioStreamQueued(g_audio);
     if (queued < 0 || queued > (g_audio_stalled ? 80 : 500) * kAudioBytesPerMs) { return; }
     SDL_PutAudioStreamData(g_audio, samples, static_cast<int>(frames * 4));
@@ -481,7 +1033,9 @@ bool test_audio_queue_impl()
 
 void close_window()
 {
+    keep_place();
     ps2::set_audio_sink({});
+    if (g_screenshot.joinable()) { g_screenshot.join(); }
     if (g_audio) { SDL_DestroyAudioStream(g_audio); }
     g_audio = nullptr;
     g_audio_stalled = false;
@@ -516,19 +1070,20 @@ bool test_window_audio_queue()
 }
 #endif
 
-bool open_window(bool fullscreen)
+bool open_window(const s_window_options &options)
 {
+    g_window_options = options;
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD))
     {
         std::fprintf(stderr, "SDL: %s\n", SDL_GetError());
         return false;
     }
     SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
-    if (fullscreen) { flags |= SDL_WINDOW_FULLSCREEN; }
+    if (options.m_fullscreen) { flags |= SDL_WINDOW_FULLSCREEN; }
 #if defined(__APPLE__) && !defined(PS2_SDL_GPU)
     if (!std::getenv("PS2_SDL_RENDERER")) { flags |= SDL_WINDOW_METAL; }
 #endif
-    g_window = SDL_CreateWindow("ps2-web-recomp", ps2::g_options.widescreen ? 1280 : 960, ps2::g_options.widescreen ? 1280 * 9 / ps2::g_options.wide_units : 720, flags);
+    g_window = create_window(flags);
     if (!g_window)
     {
         std::fprintf(stderr, "SDL: %s\n", SDL_GetError());
@@ -550,8 +1105,18 @@ bool open_window(bool fullscreen)
         if (g_audio) { SDL_DestroyAudioStream(g_audio); }
         g_audio = nullptr;
     }
+    g_volume = player::read_volume(options.m_game);
+    if (g_audio && g_volume != 100) { set_volume(g_volume, false); }
+    std::vector<std::string> problems;
+    g_controls = controls::for_game(options.m_game.m_folder, problems);
+    for (const auto &problem : problems) std::fprintf(stderr, "[window] controls.txt: %s\n", problem.c_str());
+    g_resumed = options.m_resumed;
+    g_opened = SDL_GetTicks();
+    g_slot = options.m_slot ? options.m_slot : quick_saves::latest(options.m_game.m_folder);
+    if (!options.m_message.empty()) { show_message(options.m_message, 8000); }
+    name_window();
     fill_free_ports();
-    if (fullscreen) { SDL_HideCursor(); }
+    if (SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN) { SDL_HideCursor(); }
     return true;
 }
 
@@ -576,11 +1141,19 @@ int run_window(const std::function<int()> &emulate) {
     if (!threads) {
         ps2::g_options.on_vblank = on_vblank;
         const int result = emulate();
+        count_play_time(true);
         close_window();
         return result;
     }
     ps2::g_options.on_vblank = [] {
-        ps2::post_present();
+        // Drawing every frame would hold fast-forward down to the screen's refresh rate.
+        static Uint64 presented = 0;
+        const Uint64 now = SDL_GetTicks();
+        if (!g_fast || now - presented >= 20) {
+            ps2::post_present();
+            presented = now;
+        }
+        while (held()) SDL_Delay(4);
         pace();
     };
     ps2::start_render_thread();
@@ -598,9 +1171,13 @@ int run_window(const std::function<int()> &emulate) {
     const std::function<void(const std::uint32_t *, std::uint32_t, std::uint32_t)> copy = show_pixels, none;
     while (!done.load()) {
         poll();
-        if (ps2::render_pending(g_gpu_present, g_gpu_present ? none : copy, show_speed, 8.0) == ps2::Rendered::idle) ps2::wait_render_work(4);
+        if (ps2::render_pending(g_gpu_present, g_gpu_present ? none : copy, before_present, 8.0) == ps2::Rendered::idle) {
+            if (g_paused) redraw();
+            ps2::wait_render_work(4);
+        }
     }
     emulation.join();
+    count_play_time(true);
     close_window();
     std::fflush(nullptr);
     std::_Exit(result);
