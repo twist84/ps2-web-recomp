@@ -6,6 +6,7 @@
 #include "game_code.hpp"
 #include "game_files.hpp"
 #include "game_move.hpp"
+#include "game_title.hpp"
 #include "launcher_image.hpp"
 #include "launcher_notice.hpp"
 #include "launcher_process.hpp"
@@ -279,6 +280,11 @@ bool open_path(const fs::path& path)
 #endif
 }
 
+struct s_game
+{
+    std::string m_id, m_title;
+};
+
 class c_launcher
 {
 public:
@@ -344,6 +350,9 @@ private:
     void choose_disc(const std::string& path);
     void show_patches();
     void show_saves();
+    void show_rename();
+    // What the game is called on screen
+    const std::string& title(const std::string& game) const;
     void show_slot(int slot);
     // Asks before it replaces the game's memory card.
     void replace_card(const std::string& game, const fs::path& source, const std::string& name);
@@ -400,7 +409,7 @@ private:
 
     void label(const std::string& text, float x, float y, float w, float h, float size, ImU32 color);
     bool button(const char* text, float x, float y, float w, float h, bool accent = false, bool enabled = true);
-    bool input(const char* id, std::string& value, float x, float y, float w, bool enabled = true);
+    bool input(const char* id, std::string& value, float x, float y, float w, bool enabled = true, const std::string& hint = {});
     bool combo(const char* id, int& choice, int count, const std::function<std::string(int)>& text,
                float x, float y, float w, bool enabled = true);
     bool row(const std::string& text, bool chosen, float height, float indent, ImGuiSelectableFlags flags);
@@ -438,7 +447,7 @@ private:
 
     e_page m_page = e_page::library;
     const char* m_focus = nullptr;
-    strings m_games;
+    std::vector<s_game> m_games;
     std::string m_selected;
     std::string m_summary;
     // Empty until the game has been played with a player that keeps it
@@ -463,7 +472,7 @@ private:
     s_sections m_patch_sections;
     std::string m_active_patch;
     std::string m_llvm;
-    std::string m_new_name;
+    std::string m_new_name, m_new_title;
     s_graphics m_graphics;
 
     // When the game's memory card was last written, in words, or empty without one
@@ -716,19 +725,26 @@ void c_launcher::load_library()
         {
             continue;
         }
-        m_games.push_back(name);
+        const auto shown = game_title::read(entry.path());
+        m_games.push_back({name, shown.empty() ? name : shown});
     }
     std::sort(m_games.begin(), m_games.end(), [](const auto& a, const auto& b)
     {
-        const int order = SDL_strcasecmp(a.c_str(), b.c_str());
-        return order ? order < 0 : a < b;
+        const int order = SDL_strcasecmp(a.m_title.c_str(), b.m_title.c_str());
+        return order ? order < 0 : a.m_id < b.m_id;
     });
-    if (std::find(m_games.begin(), m_games.end(), m_selected) == m_games.end())
+    if (std::none_of(m_games.begin(), m_games.end(), [this](const auto& game) { return game.m_id == m_selected; }))
     {
-        m_selected = m_games.empty() ? "" : m_games.front();
+        m_selected = m_games.empty() ? "" : m_games.front().m_id;
     }
     select(m_selected);
     m_reveal_selected = true;
+}
+
+const std::string& c_launcher::title(const std::string& game) const
+{
+    const auto found = std::find_if(m_games.begin(), m_games.end(), [&game](const auto& entry) { return entry.m_id == game; });
+    return found == m_games.end() ? game : found->m_title;
 }
 
 void c_launcher::select(const std::string& game)
@@ -789,10 +805,10 @@ void c_launcher::set_cover(const std::string& game, const fs::path& source)
     {
         std::error_code ignored;
         fs::remove(unfinished, ignored);
-        return error("Could not save the cover for " + game);
+        return error("Could not save the cover for " + title(game));
     }
     load_cover();
-    report("Cover saved for " + game, false);
+    report("Cover saved for " + title(game), false);
 }
 
 void c_launcher::remove_cover()
@@ -805,8 +821,8 @@ void c_launcher::remove_cover()
         failed |= static_cast<bool>(ec);
     }
     load_cover();
-    if (failed) { return error("Could not remove the cover of " + m_selected); }
-    report("Cover removed from " + m_selected, false);
+    if (failed) { return error("Could not remove the cover of " + title(m_selected)); }
+    report("Cover removed from " + title(m_selected), false);
 }
 
 void c_launcher::remember(const std::string& game)
@@ -1222,7 +1238,7 @@ void c_launcher::cancel()
 std::string c_launcher::task() const
 {
     return m_command == "setup" ? "The setup" : m_command == "update" ? "The update" :
-        m_command == "backup" ? "The backup of " + m_command_game : "Building " + m_command_game;
+        m_command == "backup" ? "The backup of " + title(m_command_game) : "Building " + title(m_command_game);
 }
 
 void c_launcher::cancelled()
@@ -1293,7 +1309,7 @@ void c_launcher::finish(const c_launcher_process::s_result& result)
     {
         const auto next = std::move(m_next.front());
         m_next.pop_front();
-        notify(m_command_game + (next.front() == "run" ? " is ready and starts now." : " is ready. Its page opens in the browser."), false);
+        notify(title(m_command_game) + (next.front() == "run" ? " is ready and starts now." : " is ready. Its page opens in the browser."), false);
         if (next.front() == "run")
         {
             m_selected = next[1];
@@ -1421,6 +1437,13 @@ void c_launcher::show_patches()
     load_sections(m_patch, m_patch_sections, section);
 }
 
+void c_launcher::show_rename()
+{
+    m_new_name = m_selected;
+    m_new_title = game_title::read(m_root / "games" / text_path(m_selected));
+    show(e_page::rename, "##title");
+}
+
 void c_launcher::show_saves()
 {
     show(e_page::saves, nullptr);
@@ -1457,14 +1480,14 @@ void c_launcher::show_slot(int slot)
 void c_launcher::replace_card(const std::string& game, const fs::path& source, const std::string& name)
 {
     if (const auto problem = card_files::problem(source); !problem.empty()) { return explain("Memory card", name + "\n\n" + problem); }
-    m_dialog = s_dialog{"Memory card", "Use " + name + " as the memory card of " + game + "?\n\n"
+    m_dialog = s_dialog{"Memory card", "Use " + name + " as the memory card of " + title(game) + "?\n\n"
         "The game then has the saves on that card. The current card stays in the list, so you can go back to it.", "Use this card",
         [this, game, source]
         {
             const auto problem = card_files::replace(m_root / "games" / text_path(game), game, source);
             if (m_page == e_page::saves) { show_saves(); }
             if (!problem.empty()) { return explain("Memory card", problem); }
-            report("Memory card replaced for " + game, false);
+            report("Memory card replaced for " + title(game), false);
         }};
 }
 
@@ -1583,7 +1606,7 @@ void c_launcher::relocate(const std::string& game, const fs::path& parent)
             wake();
             return problem;
         });
-        report("Moving " + game + " to " + path_text(parent), false);
+        report("Moving " + title(game) + " to " + path_text(parent), false);
     }
     catch (const std::system_error&)
     {
@@ -1594,7 +1617,7 @@ void c_launcher::relocate(const std::string& game, const fs::path& parent)
 void c_launcher::finish_move()
 {
     const auto problem = m_transfer.get();
-    if (problem.empty()) { report("Moved " + m_selected, false); }
+    if (problem.empty()) { report("Moved " + title(m_selected), false); }
     else
     {
         report("Check game location", true);
@@ -1635,8 +1658,9 @@ strings c_launcher::built_games() const
     constexpr std::string_view suffix = "";
 #endif
     strings found;
-    for (const auto& game : m_games)
+    for (const auto& entry : m_games)
     {
+        const auto& game = entry.m_id;
         std::error_code ec;
         if (fs::is_regular_file(m_root / "build" / text_path("native-" + game + std::string(suffix)) / "CMakeCache.txt", ec) &&
             fs::is_directory(m_root / "generated" / text_path(game), ec))
@@ -1681,13 +1705,15 @@ void c_launcher::finish_batch()
     if (!(SDL_GetWindowFlags(m_window) & SDL_WINDOW_INPUT_FOCUS)) { m_notice.show(m_window, batch.m_failed.empty() ? "All done" : "Something went wrong", text + '.', !batch.m_failed.empty()); }
     if (batch.m_failed.empty()) { return; }
     std::string names;
-    for (const auto& game : batch.m_failed) { names += "\n  -  " + game; }
+    for (const auto& game : batch.m_failed) { names += "\n  -  " + title(game); }
     explain("Rebuild all", "These games could not be rebuilt:\n" + names + "\n\nCopy report has the output of the first one.");
 }
 
 void c_launcher::save_name()
 {
-    if (!valid_id(m_new_name)) { return error("Use letters, numbers, underscores and hyphens only."); }
+    if (!valid_id(m_new_name)) { return error("The game ID can have letters, numbers, underscores and hyphens only."); }
+    const auto shown = game_title::clean(m_new_title);
+    if (!game_title::write(m_root / "games" / text_path(m_selected), shown == m_new_name ? "" : shown)) { return error("Could not save the title"); }
     if (m_new_name != m_selected)
     {
         try
@@ -1712,7 +1738,7 @@ void c_launcher::delete_game()
     try
     {
         const auto data = game_files::data_directory(m_root, m_selected);
-        m_dialog = s_dialog{"Delete game", "Permanently delete " + m_selected + "?\n\n" + path_text(data) +
+        m_dialog = s_dialog{"Delete game", "Permanently delete " + title(m_selected) + "?\n\n" + path_text(data) +
             "\n\nThis removes the imported disc, memory cards, patches, recordings, generated code and this "
             "game's builds. Existing backups are kept, and so is a disc image that is only linked here.\n\n"
             "This cannot be undone. Close any other programs using the game first.", "Delete",
@@ -1920,7 +1946,7 @@ bool c_launcher::button(const char* text, float x, float y, float w, float h, bo
     return pressed;
 }
 
-bool c_launcher::input(const char* id, std::string& value, float x, float y, float w, bool enabled)
+bool c_launcher::input(const char* id, std::string& value, float x, float y, float w, bool enabled, const std::string& hint)
 {
     ImGui::SetCursorPos({px(x), px(y)});
     ImGui::SetNextItemWidth(px(w));
@@ -1930,7 +1956,7 @@ bool c_launcher::input(const char* id, std::string& value, float x, float y, flo
         ImGui::SetKeyboardFocusHere();
         m_focus = nullptr;
     }
-    const bool entered = ImGui::InputText(id, &value, ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll);
+    const bool entered = ImGui::InputTextWithHint(id, hint.c_str(), &value, ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll);
     ImGui::EndDisabled();
     return entered;
 }
@@ -2045,10 +2071,10 @@ void c_launcher::draw_games()
     ImGui::BeginDisabled(busy());
     for (std::size_t i = 0; i < m_games.size(); ++i)
     {
-        const auto& game = m_games[i];
+        const auto& game = m_games[i].m_id;
         const bool chosen = game == m_selected;
         ImGui::PushID(game.c_str());
-        if (row(game, chosen, px(40), 8, ImGuiSelectableFlags_SelectOnNav | ImGuiSelectableFlags_AllowDoubleClick) && !chosen)
+        if (row(m_games[i].m_title, chosen, px(40), 8, ImGuiSelectableFlags_SelectOnNav | ImGuiSelectableFlags_AllowDoubleClick) && !chosen)
         {
             select(game);
         }
@@ -2076,8 +2102,7 @@ void c_launcher::draw_games()
             }
             if (ImGui::IsKeyPressed(ImGuiKey_F2, false))
             {
-                m_new_name = m_selected;
-                show(e_page::rename, "##name");
+                show_rename();
             }
             if (ImGui::IsKeyPressed(ImGuiKey_Menu, false) ||
                 (ImGui::GetIO().KeyShift && ImGui::IsKeyPressed(ImGuiKey_F10, false)))
@@ -2134,11 +2159,7 @@ void c_launcher::draw_game_menu()
         }
         if (ImGui::MenuItem("Choose cover...", nullptr, false, !m_picking)) { pick(e_pick::cover); }
         if (m_cover && ImGui::MenuItem("Remove cover")) { remove_cover(); }
-        if (ImGui::MenuItem("Rename...", "F2"))
-        {
-            m_new_name = m_selected;
-            show(e_page::rename, "##name");
-        }
+        if (ImGui::MenuItem("Rename...", "F2")) { show_rename(); }
         if (ImGui::MenuItem("Move...", nullptr, false, !m_picking)) { pick(e_pick::destination); }
         if (ImGui::MenuItem("Back up game")) { start({"backup", m_selected}); }
         ImGui::Separator();
@@ -2183,7 +2204,7 @@ void c_launcher::draw_banner()
     std::transform(platform.begin(), platform.end(), platform.begin(), [](char ch) { return static_cast<char>(SDL_toupper(ch)); });
     const float w = left - 300;
     label(platform, 296, 108, w, 23, k_small, k_mint);
-    label(m_selected.empty() ? "Add your first game" : m_selected, 295, 140, w, 56, k_title, k_ink);
+    label(m_selected.empty() ? "Add your first game" : title(m_selected), 295, 140, w, 56, k_title, k_ink);
     if (m_selected.empty())
     {
         label("Choose Add game, or drop a disc image here.", 297, 211, w, 28, k_normal, k_muted);
@@ -2252,7 +2273,7 @@ void c_launcher::draw_add_game()
 
 void c_launcher::draw_graphics()
 {
-    label("Options    /    " + m_selected, 26, 78, right() - 26, 46, k_title, k_ink);
+    label("Options    /    " + title(m_selected), 26, 78, right() - 26, 46, k_title, k_ink);
     int scale = m_graphics.m_scale - 1, upscale = m_graphics.m_upscale / 2;
     const std::function<std::string(int)> on_off = [](int i) { return std::string(i ? "On" : "Off"); };
     // Two columns of four, each option with a line about it below
@@ -2283,8 +2304,8 @@ void c_launcher::draw_graphics()
     const bool save = button("Save", right() - 336, 344, 125, 46, false, !busy());
     const bool save_and_play = button("Save and play", right() - 199, 344, 199, 46, true, !busy());
     if (!save && !save_and_play) { return; }
-    if (!save_graphics()) { return error("Could not save the options for " + m_selected); }
-    report("Options saved for " + m_selected, false);
+    if (!save_graphics()) { return error("Could not save the options for " + title(m_selected)); }
+    report("Options saved for " + title(m_selected), false);
     show(e_page::library, "Play");
     if (save_and_play) { play(false); }
 }
@@ -2322,7 +2343,7 @@ void c_launcher::draw_control(e_control control, float x, float y)
 
 void c_launcher::draw_controls()
 {
-    label(m_selected.empty() ? "Controls" : "Controls    /    " + m_selected, 26, 72, 560, 46, k_title, k_ink);
+    label(m_selected.empty() ? "Controls" : "Controls    /    " + title(m_selected), 26, 72, 560, 46, k_title, k_ink);
     label("Click to change, right-click to clear", 625, 84, right() - 625, 30, k_small, k_muted);
     for (std::size_t i = 0; i < k_control_columns.size(); ++i)
     {
@@ -2332,7 +2353,7 @@ void c_launcher::draw_controls()
         for (std::size_t j = 0; j < k_control_columns[i].size(); ++j) { draw_control(k_control_columns[i][j], x, 142 + static_cast<float>(j) * 25.5f); }
     }
     label("Applies to", 27, 357, 74, 32, k_normal, k_ink);
-    const auto scope = [this](int i) { return i ? "Only " + m_selected : std::string("All games"); };
+    const auto scope = [this](int i) { return i ? "Only " + title(m_selected) : std::string("All games"); };
     if (combo("##scope", m_own_controls, m_selected.empty() ? 1 : 2, scope, 105, 357, 190, !busy()))
     {
         stop_waiting();
@@ -2356,14 +2377,14 @@ void c_launcher::draw_controls()
     if (!save && !save_and_play) { return; }
     if (!save_controls()) { return error("Could not save the controls"); }
     show(e_page::library, "Play");
-    report(m_own_controls ? "Controls saved for " + m_selected : "Controls saved for all games", false);
+    report(m_own_controls ? "Controls saved for " + title(m_selected) : "Controls saved for all games", false);
     if (save_and_play) { play(false); }
 }
 
 void c_launcher::draw_patches()
 {
     const float edge = right();
-    label("Patches    /    " + m_selected, 26, 78, edge - 26, 46, k_title, k_ink);
+    label("Patches    /    " + title(m_selected), 26, 78, edge - 26, 46, k_title, k_ink);
     label("Active", 27, 137, 160, 28, k_normal, k_muted);
     label(m_active_patch, 212, 137, edge - 212, 28, k_normal, k_mint);
     label("PNACH file", 27, 183, 160, 30, k_normal, k_muted);
@@ -2382,23 +2403,26 @@ void c_launcher::draw_patches()
 void c_launcher::draw_rename()
 {
     const float edge = right();
-    label("Rename    /    " + m_selected, 26, 78, edge - 26, 46, k_title, k_ink);
-    label("New game ID", 27, 149, 160, 30, k_normal, k_ink);
-    const bool entered = input("##name", m_new_name, 196, 149, edge - 196, !busy());
-    label("Renames the game folder, generated code folder and memory card. The next play may rebuild.",
-          27, 201, edge - 27, 34, k_normal, k_muted);
-    const bool cancel = button("Cancel", edge - 308, 276, 148, 40, false, !busy());
+    label("Rename    /    " + title(m_selected), 26, 78, edge - 26, 46, k_title, k_ink);
+    label("Title", 27, 145, 160, 30, k_normal, k_ink);
+    bool entered = input("##title", m_new_title, 196, 145, edge - 196, !busy(), m_new_name);
+    label("What the launcher and the game's window show. Leave it empty to show the game ID.", 196, 180, edge - 196, 24, k_small, k_muted);
+    label("Game ID", 27, 221, 160, 30, k_normal, k_ink);
+    entered = input("##name", m_new_name, 196, 221, edge - 196, !busy()) || entered;
+    label("The name of the game's folders and memory card, and in commands. After changing it, the next play may rebuild.",
+          196, 256, edge - 196, 24, k_small, k_muted);
+    const bool cancel = button("Cancel", edge - 308, 304, 148, 40, false, !busy());
     if (cancel || (!m_dialog && ImGui::IsKeyPressed(ImGuiKey_Escape, false)))
     {
         report("Ready", false);
         return show(e_page::library, "Play");
     }
-    if (button("Rename", edge - 148, 276, 148, 40, true, !busy()) || entered) { save_name(); }
+    if (button("Rename", edge - 148, 304, 148, 40, true, !busy()) || entered) { save_name(); }
 }
 
 void c_launcher::draw_saves()
 {
-    label("Saves    /    " + m_selected, 26, 72, right() - 26, 46, k_title, k_ink);
+    label("Saves    /    " + title(m_selected), 26, 72, right() - 26, 46, k_title, k_ink);
     label("Memory card", 27, 120, 270, 24, k_small, k_muted);
     ImGui::SetCursorPos({px(k_margin), px(146)});
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
@@ -2465,7 +2489,7 @@ void c_launcher::draw_saves()
     }
     if (button("Delete...", left + 162, 308, 100, 40, false, !busy() && saved))
     {
-        m_dialog = s_dialog{"Quick save", "Delete the quick save in slot " + std::to_string(m_slot) + " of " + m_selected + "?\n\nThis cannot be undone.", "Delete",
+        m_dialog = s_dialog{"Quick save", "Delete the quick save in slot " + std::to_string(m_slot) + " of " + title(m_selected) + "?\n\nThis cannot be undone.", "Delete",
             [this, folder, slot = m_slot]
             {
                 const bool gone = quick_saves::erase(folder, slot);

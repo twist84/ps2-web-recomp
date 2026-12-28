@@ -1,6 +1,7 @@
 #undef NDEBUG
 #include "../host/card_files.hpp"
 #include "../host/game_move.hpp"
+#include "../host/game_title.hpp"
 #include "../host/play_time.hpp"
 
 #include <cassert>
@@ -39,6 +40,21 @@ void add_game(const fs::path& root, const std::string& id)
     write(root / "games" / id / (id + ".ps2"), "card");
     write(root / "games" / id / "vu1" / "a.bin", "program");
     write(root / "generated" / id / "table.cpp", "code");
+}
+
+void titles(const fs::path& root)
+{
+    const auto folder = root / "titled";
+    fs::create_directories(folder);
+    assert(game_title::read(folder).empty() && game_title::write(folder, ""));
+    assert(game_title::write(folder, "Super Dragon Ball Z") && game_title::read(folder) == "Super Dragon Ball Z");
+    write(game_title::file(folder), "\xef\xbb\xbf  Ico\t2 \r\nmore");
+    assert(game_title::read(folder) == "Ico 2");
+    assert(game_title::write(folder, "") && !fs::exists(game_title::file(folder)));
+    // Two bytes each, cut before the letter that does not fit
+    std::string letters = "a";
+    for (int i = 0; i < 80; ++i) { letters += "\xc3\xa9"; }
+    assert(game_title::clean(letters) == letters.substr(0, 99) && game_title::clean(" \n ").empty());
 }
 
 std::string card_data(char contents)
@@ -138,6 +154,7 @@ int main()
     const auto elsewhere = base / "elsewhere";
     fs::create_directories(elsewhere);
     memory_cards(root);
+    titles(root);
     move_out_and_back(root, elsewhere);
 
     // Neither inside the library nor inside the game itself.

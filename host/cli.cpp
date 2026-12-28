@@ -52,6 +52,7 @@
 #include "card_files.hpp"
 #include "game_code.hpp"
 #include "game_files.hpp"
+#include "game_title.hpp"
 #include "process_tree.hpp"
 #include "self_update.hpp"
 
@@ -2683,7 +2684,8 @@ int list_games()
     {
         if (!entry.is_directory()) continue;
         any = true;
-        std::cout << entry.path().filename().string() << '\n';
+        const auto title = game_title::read(entry.path());
+        std::cout << entry.path().filename().string() << (title.empty() ? "" : "  ") << title << '\n';
     }
     if (!any) std::cout << "No games yet. Use: ps2ctl port <name> <disc-image>\n";
     return 0;

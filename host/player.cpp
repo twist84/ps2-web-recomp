@@ -1,6 +1,7 @@
 #include "player.hpp"
 
 #include "card_files.hpp"
+#include "game_title.hpp"
 #include "path_text.hpp"
 #include "quick_saves.hpp"
 
@@ -80,7 +81,8 @@ s_game find_game(const std::string& disc, const std::string& executable, const s
     const fs::path folder = path.parent_path();
     if (path.filename() != "disc.iso" && !fs::exists(folder / "entries.txt", ec)) { return game; }
     game.m_folder = folder;
-    game.m_name = path_text(folder.filename());
+    game.m_name = game_title::read(folder);
+    if (game.m_name.empty()) { game.m_name = path_text(folder.filename()); }
     game.m_build = fingerprint(executable, patches);
     return game;
 }
