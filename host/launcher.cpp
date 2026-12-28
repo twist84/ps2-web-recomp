@@ -173,12 +173,12 @@ struct s_dialog
     std::string m_dismiss = "Cancel";
 };
 
-// Building or adding games, one after another
+// One command for several games, one after another
 struct s_batch
 {
     std::size_t m_total = 0;
     std::size_t m_started = 0;
-    bool m_adding = false;
+    std::string m_command;
     strings m_failed;
 };
 
@@ -236,6 +236,16 @@ bool valid_id(std::string_view id)
 
 using new_games::extension;
 using new_games::suggested_id;
+
+// Names below each other, as many as fit in a dialog
+std::string listed(const strings& names)
+{
+    constexpr std::size_t most = 8;
+    std::string text;
+    for (std::size_t i = 0; i < names.size() && i < most; ++i) { text += "\n  -  " + names[i]; }
+    if (names.size() > most) { text += "\n  and " + std::to_string(names.size() - most) + " more"; }
+    return text;
+}
 
 std::string duration_text(std::uint64_t seconds)
 {
@@ -462,7 +472,14 @@ private:
     void draw_games();
     void draw_covers();
     void draw_play_buttons(float y);
-    void use_game(const std::string& game, bool chosen);
+    void use_game(const std::string& game);
+    void begin_choice(ImGuiMultiSelectFlags flags);
+    void end_choice(const std::string& pressed);
+    void take_choice(const ImGuiMultiSelectIO& io);
+    bool several() const { return m_chosen.size() > 1; }
+    strings chosen_games() const;
+    void start_chosen(const strings& command);
+    void delete_chosen();
     void check_thumbnail(const std::string& game, s_thumbnail& thumbnail);
     void forget_thumbnails();
     void draw_search();
@@ -500,7 +517,12 @@ private:
     library_view::e_order m_order = library_view::e_order::name;
     bool m_cover_view = false;
     std::string m_search;
+    // The game that is shown and played
     std::string m_selected;
+    // What the menu works on: that game, and others chosen along with it
+    std::set<std::string> m_chosen;
+    // Something else than a click changed the selected game or the order, so Shift+click starts there.
+    bool m_anchor_moved = true;
     std::string m_summary;
     // Empty until the game has been played with a player that keeps it
     std::string m_played, m_played_short;
@@ -824,7 +846,10 @@ void c_launcher::load_library()
     {
         m_search.clear();
     }
+    auto chosen = std::move(m_chosen);
     select(m_selected);
+    std::erase_if(chosen, [this](const auto& id) { return std::none_of(m_games.begin(), m_games.end(), [&id](const auto& game) { return game.m_id == id; }); });
+    if (chosen.contains(m_selected)) { m_chosen = std::move(chosen); }
     m_reveal_selected = true;
 }
 
@@ -837,6 +862,8 @@ const std::string& c_launcher::title(const std::string& game) const
 void c_launcher::select(const std::string& game)
 {
     m_selected = game;
+    m_chosen = {game};
+    m_anchor_moved = true;
     m_summary.clear();
     m_played.clear();
     m_played_short.clear();
@@ -1958,22 +1985,13 @@ void c_launcher::choose_disc(const std::string& path)
 void c_launcher::add_games(const std::vector<fs::path>& discs)
 {
     const auto games = new_games::plan(m_root, discs);
-    // As many as fit in the window
-    const auto list = [](const strings& names)
-    {
-        constexpr std::size_t most = 8;
-        std::string text;
-        for (std::size_t i = 0; i < names.size() && i < most; ++i) { text += "\n  -  " + names[i]; }
-        if (names.size() > most) { text += "\n  and " + std::to_string(names.size() - most) + " more"; }
-        return text;
-    };
     strings known, names;
     for (const auto& id : games.m_known) { known.push_back(title(id)); }
     for (const auto& game : games.m_new) { names.push_back(game.m_id); }
-    const auto there = known.empty() ? std::string() : "Already in the library:\n" + list(known);
+    const auto there = known.empty() ? std::string() : "Already in the library:\n" + listed(known);
     if (names.empty()) { return explain("Add games", there); }
     m_dialog = s_dialog{"Add games", (names.size() == 1 ? std::string("Add this game?") : "Add these " + std::to_string(names.size()) + " games, one after another?") +
-        " Each one takes a few minutes. You can rename them later.\n" + list(names) + (there.empty() ? "" : "\n\n" + there), "Add",
+        " Each one takes a few minutes. You can rename them later.\n" + listed(names) + (there.empty() ? "" : "\n\n" + there), "Add",
         [this, games]
         {
             std::deque<strings> commands;
@@ -2130,7 +2148,7 @@ void c_launcher::start_batch(std::deque<strings> commands)
 {
     m_next = std::move(commands);
     m_failure.clear();
-    m_batch = s_batch{m_next.size(), 0, m_next.front().front() == "port", {}};
+    m_batch = s_batch{m_next.size(), 0, m_next.front().front(), {}};
     const auto first = std::move(m_next.front());
     m_next.pop_front();
     start(first);
@@ -2143,14 +2161,16 @@ void c_launcher::finish_batch()
     {
         const auto next = std::move(m_next.front());
         m_next.pop_front();
-        // The list grows with every game that was added.
-        if (m_batch->m_adding) { load_library(); }
+        // The list shows every game that was added or is gone.
+        if (m_batch->m_command == "port" || m_batch->m_command == "delete") { load_library(); }
         start(next);
         if (m_process.running()) { return; }
     }
     const auto batch = *std::exchange(m_batch, std::nullopt);
     const auto count = [](std::size_t games) { return std::to_string(games) + (games == 1 ? " game" : " games"); };
-    std::string text = count(batch.m_started - batch.m_failed.size()) + (batch.m_adding ? " added" : " rebuilt");
+    const std::string done = batch.m_command == "port" ? "added" : batch.m_command == "improve" ? "improved" :
+        batch.m_command == "backup" ? "backed up" : batch.m_command == "delete" ? "deleted" : "rebuilt";
+    std::string text = count(batch.m_started - batch.m_failed.size()) + ' ' + done;
     if (!batch.m_failed.empty()) { text += ", " + count(batch.m_failed.size()) + " failed"; }
     load_library();
     report(text, !batch.m_failed.empty());
@@ -2159,7 +2179,7 @@ void c_launcher::finish_batch()
     if (batch.m_failed.empty()) { return; }
     std::string names;
     for (const auto& game : batch.m_failed) { names += "\n  -  " + title(game); }
-    explain(batch.m_adding ? "Add games" : "Rebuild all", (batch.m_adding ? "These games could not be added:\n" : "These games could not be rebuilt:\n") + names + "\n\nCopy report has the output of the first one.");
+    explain(count(batch.m_failed.size()) + " failed", "These games could not be " + done + ":\n" + names + "\n\nCopy report has the output of the first one.");
 }
 
 void c_launcher::save_name()
@@ -2184,6 +2204,23 @@ void c_launcher::save_name()
     report("Ready", false);
     show(e_page::library, "Play");
     load_library();
+}
+
+void c_launcher::delete_chosen()
+{
+    const auto games = chosen_games();
+    strings names;
+    for (const auto& game : games) { names.push_back(title(game)); }
+    m_dialog = s_dialog{"Delete games", "Permanently delete these " + std::to_string(games.size()) + " games?\n" + listed(names) +
+        "\n\nThis removes their imported discs, memory cards, patches, recordings, generated code and "
+        "builds. Existing backups are kept, and so are disc images that are only linked here.\n\n"
+        "This cannot be undone. Close any other programs using the games first.", "Delete",
+        [this, games]
+        {
+            std::deque<strings> commands;
+            for (const auto& game : games) { commands.push_back({"delete", game, "--yes"}); }
+            start_batch(std::move(commands));
+        }};
 }
 
 void c_launcher::delete_game()
@@ -2578,6 +2615,7 @@ void c_launcher::draw_search()
     {
         m_order = static_cast<library_view::e_order>(order);
         library_view::sort(m_games, m_order);
+        m_anchor_moved = true;
         m_reveal_selected = true;
         std::ofstream(m_preferences / "library-order.txt") << library_view::k_orders[static_cast<std::size_t>(order)] << '\n';
     }
@@ -2586,7 +2624,13 @@ void c_launcher::draw_search()
     ImGui::SetCursorPos({px(m_cover_view ? 258.0f : k_margin), px(m_cover_view ? 79.0f : 114.0f)});
     ImGui::SetNextItemWidth(px(224));
     ImGui::BeginDisabled(busy());
-    if (shortcut) { ImGui::SetKeyboardFocusHere(); }
+    if (shortcut)
+    {
+        // The game that has the focus would take it back within this frame.
+        ImGui::SetNavWindow(ImGui::GetCurrentWindow());
+        ImGui::SetNavID(0, ImGuiNavLayer_Main, 0, {});
+        ImGui::SetKeyboardFocusHere();
+    }
     const auto before = m_search;
     const bool entered = ImGui::InputTextWithHint("##search", "Search", &m_search,
         ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_EscapeClearsAll | ImGuiInputTextFlags_AutoSelectAll);
@@ -2601,14 +2645,18 @@ void c_launcher::draw_search()
         {
             select(first->m_id);
         }
+        // Nothing may be chosen that is not in sight.
+        m_chosen = {m_selected};
+        m_anchor_moved = true;
         m_reveal_selected = true;
     }
     if ((entered || down) && std::any_of(m_games.begin(), m_games.end(), shown)) { m_focus = "##games"; }
 }
 
 // What the mouse and the keys do with the game that was just drawn, in the list or among the covers
-void c_launcher::use_game(const std::string& game, bool chosen)
+void c_launcher::use_game(const std::string& game)
 {
+    const bool chosen = game == m_selected;
     const auto& g = *ImGui::GetCurrentContext();
     bool arrived = false;
     if (chosen && m_focus && std::string_view(m_focus) == "##games")
@@ -2626,30 +2674,110 @@ void c_launcher::use_game(const std::string& game, bool chosen)
         ImGui::SetScrollHereY();
         m_reveal_selected = false;
     }
-    if (hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) { play(false); }
+    const auto& io = ImGui::GetIO();
+    if (hovered && chosen && !io.KeyCtrl && !io.KeyShift && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) { play(false); }
     if (focused && !busy())
     {
         if (!m_cover_view && (ImGui::IsKeyPressed(ImGuiKey_RightArrow, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight, false))) { m_focus = "Play"; }
-        if (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false) ||
-            ImGui::IsKeyPressed(ImGuiKey_NavGamepadActivate, false))
+        if (chosen && (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false) ||
+            ImGui::IsKeyPressed(ImGuiKey_NavGamepadActivate, false)))
         {
             play(false);
         }
-        if (ImGui::IsKeyPressed(ImGuiKey_F2, false))
+        if (chosen && !several() && ImGui::IsKeyPressed(ImGuiKey_F2, false))
         {
             show_rename();
         }
         if (ImGui::IsKeyPressed(ImGuiKey_Menu, false) ||
-            (ImGui::GetIO().KeyShift && ImGui::IsKeyPressed(ImGuiKey_F10, false)))
+            (io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_F10, false)))
         {
+            if (!m_chosen.contains(game)) { select(game); }
             open_game_menu({ImGui::GetItemRectMin().x + px(18), ImGui::GetItemRectMax().y});
         }
     }
     if (hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right))
     {
-        if (!chosen) { select(game); }
+        if (!m_chosen.contains(game)) { select(game); }
         open_game_menu(ImGui::GetMousePos());
     }
+}
+
+// Ctrl+click, Shift+click and dragging choose several games. So do Ctrl+A, and Shift with the arrow keys.
+void c_launcher::begin_choice(ImGuiMultiSelectFlags flags)
+{
+    // Dragging can begin on a game that is chosen already, and usually has to: a list has no room beside its rows.
+    auto* io = ImGui::BeginMultiSelect(flags | ImGuiMultiSelectFlags_ClearOnEscape | ImGuiMultiSelectFlags_ClearOnClickVoid | ImGuiMultiSelectFlags_SelectOnClickAlways,
+                                       static_cast<int>(m_chosen.size()), static_cast<int>(m_games.size()));
+    if (std::exchange(m_anchor_moved, false))
+    {
+        const auto at = std::find_if(m_games.begin(), m_games.end(), [this](const auto& game) { return game.m_id == m_selected; });
+        io->RangeSrcItem = at == m_games.end() ? ImGuiSelectionUserData_Invalid : static_cast<ImGuiSelectionUserData>(at - m_games.begin());
+        auto* state = ImGui::GetCurrentContext()->CurrentMultiSelect->Storage;
+        state->RangeSrcItem = io->RangeSrcItem;
+        state->RangeSelected = 1;
+    }
+    take_choice(*io);
+}
+
+void c_launcher::take_choice(const ImGuiMultiSelectIO& io)
+{
+    for (const auto& request : io.Requests)
+    {
+        const bool all = request.Type == ImGuiSelectionRequestType_SetAll;
+        if (all) { m_chosen.clear(); }
+        const auto first = all ? std::size_t{0} : static_cast<std::size_t>(request.RangeFirstItem);
+        const auto end = all ? m_games.size() : std::min(m_games.size(), static_cast<std::size_t>(request.RangeLastItem) + 1);
+        for (auto i = first; i < end; ++i)
+        {
+            if (!request.Selected) { m_chosen.erase(m_games[i].m_id); }
+            else if (library_view::matches(m_games[i], m_search)) { m_chosen.insert(m_games[i].m_id); }
+        }
+    }
+}
+
+// pressed is the game that was clicked or gone to with the keys, if any.
+void c_launcher::end_choice(const std::string& pressed)
+{
+    take_choice(*ImGui::EndMultiSelect());
+    std::string next = m_selected;
+    if (!pressed.empty() && m_chosen.contains(pressed)) { next = pressed; }
+    else if (!m_chosen.empty() && !m_chosen.contains(m_selected)) { next = chosen_games().front(); }
+    if (next != m_selected)
+    {
+        const bool anchor = m_anchor_moved;
+        auto chosen = std::move(m_chosen);
+        select(next);
+        m_chosen = std::move(chosen);
+        m_anchor_moved = anchor;
+    }
+    // One game always stays, but a frame that is being drawn may not hold any yet.
+    const auto& box = ImGui::GetCurrentContext()->BoxSelectState;
+    if (m_chosen.empty() && !box.IsActive && !box.IsStarting && !m_selected.empty()) { m_chosen = {m_selected}; }
+}
+
+// In the order of the library
+strings c_launcher::chosen_games() const
+{
+    strings games;
+    for (const auto& game : m_games)
+    {
+        if (m_chosen.contains(game.m_id)) { games.push_back(game.m_id); }
+    }
+    return games;
+}
+
+// The command without the game, which comes second
+void c_launcher::start_chosen(const strings& command)
+{
+    std::deque<strings> commands;
+    for (const auto& game : chosen_games())
+    {
+        commands.push_back(command);
+        commands.back().insert(commands.back().begin() + 1, game);
+    }
+    if (commands.empty() || busy()) { return; }
+    if (commands.size() == 1) { return start(commands.front()); }
+    start_batch(std::move(commands));
 }
 
 void c_launcher::draw_games()
@@ -2659,21 +2787,21 @@ void c_launcher::draw_games()
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
     ImGui::BeginChild("games", {px(224), px(206)}, ImGuiChildFlags_NavFlattened);
     ImGui::BeginDisabled(busy());
+    begin_choice(ImGuiMultiSelectFlags_BoxSelect1d);
+    std::string pressed;
     bool any = false;
     for (std::size_t i = 0; i < m_games.size(); ++i)
     {
         if (!library_view::matches(m_games[i], m_search)) { continue; }
         any = true;
         const auto& game = m_games[i].m_id;
-        const bool chosen = game == m_selected;
         ImGui::PushID(game.c_str());
-        if (row(m_games[i].m_title, chosen, px(40), 8, ImGuiSelectableFlags_SelectOnNav | ImGuiSelectableFlags_AllowDoubleClick) && !chosen)
-        {
-            select(game);
-        }
-        use_game(game, chosen);
+        ImGui::SetNextItemSelectionUserData(static_cast<ImGuiSelectionUserData>(i));
+        if (row(m_games[i].m_title, m_chosen.contains(game), px(40), 8, ImGuiSelectableFlags_AllowDoubleClick)) { pressed = game; }
+        use_game(game);
         ImGui::PopID();
     }
+    end_choice(pressed);
     ImGui::EndDisabled();
     ImGui::EndChild();
     ImGui::PopStyleVar();
@@ -2690,7 +2818,21 @@ void c_launcher::draw_game_menu()
     }
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2{px(10), px(8)});
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{px(8), px(5)});
-    if (ImGui::BeginPopup("game menu"))
+    if (several() && ImGui::BeginPopup("game menu"))
+    {
+        if (busy()) { ImGui::CloseCurrentPopup(); }
+        ImGui::TextDisabled("%d games", static_cast<int>(m_chosen.size()));
+        ImGui::Separator();
+        if (ImGui::MenuItem("Rebuild")) { start_chosen({"build", "--native"}); }
+        if (ImGui::MenuItem("Clean build")) { start_chosen({"build", "--native", "--clean"}); }
+        if (ImGui::MenuItem("Improve games")) { start_chosen({"improve"}); }
+        ImGui::Separator();
+        if (ImGui::MenuItem("Back up games")) { start_chosen({"backup"}); }
+        ImGui::Separator();
+        if (ImGui::MenuItem("Delete games...")) { delete_chosen(); }
+        ImGui::EndPopup();
+    }
+    else if (ImGui::BeginPopup("game menu"))
     {
         if (busy()) { ImGui::CloseCurrentPopup(); }
         if (ImGui::MenuItem("Play", "Enter")) { play(false); }
@@ -2832,22 +2974,26 @@ void c_launcher::draw_covers()
     // Pictures come in a few at a time, so that a large library does not hold up the window.
     const Uint64 until = SDL_GetTicks() + 10;
     m_thumbnails_wait = false;
+    begin_choice(ImGuiMultiSelectFlags_BoxSelect2d | ImGuiMultiSelectFlags_NavWrapX);
+    std::string pressed;
     int count = 0;
-    for (const auto& game : m_games)
+    for (std::size_t i = 0; i < m_games.size(); ++i)
     {
+        const auto& game = m_games[i];
         if (!library_view::matches(game, m_search)) { continue; }
         const auto& id = game.m_id;
         const auto& name = game.m_title;
         const int column = count % columns, line = count / columns;
         ++count;
-        const bool chosen = id == m_selected;
+        const bool chosen = m_chosen.contains(id);
         ImGui::PushID(id.c_str());
         ImGui::SetCursorPos({std::floor(px(static_cast<float>(column) * step)), px(static_cast<float>(line) * (k_card_height + k_card_gap))});
         const auto from = ImGui::GetCursorScreenPos();
         const ImVec2 size{px(k_card_width), px(k_card_height)}, to{from.x + size.x, from.y + size.y};
         list->AddRectFilled(from, to, ImGui::GetColorU32(k_panel));
-        if (ImGui::Selectable("##card", chosen, ImGuiSelectableFlags_SelectOnNav | ImGuiSelectableFlags_AllowDoubleClick, size) && !chosen) { select(id); }
-        use_game(id, chosen);
+        ImGui::SetNextItemSelectionUserData(static_cast<ImGuiSelectionUserData>(i));
+        if (ImGui::Selectable("##card", chosen, ImGuiSelectableFlags_AllowDoubleClick, size)) { pressed = id; }
+        use_game(id);
         ImGui::PopID();
         if (!ImGui::IsRectVisible(from, to)) { continue; }
         auto& thumbnail = m_thumbnails[id];
@@ -2878,6 +3024,7 @@ void c_launcher::draw_covers()
         ImGui::RenderTextEllipsis(list, {from.x + px(8), top}, {to.x - px(8), to.y}, to.x - px(8), name.data(), name.data() + name.size(), nullptr);
         ImGui::PopStyleColor();
     }
+    end_choice(pressed);
     ImGui::EndDisabled();
     ImGui::EndChild();
     ImGui::PopStyleColor();
@@ -2893,7 +3040,8 @@ void c_launcher::draw_library()
     else { draw_games(); }
     const auto& g = *ImGui::GetCurrentContext();
     const auto button_name = [this](SDL_GamepadButton button) { return controls::pad_names({{}, {{0, button}}}, first_pad()); };
-    label(m_pads.empty() || g.NavInputSource != ImGuiInputSource_Gamepad ? "Right-click for game actions" :
+    const auto chosen = std::to_string(m_chosen.size());
+    label(several() ? chosen + " selected, right-click for actions" : m_pads.empty() || g.NavInputSource != ImGuiInputSource_Gamepad ? "Right-click for game actions" :
           button_name(SDL_GAMEPAD_BUTTON_NORTH) + " for game actions", covers ? 498.0f : 27.0f, covers ? 81.0f : 365.0f, 239, 24, k_small, k_muted);
     const float y = covers ? status_top() - 64 : 301;
     if (!covers) { draw_banner(); }
@@ -2929,7 +3077,8 @@ void c_launcher::draw_play_buttons(float y)
     if (button("Fullscreen", full.m_x, y, full.m_w, 52, false, ready)) { play(true); }
     if (button("Patches", patch.m_x, y, patch.m_w, 52, false, ready)) { show_patches(); }
     if (button("Browser", web.m_x, y, web.m_w, 52, false, ready)) { play_in_browser(); }
-    if (button("Rebuild", build.m_x, y, build.m_w, 52, false, ready)) { start({"build", m_selected, "--native"}); }
+    const auto rebuild = "Rebuild" + (several() ? ' ' + std::to_string(m_chosen.size()) : std::string()) + "###rebuild";
+    if (button(rebuild.c_str(), build.m_x, y, build.m_w, 52, false, ready)) { start_chosen({"build", "--native"}); }
     if (button("Folder", folder.m_x, y, folder.m_w, 52, false, ready) && !open_path(m_root / "games" / text_path(m_selected)))
     {
         error(std::string("Could not open the folder: ") + SDL_GetError());
