@@ -14,6 +14,10 @@
 
 struct SDL_Process;
 
+// A variable of the launcher's own environment, or nothing. Windows calls its
+// search path Path and takes any spelling, but SDL only finds the exact one.
+std::string inherited_variable(const std::string& name);
+
 // Runs one command at a time without a console window. A thread copies what the
 // command prints, on either stream, to a log file and to take().
 class c_launcher_process

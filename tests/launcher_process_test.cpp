@@ -30,6 +30,15 @@ int child(int argc, char** argv)
         std::fprintf(stderr, "error %s", SDL_getenv("PS2_TEST"));
         return 7;
     }
+    if (mode == "--spelling")
+    {
+        int count = 0;
+        char** entries = SDL_GetEnvironmentVariables(SDL_GetEnvironment());
+        for (char** entry = entries; *entry; ++entry) { count += SDL_strncasecmp(*entry, "ps2_spelling=", 13) == 0; }
+        SDL_free(entries);
+        std::printf("%d %s", count, SDL_getenv("PS2_SPELLING"));
+        return 0;
+    }
     if (mode == "--many")
     {
         for (int i = 0; i < 50000; ++i) { std::printf("line %d\n", i); }
@@ -111,6 +120,21 @@ int main(int argc, char** argv)
     assert(read(log) == text);
 #endif
     assert(result.m_exit_code == 7 && !result.m_stopped && result.m_logged && wakes > 0);
+
+    // Windows takes any spelling of a variable, as in its own Path, and there must only be one.
+#ifdef _WIN32
+    const char* spelling = "Ps2_Spelling";
+#else
+    const char* spelling = "PS2_SPELLING";
+#endif
+    SDL_SetEnvironmentVariable(SDL_GetEnvironment(), spelling, "old", true);
+    SDL_setenv_unsafe(spelling, "old", true);
+    assert(inherited_variable("PS2_SPELLING") == "old" && inherited_variable("PS2_NO_SUCH_VARIABLE").empty());
+    assert(!inherited_variable("PATH").empty());
+    text.clear();
+    assert(process.start({self, "--spelling"}, {{"PS2_SPELLING", "new"}}, log, wake).empty());
+    wait(process, text);
+    assert(text == "1 new");
 
     // The log keeps everything, whatever the window drops.
     text.clear();
