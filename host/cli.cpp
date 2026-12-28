@@ -45,6 +45,7 @@
 #endif
 
 // These use the Windows headers the way they are set up above.
+#include "game_code.hpp"
 #include "game_files.hpp"
 #include "process_tree.hpp"
 
@@ -81,6 +82,7 @@ void print_usage()
         "  port <name> <disc-image> [port-options]    Prepare and build a game\n"
         "  build <name> [--native [native-options]] [--clean]\n"
         "                                             Rebuild a game version, with --clean from scratch\n"
+        "  improve <name>                             Translate the code that playing found, and rebuild\n"
         "  serve <name> [port] [--host ADDRESS] [--game DIR] [--record DIR] [--no-open]\n"
         "  serve --build DIR --disc IMAGE [port] [--host ADDRESS] [--game DIR] [--record DIR] [--no-open]\n"
         "  run <name> [--no-build] [runtime-options]  Update VU1 programs and play\n"
@@ -1693,9 +1695,16 @@ int translate_game(const fs::path& elf, const fs::path& entries, const fs::path&
     const fs::path game = entries.parent_path();
     std::cout << "Translating game code...\n" << std::flush;
     mark_import(game, "translation");
+    // A game that is played meanwhile may find more, which then counts as new.
+    const auto known = game_code::read_entries(entries);
     const int result = run_process(arguments);
-    if (result == 0) fs::remove(import_marker(game));
-    return result;
+    if (result != 0) return result;
+    std::ofstream translated(game_code::translated_file(generated), std::ios::trunc);
+    for (const auto& entry : known) translated << entry << '\n';
+    translated.close();
+    if (!translated) throw std::runtime_error("cannot write " + game_code::translated_file(generated).string());
+    fs::remove(import_marker(game));
+    return 0;
 }
 
 void copy_snapshot(const fs::path& source, const fs::path& destination)
@@ -2007,20 +2016,6 @@ and builds both. Names hold letters, digits, underscores and hyphens.
                       enabling them in PCSX2 does, repeatable; lines outside
                       any section always apply
 )";
-}
-
-// One spelling for an entry point, "address" or "module:address" in hex, or
-// nothing when it is neither.
-std::optional<std::string> normalized_entry(const std::string& token)
-{
-    const std::size_t digits = token.find(':') + 1;
-    unsigned long address = 0;
-    const char* end = token.data() + token.size();
-    const auto parsed = std::from_chars(token.data() + digits, end, address, 16);
-    if (parsed.ec != std::errc{} || parsed.ptr != end) return std::nullopt;
-    std::ostringstream result;
-    result << token.substr(0, digits) << std::hex << address;
-    return result.str();
 }
 
 int port_game(int argc, char** argv, bool cached_only = false)
@@ -2419,12 +2414,12 @@ int port_game(int argc, char** argv, bool cached_only = false)
                 }
                 std::set<std::string> known;
                 std::ifstream known_input(entries);
-                for (std::string token; known_input >> token;) known.insert(normalized_entry(token).value_or(token));
+                for (std::string token; known_input >> token;) known.insert(game_code::normalized_entry(token).value_or(token));
                 std::vector<std::string> added;
                 std::ifstream miss_input(misses);
                 for (std::string token; miss_input >> token;)
                 {
-                    const auto value = normalized_entry(token);
+                    const auto value = game_code::normalized_entry(token);
                     if (value && known.insert(*value).second) added.push_back(*value);
                 }
                 std::sort(added.begin(), added.end());
@@ -2679,6 +2674,20 @@ bool import_needs_disc(const fs::path& game)
         (fs::exists(game / "patches.txt") && !fs::is_regular_file(game / "patch-source.pnach")));
 }
 
+// Translates a game again from what its last import left, with the patches and
+// the renderer it has.
+int translate_again(const std::string& name)
+{
+    const fs::path game = g_root / "games" / name;
+    const auto backend = native_backend(native_build_directory(name), {});
+    if (!backend) return 2;
+    std::vector<std::string> args{"ps2ctl", "port", name, (game / "disc.iso").string(), "--native-only", "--no-explore",
+                                  "--gs-backend", std::string(backend_name(*backend))};
+    std::vector<char*> raw;
+    for (auto& arg : args) raw.push_back(arg.data());
+    return port_game(static_cast<int>(raw.size()), raw.data());
+}
+
 // Playing or building a game whose import or patching was cut short completes
 // that first.
 int finish_import(const std::string& name)
@@ -2693,13 +2702,35 @@ int finish_import(const std::string& name)
         return 2;
     }
     std::cout << "The last import did not finish. Completing it first...\n" << std::flush;
-    const auto backend = native_backend(native_build_directory(name), {});
-    if (!backend) return 2;
-    std::vector<std::string> args{"ps2ctl", "port", name, (game / "disc.iso").string(), "--native-only", "--no-explore",
-                                  "--gs-backend", std::string(backend_name(*backend))};
-    std::vector<char*> raw;
-    for (auto& arg : args) raw.push_back(arg.data());
-    return port_game(static_cast<int>(raw.size()), raw.data());
+    return translate_again(name);
+}
+
+// Adds the code that playing found to the translation.
+int improve_game(const std::string& name)
+{
+    const fs::path game = g_root / "games" / name;
+    const fs::path generated = g_root / "generated" / name;
+    if (name.empty() || name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != std::string::npos ||
+        !boot_elf(game) || !fs::is_directory(generated))
+    {
+        std::cerr << "Game profile or translated code is missing. Run: ps2ctl port " << name << " <disc-image>\n";
+        return 2;
+    }
+    if (import_unfinished(game)) return finish_import(name);
+    // Patches from more than one file cannot be made again from here.
+    if (!fs::is_regular_file(game / "disc.iso") ||
+        (fs::exists(game / "patches.txt") && !fs::is_regular_file(game / "patch-source.pnach")))
+    {
+        std::cerr << "The disc image or patch file " << name << " was made from is missing. Run: ps2ctl port "
+                  << name << " <disc-image>\n";
+        return 2;
+    }
+    const auto found = game_code::untranslated(game, generated);
+    if (const int result = translate_again(name); result != 0) return result;
+    if (!found) std::cout << "Translated all the code found so far.\n";
+    else if (*found) std::cout << "Translated " << *found << " new code location" << (*found == 1 ? "" : "s") << ".\n";
+    else std::cout << "Playing has found no new code since the last time.\n";
+    return 0;
 }
 
 // Removes what the last build of a game left, so that the next one compiles all
@@ -3748,6 +3779,12 @@ int main_impl(int argc, char** argv)
     }
     if (command == "doctor") return doctor();
     if (command == "port") return port_game(argc, argv);
+    if (command == "improve")
+    {
+        if (argc == 3) return improve_game(argv[2]);
+        std::cerr << "Usage: ps2ctl improve <name>\n";
+        return 2;
+    }
     if (command == "build")
     {
         bool native = false, clean = false;

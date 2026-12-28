@@ -175,6 +175,10 @@ int main(int argc, char **argv) {
             if (g_new_entries || new_programs)
                 std::fprintf(stderr, "[learn] %zu entry points and %zu VU1 programs this build lacks were written to %s\n",
                              g_new_entries, new_programs, game.string().c_str());
+            if (g_new_entries)
+            {
+                std::fprintf(stderr, "[learn] ps2ctl improve %s translates the new entry points.\n", game.filename().string().c_str());
+            }
             if (new_programs)
             {
                 std::fprintf(stderr, "[learn] The next ps2ctl run %s will compile new VU1 programs.\n", game.filename().string().c_str());

@@ -1,6 +1,7 @@
 // A window around ps2ctl. Everything it does to a game runs as a ps2ctl command
 // whose output it shows, apart from moving and renaming the game's folder.
 #include "controls.hpp"
+#include "game_code.hpp"
 #include "game_files.hpp"
 #include "game_move.hpp"
 #include "launcher_image.hpp"
@@ -406,6 +407,8 @@ private:
     std::string m_summary;
     // Empty until the game has been played with a player that keeps it
     std::string m_played;
+    // Code found by playing that is not translated yet
+    std::size_t m_new_code = 0;
     // Null without a cover
     SDL_Texture* m_cover = nullptr;
     bool m_reveal_selected = false;
@@ -459,7 +462,8 @@ private:
     // What the taskbar shows
     SDL_ProgressState m_bar_state = SDL_PROGRESS_STATE_NONE;
     float m_bar_value = -1;
-    strings m_next;
+    // Commands to run after this one, in order, as long as nothing goes wrong
+    std::deque<strings> m_next;
     std::future<std::string> m_transfer;
 
     fs::path m_log_path;
@@ -666,12 +670,14 @@ void c_launcher::select(const std::string& game)
     m_selected = game;
     m_summary.clear();
     m_played.clear();
+    m_new_code = 0;
     load_cover();
     if (game.empty()) { return; }
     if (const auto played = play_time::read(m_root / "games" / text_path(game)); played.m_last)
     {
         m_played = duration_text(played.m_seconds) + " played    /    Last played " + day_text(played.m_last);
     }
+    m_new_code = game_code::untranslated(m_root / "games" / text_path(game), m_root / "generated" / text_path(game)).value_or(0);
     std::error_code ec;
     int recordings = 0;
     for (const auto& entry : fs::directory_iterator(m_root / "games" / text_path(game) / "vu1", ec))
@@ -1085,6 +1091,7 @@ void c_launcher::start(const strings& args)
            command == "backup" ? "Backing up " + m_command_game :
            command == "delete" ? "Deleting " + m_command_game :
            command == "port" ? "Importing " + m_command_game :
+           command == "improve" ? "Improving " + m_command_game :
            m_browser_setup ? "Preparing native and browser tools" :
            command == "setup" ? "Preparing native tools" : "Building " + m_command_game, false);
 }
@@ -1170,7 +1177,8 @@ void c_launcher::finish(const c_launcher_process::s_result& result)
     }
     if (!m_next.empty())
     {
-        const strings next = std::exchange(m_next, {});
+        const auto next = std::move(m_next.front());
+        m_next.pop_front();
         notify(m_command_game + (next.front() == "run" ? " is ready and starts now." : " is ready. Its page opens in the browser."), false);
         if (next.front() == "run")
         {
@@ -1196,6 +1204,10 @@ void c_launcher::finish(const c_launcher_process::s_result& result)
         const auto recent = m_preferences / "last-game.txt";
         if (first_line(recent) == m_command_game) { fs::remove(recent, ec); }
         report("Deleted " + m_command_game, false);
+    }
+    else if (m_command == "improve")
+    {
+        report(m_command_game + " has all the code found so far", false);
     }
     notify(m_command == "setup" ? m_status + "." : m_command == "backup" ? "The backup of " + m_command_game + " is saved." :
            m_command_game + " is ready.", false);
@@ -1419,7 +1431,7 @@ void c_launcher::play(bool fullscreen)
 
 void c_launcher::play_in_browser()
 {
-    m_next = {"serve", m_selected};
+    m_next = {{"serve", m_selected}};
     start({"build", m_selected});
 }
 
@@ -1479,7 +1491,7 @@ void c_launcher::import_game(bool confirmed)
             "? Its disc and patches may be replaced.", "Reimport", [this] { import_game(true); }};
         return;
     }
-    m_next = {"run", m_new_id};
+    m_next = {{"run", m_new_id}};
     start(args);
 }
 
@@ -1488,7 +1500,7 @@ void c_launcher::apply_patch(bool then_play)
     if (m_patch.empty()) { return error("Choose a PNACH file first."); }
     strings args{"patches", m_selected, "apply", m_patch};
     if (!append_section(args, m_patch_sections, "--section")) { return; }
-    if (then_play) { m_next = {"run", m_selected}; }
+    if (then_play) { m_next = {{"run", m_selected}}; }
     start(args);
 }
 
@@ -1782,6 +1794,7 @@ void c_launcher::draw_game_menu()
         if (ImGui::MenuItem("Controls...")) { show_controls(); }
         if (ImGui::MenuItem("Rebuild")) { start({"build", m_selected, "--native"}); }
         if (ImGui::MenuItem("Clean build")) { start({"build", m_selected, "--native", "--clean"}); }
+        if (ImGui::MenuItem("Improve game")) { start({"improve", m_selected}); }
         ImGui::Separator();
         if (ImGui::MenuItem("Open game folder") && !open_path(m_root / "games" / text_path(m_selected)))
         {
@@ -1846,6 +1859,11 @@ void c_launcher::draw_banner()
     }
     if (!m_played.empty()) { label(m_played, 297, 202, w, 28, k_normal, k_ink); }
     label(m_summary, 297, m_played.empty() ? 211.0f : 234.0f, w, 28, m_played.empty() ? k_normal : k_small, k_muted);
+    if (m_new_code)
+    {
+        label(std::to_string(m_new_code) + (m_new_code == 1 ? " new code location" : " new code locations") +
+              " found. Improve game adds " + (m_new_code == 1 ? "it." : "them."), 297, 256, w, 24, k_small, k_mint);
+    }
 }
 
 void c_launcher::draw_library()

@@ -468,6 +468,32 @@ class PortTests(Case):
         self.assertEqual(self.translated(calls), ['BOOT.ELF'])
         self.assertIn('-DPS2_SDL_GPU=OFF', self.configured(calls))
 
+    def test_improve(self):
+        self.port(self.disc())
+        def improve(check=True):
+            self.calls_file.write_text('')
+            result = self.ctl('improve', 'mygame', check=check, env=self.env)
+            return result, [line.split('\t') for line in self.calls_file.read_text().splitlines()]
+        with open(self.game / 'entries.txt', 'a') as entries:
+            entries.write('00100008\nMODULE.REL:0010\n')
+        result, calls = improve()
+        self.assertEqual(self.translated(calls), ['BOOT.ELF'])
+        self.assertFalse([call for call in calls if call[0] == 'ps2run'])
+        self.assertIn('Translated 2 new code locations.', result.stdout)
+        # The renderer stays.
+        self.assertIn('-DPS2_SDL_GPU=OFF', self.configured(calls))
+        with open(self.game / 'entries.txt', 'a') as entries:
+            entries.write('100008\nMODULE.REL:10\n')
+        self.assertIn('no new code', improve()[0].stdout)
+        # Translated before entry points were written down
+        (self.root / 'generated/mygame/entries.txt').unlink()
+        self.assertIn('all the code found so far', improve()[0].stdout)
+        # Nothing changes without the patches the game was made with.
+        (self.game / 'patches.txt').write_text('')
+        result, calls = improve(check=False)
+        self.assertEqual((result.returncode, calls), (2, []))
+        self.assertEqual(self.ctl('improve', '../games/mygame', check=False, env=self.env).returncode, 2)
+
     def test_cut_short_while_translating(self):
         source = self.disc()
         # The first build decides how later ones draw.
