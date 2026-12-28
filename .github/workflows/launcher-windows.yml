@@ -8,6 +8,7 @@ on:
       - 'runtime/src/gs/gs.cpp'
       - 'runtime/include/ps2/state.hpp'
       - 'tests/launcher_*'
+      - 'tests/chd_test.py'
       - 'tests/update_itself.sh'
       - '.github/workflows/launcher-windows.yml'
   workflow_dispatch:
@@ -45,6 +46,8 @@ jobs:
         shell: bash
         run: ./build/windows/ps2launcher.exe --screenshot launcher.bmp && test -s launcher.bmp
       # Outside the developer prompt, the way a launcher started from the desktop does it
+      - name: Read CHD images
+        run: python tests/chd_test.py build/windows/ps2ctl.exe
       - name: Update itself
         shell: bash
         run: |
@@ -84,6 +87,8 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = Linux ]; then run="xvfb-run -a"; fi
           $run build/workbench/ps2launcher --screenshot launcher.bmp && test -s launcher.bmp
+      - name: Read CHD images
+        run: python3 tests/chd_test.py build/workbench/ps2ctl
       - name: Update itself
         run: tests/update_itself.sh build/workbench
       - uses: actions/upload-artifact@v4

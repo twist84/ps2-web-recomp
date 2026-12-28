@@ -48,6 +48,7 @@ if(NOT EMSCRIPTEN)
     # The builds of single games never need the launcher.
     if(NOT PS2_GENERATED)
         include(cmake/launcher.cmake)
+        include(cmake/chd.cmake)
     endif()
 
     add_executable(eerecomp

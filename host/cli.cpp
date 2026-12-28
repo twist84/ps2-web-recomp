@@ -1548,6 +1548,89 @@ void restore_game(const std::string& file, bool replace)
     game_backup::clear_unfinished(g_root);
 }
 
+fs::path program_directory()
+{
+#ifdef _WIN32
+    std::wstring path(32768, L'\0');
+    path.resize(GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size())));
+    return fs::path(path).parent_path();
+#elif defined(__APPLE__)
+    std::uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    std::string path(size, '\0');
+    if (_NSGetExecutablePath(path.data(), &size) != 0) return {};
+    return fs::weakly_canonical(fs::path(path.c_str())).parent_path();
+#else
+    std::error_code ec;
+    return fs::read_symlink("/proc/self/exe", ec).parent_path();
+#endif
+}
+
+// The cl.exe a build folder was set up with only works with the variables of
+// Visual Studio's developer prompt. Gives the script that sets them, if needed.
+std::optional<fs::path> developer_prompt([[maybe_unused]] const fs::path& build, [[maybe_unused]] std::string& architecture)
+{
+#ifdef _WIN32
+    if (const auto include = environment_value("INCLUDE"); include && !include->empty()) return std::nullopt;
+    constexpr std::string_view setting = "CMAKE_CXX_COMPILER:";
+    std::istringstream cache(cache_text(build));
+    for (std::string line; std::getline(cache, line);)
+    {
+        if (!line.starts_with(setting)) continue;
+        const fs::path compiler = trim(line.substr(line.find('=') + 1));
+        if (lowercase(compiler.filename().string()) != "cl.exe") return std::nullopt;
+        // <Visual Studio>/VC/Tools/MSVC/<version>/bin/Hostx64/x64/cl.exe
+        architecture = compiler.parent_path().filename().string();
+        fs::path root = compiler;
+        for (int i = 0; i < 8; ++i) root = root.parent_path();
+        const auto script = root / "Common7" / "Tools" / "VsDevCmd.bat";
+        if (fs::is_regular_file(script)) return script;
+        return std::nullopt;
+    }
+#endif
+    return std::nullopt;
+}
+
+// Builds targets of a folder that may have been set up in the developer prompt.
+int build_targets(const fs::path& build, const std::vector<std::string>& targets)
+{
+    std::string architecture;
+    const auto prompt = developer_prompt(build, architecture);
+    if (!prompt) return cmake_build(build, targets);
+    const auto script = build / "prompt-build.cmd";
+    std::ofstream(script, std::ios::trunc) << "@echo off\n"
+                                              "call \"%~1\" -no_logo -arch=%~2 -host_arch=x64 || exit /b 1\n"
+                                              "cmake --build \"%~3\" --target %~4 %~5\n";
+    std::vector<std::string> line{script.string(), prompt->string(), architecture, build.string()};
+    line.insert(line.end(), targets.begin(), targets.end());
+    const int result = run_process(line);
+    std::error_code ec;
+    fs::remove(script, ec);
+    return result;
+}
+
+// Unpacks a CHD with a program of its own, which is built the first time.
+void unpack_chd(const fs::path& source, const fs::path& destination)
+{
+    const fs::path build = program_directory();
+    if (!fs::is_regular_file(build / "CMakeCache.txt"))
+        throw std::runtime_error("This ps2ctl is not in the folder it was built in, so it cannot read CHD images. Turn it into an ISO with chdman first.");
+#ifdef _WIN32
+    const fs::path program = build / "ps2chd.exe";
+#else
+    const fs::path program = build / "ps2chd";
+#endif
+    if (!fs::exists(program)) std::cout << "Building the CHD reader. This happens once and needs the internet.\n" << std::flush;
+    if (build_targets(build, {"ps2chd"}) != 0) throw std::runtime_error("Could not build the CHD reader");
+    std::cout << "Unpacking " << source.filename().string() << '\n' << std::flush;
+    if (run_process({program.string(), source.string(), destination.string()}) != 0)
+    {
+        std::error_code ec;
+        fs::remove(destination, ec);
+        throw std::runtime_error("Could not unpack the CHD image");
+    }
+}
+
 fs::path archived_disc_image(const fs::path& source, const fs::path& destination)
 {
     unpack(source, destination);
@@ -1599,6 +1682,7 @@ void normalize_disc_source(const fs::path& source, const fs::path& iso, bool lin
         if (ps2ctl::is_plain_image(contained)) fs::rename(contained, partial);
         else ps2ctl::make_iso(contained, partial, print_percent);
     }
+    else if (extension == ".chd") { unpack_chd(source, partial); }
 #ifndef _WIN32
     else if (link && extension != ".cue" && ps2ctl::is_plain_image(source))
     {
@@ -2042,7 +2126,7 @@ void print_port_usage()
 {
     std::cerr << R"(Usage: ps2ctl port <name> <disc-image> [options]
 
-Turns a PS2 disc image you own (ISO, raw BIN or IMG, CUE, ZIP or 7z) into a
+Turns a PS2 disc image you own (ISO, raw BIN or IMG, CUE, CHD, ZIP or 7z) into a
 browser build in build/web-<name> and a native one in build/native-<name>. It
 reads the boot program named in SYSTEM.CNF, translates its machine code to C++,
 runs it headless to find code the static pass missed (adding those entry points
@@ -2137,8 +2221,8 @@ int port_game(int argc, char** argv, bool cached_only = false)
         if (!fs::is_regular_file(source)) throw std::runtime_error("disc image does not exist: " + source.string());
         const std::string extension = lowercase(source.extension().string());
         if (extension != ".iso" && extension != ".bin" && extension != ".img" &&
-            extension != ".cue" && extension != ".zip" && extension != ".7z")
-            throw std::runtime_error("use an ISO, raw BIN/IMG, CUE sheet, ZIP, or 7z archive");
+            extension != ".cue" && extension != ".chd" && extension != ".zip" && extension != ".7z")
+            throw std::runtime_error("use an ISO, raw BIN/IMG, CUE sheet, CHD, ZIP, or 7z archive");
         // Settle the toolchain first: a game takes minutes, a missing library should not cost them.
         if (!check_build_programs() || (!native_only && !web_backend())) return 1;
         const auto backend = native_backend(native_build_directory(name), native);
@@ -2524,24 +2608,6 @@ int port_game(int argc, char** argv, bool cached_only = false)
 }
 
 // The folder this program is in
-fs::path program_directory()
-{
-#ifdef _WIN32
-    std::wstring path(32768, L'\0');
-    path.resize(GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size())));
-    return fs::path(path).parent_path();
-#elif defined(__APPLE__)
-    std::uint32_t size = 0;
-    _NSGetExecutablePath(nullptr, &size);
-    std::string path(size, '\0');
-    if (_NSGetExecutablePath(path.data(), &size) != 0) return {};
-    return fs::weakly_canonical(fs::path(path.c_str())).parent_path();
-#else
-    std::error_code ec;
-    return fs::read_symlink("/proc/self/exe", ec).parent_path();
-#endif
-}
-
 struct s_git_result
 {
     int m_status;
@@ -2560,49 +2626,12 @@ s_git_result run_git(std::vector<std::string> arguments)
     return {status, trim(std::move(text))};
 }
 
-// The cl.exe a build folder was set up with only works with the variables of
-// Visual Studio's developer prompt. Gives the script that sets them, if needed.
-std::optional<fs::path> developer_prompt([[maybe_unused]] const fs::path& build, [[maybe_unused]] std::string& architecture)
-{
-#ifdef _WIN32
-    if (const auto include = environment_value("INCLUDE"); include && !include->empty()) return std::nullopt;
-    constexpr std::string_view setting = "CMAKE_CXX_COMPILER:";
-    std::istringstream cache(cache_text(build));
-    for (std::string line; std::getline(cache, line);)
-    {
-        if (!line.starts_with(setting)) continue;
-        const fs::path compiler = trim(line.substr(line.find('=') + 1));
-        if (lowercase(compiler.filename().string()) != "cl.exe") return std::nullopt;
-        // <Visual Studio>/VC/Tools/MSVC/<version>/bin/Hostx64/x64/cl.exe
-        architecture = compiler.parent_path().filename().string();
-        fs::path root = compiler;
-        for (int i = 0; i < 8; ++i) root = root.parent_path();
-        const auto script = root / "Common7" / "Tools" / "VsDevCmd.bat";
-        if (fs::is_regular_file(script)) return script;
-        return std::nullopt;
-    }
-#endif
-    return std::nullopt;
-}
-
 int build_programs(const fs::path& build)
 {
-    std::vector<std::string> arguments{"cmake", "--build", build.string(), "--target", "ps2ctl"};
-    std::error_code ec;
+    std::vector<std::string> targets{"ps2ctl"};
     // It was set aside if there was one.
-    if (!self_update::set_aside_before(build, self_update::k_programs[1]).empty()) arguments.emplace_back("ps2launcher");
-    std::string architecture;
-    const auto prompt = developer_prompt(build, architecture);
-    if (!prompt) return run_process(arguments);
-    const auto script = build / "update-build.cmd";
-    std::ofstream(script, std::ios::trunc) << "@echo off\n"
-                                              "call \"%~1\" -no_logo -arch=%~2 -host_arch=x64 || exit /b 1\n"
-                                              "cmake --build \"%~3\" --target %~4 %~5\n";
-    std::vector<std::string> line{script.string(), prompt->string(), architecture, build.string()};
-    line.insert(line.end(), arguments.begin() + 4, arguments.end());
-    const int result = run_process(line);
-    fs::remove(script, ec);
-    return result;
+    if (!self_update::set_aside_before(build, self_update::k_programs[1]).empty()) targets.emplace_back("ps2launcher");
+    return build_targets(build, targets);
 }
 
 // The launcher reads the first word of the first line and shows the rest.
@@ -2792,7 +2821,7 @@ int interactive_workbench()
         if (choice == "1")
         {
             const std::string name = prompt("Game name: ");
-            const std::string image = prompt("Disc image path (ISO, BIN, IMG or CUE): ");
+            const std::string image = prompt("Disc image path (ISO, BIN, IMG, CUE or CHD): ");
             if (name.empty() || image.empty()) continue;
             std::vector<std::string> arguments{"ps2ctl", "port", name, image};
             const std::string patch_file = prompt("PCSX2 PNACH file (optional, Enter to skip): ");
@@ -3344,7 +3373,7 @@ int disc_command(int argc, char** argv)
         {
             if (argc != 5)
             {
-                std::cerr << "Usage: ps2ctl disc iso <source.bin|source.cue|source.zip|source.7z> <destination.iso>\n";
+                std::cerr << "Usage: ps2ctl disc iso <source.bin|source.cue|source.chd|source.zip|source.7z> <destination.iso>\n";
                 return 2;
             }
             const fs::path destination = fs::absolute(unquote_path(argv[4]));

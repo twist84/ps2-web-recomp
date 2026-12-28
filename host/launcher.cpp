@@ -1175,7 +1175,7 @@ void c_launcher::dropped(const strings& paths)
         show_backups();
         restore(path);
     }
-    else if (any({".iso", ".bin", ".img", ".cue", ".zip", ".7z"}))
+    else if (any({".iso", ".bin", ".img", ".cue", ".chd", ".zip", ".7z"}))
     {
         choose_disc(chosen);
         show(e_page::add_game, "Import and play");
@@ -1808,7 +1808,7 @@ void c_launcher::pick(e_pick kind)
 {
     if (m_picking) { return; }
     static constexpr SDL_DialogFileFilter k_discs[] = {
-        {"Disc images and archives", "iso;bin;img;cue;zip;7z"}, {"All files", "*"}};
+        {"Disc images and archives", "iso;bin;img;cue;chd;zip;7z"}, {"All files", "*"}};
     static constexpr SDL_DialogFileFilter k_patches[] = {{"PCSX2 patches", "pnach"}, {"All files", "*"}};
     static constexpr SDL_DialogFileFilter k_pictures[] = {{"Pictures", "png;jpg;jpeg;bmp"}, {"All files", "*"}};
     static constexpr SDL_DialogFileFilter k_cards[] = {{"PS2 memory cards", "ps2"}, {"All files", "*"}};
