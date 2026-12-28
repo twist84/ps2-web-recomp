@@ -42,6 +42,11 @@ struct Options {
     bool trace_threads = false;
     bool pal = true;
     bool widescreen = false;
+    int wide_units = 16;
+    float display_aspect() const
+    {
+        return widescreen ? static_cast<float>(wide_units) / 9.0f : 4.0f / 3.0f;
+    }
     bool rate_forced = false;
     std::uint64_t max_frames = 0;
     std::string misses_path;
@@ -104,7 +109,7 @@ std::uint64_t frame_count();
 bool display_frame(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height);
 
 struct WindowTarget {
-    enum Kind { X11, Wayland, Canvas, Metal } kind = X11;
+    enum Kind { X11, Wayland, Canvas, Win32, Metal } kind = X11;
     void *display = nullptr;
     std::uint64_t window = 0;
     void *surface = nullptr;

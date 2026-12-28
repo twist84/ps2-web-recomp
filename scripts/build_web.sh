@@ -1,6 +1,7 @@
 #!/bin/bash
 # Builds the web version of a recompiled game into build/web-<game>.
 # usage: scripts/build_web.sh <game folder under games/> [emsdk dir]
+# PS2_WEB_GS_BACKEND=sdl selects SDL_GPU; PS2_WEB_SDL3_DIR is the wasm SDL package.
 set -e
 here=$(cd "$(dirname "$0")/.." && pwd)
 game=${1:-gt4}
@@ -16,7 +17,15 @@ fi
 mkdir -p "$out"
 printf '%s\n' "$boot" > "$out/boot.txt"
 source "$emsdk/emsdk_env.sh" > /dev/null 2>&1
-emcmake cmake -S "$here" -B "$out" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+case "${PS2_WEB_GS_BACKEND:-wgpu}" in
+    sdl) gpu_flags=(-DPS2_SDL_GPU=ON -DPS2_NATIVE_WGPU=OFF)
+         if [ -n "${PS2_WEB_SDL3_DIR:-}" ]; then
+             gpu_flags+=(-DSDL3_DIR="$PS2_WEB_SDL3_DIR")
+         fi ;;
+    wgpu) gpu_flags=(-DPS2_SDL_GPU=OFF -DPS2_NATIVE_WGPU=OFF) ;;
+    *) echo "invalid PS2_WEB_GS_BACKEND (expected sdl or wgpu)" >&2; exit 2 ;;
+esac
+emcmake cmake -S "$here" -B "$out" -G Ninja -DCMAKE_BUILD_TYPE=Release "${gpu_flags[@]}" \
     -DPS2_GENERATED="$here/generated/$game" -DPS2_WEB_ELF="$elf" -DPS2_WEB_BOOT_FILE="$out/boot.txt" \
     -DPS2_WEB_PATCHES="$([ -f "$here/games/$game/patches.txt" ] && echo "$here/games/$game/patches.txt")"
 ninja -C "$out" ps2web

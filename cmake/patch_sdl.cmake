@@ -1,0 +1,11 @@
+cmake_minimum_required(VERSION 3.20)
+if(NOT PS2_SDL_SOURCE)
+    message(FATAL_ERROR "PS2_SDL_SOURCE must point to the pinned SDL checkout")
+endif()
+if(CMAKE_HOST_WIN32 AND NOT PS2_WASM)
+    include("${CMAKE_CURRENT_LIST_DIR}/sdl/patch_sdl_windows.cmake")
+    ps2_patch_windows_sdl("${PS2_SDL_SOURCE}")
+endif()
+# Each module applies its patch when PS2_SDL_SOURCE is set.
+include("${CMAKE_CURRENT_LIST_DIR}/sdl/patch_sdl_uniforms.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/sdl/patch_sdl_retirement.cmake")

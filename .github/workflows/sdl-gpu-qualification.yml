@@ -1,0 +1,99 @@
+name: SDL3 WebGPU qualification
+
+on:
+  pull_request:
+    paths:
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'host/**'
+      - 'runtime/**'
+      - 'recomp/**'
+      - 'scripts/**'
+      - 'tests/**'
+      - 'web/**'
+      - '.github/workflows/sdl-gpu-qualification.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sdl-gpu-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  EMSDK_VERSION: '6.0.11'
+
+jobs:
+  native:
+    name: Native SDL WebGPU (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PS2_REQUIRE_SDL_GPU: '1'
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install build and software GPU dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 g++-14 ninja-build libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev libxrender-dev libwayland-dev libxkbcommon-dev libegl-dev libgl-dev mesa-vulkan-drivers xvfb xauth
+      - name: Build the managed SDL package with Dawn
+        run: |
+          cmake -DPS2_ROOT="$PWD" -DPS2_CXX_COMPILER=clang++-18 -P cmake/setup_sdl_webgpu.cmake
+          # A finished package must be recognized, and a cached checkout must
+          # stay patchable.
+          cmake -DPS2_ROOT="$PWD" -DPS2_CHECK_ONLY=ON -P cmake/setup_sdl_webgpu.cmake
+          cmake -DPS2_SDL_SOURCE="$(echo "$PWD"/build/sdl3-webgpu/SDL-*)" -P cmake/patch_sdl.cmake
+          echo "SDL3_DIR=$(cat build/sdl3-native-dir.txt)" >> "$GITHUB_ENV"
+          echo "DAWN_DIR=$(cat build/dawn-dir.txt)" >> "$GITHUB_ENV"
+      - name: Build runtime and native fixtures without wgpu-native
+        run: |
+          cmake -S . -B build/qualification-native -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++-18 \
+            -DPS2_SDL_GPU=ON -DPS2_NATIVE_WGPU=OFF -DPS2_BUILD_TESTS=ON \
+            -DPS2_WGPU_DIR="$RUNNER_TEMP/nonexistent-wgpu" \
+            -DSDL3_DIR="$SDL3_DIR" -DDawn_DIR="$DAWN_DIR"
+          cmake --build build/qualification-native --target sdl_gpu_test sdl3_window_test -- -k 0 -j 4
+      - name: Require offscreen pixel and transfer parity
+        run: |
+          ctest --test-dir build/qualification-native -R '^sdl_gpu_[123]x$' --output-on-failure
+          PS2_SDL_GPU_BATCH_UNIFORMS=0 ctest --test-dir build/qualification-native -R '^sdl_gpu_1x$' --output-on-failure
+          PS2_NO_DEINTERLACE=1 ctest --test-dir build/qualification-native -R '^sdl_gpu_[123]x$' --output-on-failure
+          ctest --test-dir build/qualification-native -R '^sdl3_window$' --output-on-failure
+      - name: Require desktop presentation
+        run: xvfb-run -a ctest --test-dir build/qualification-native -R '^sdl_gpu_present($|_)' --output-on-failure
+
+  browser:
+    name: Browser SDL WebGPU (Chromium)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Emscripten
+        run: |
+          git clone --depth=1 https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
+          "$RUNNER_TEMP/emsdk/emsdk" install "$EMSDK_VERSION"
+          "$RUNNER_TEMP/emsdk/emsdk" activate "$EMSDK_VERSION"
+      - name: Build SDL for wasm and the browser qualification fixtures
+        run: |
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          cmake -DPS2_ROOT="$PWD" -DPS2_WASM=ON -DPS2_EMSDK="$RUNNER_TEMP/emsdk" -P cmake/setup_sdl_webgpu.cmake
+          # Link the actual player too, but do not run a fictitious game.
+          mkdir -p "$RUNNER_TEMP/generated"
+          printf 'void register_generated_code() {}\nvoid register_generated_vu() {}\n' > "$RUNNER_TEMP/generated/stub.cpp"
+          touch "$RUNNER_TEMP/stub.elf"
+          emcmake cmake -S . -B build/qualification-web -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DPS2_SDL_GPU=ON -DPS2_NATIVE_WGPU=OFF \
+            -DPS2_BUILD_TESTS=ON -DSDL3_DIR="$(cat build/sdl3-web-dir.txt)" \
+            -DPS2_GENERATED="$RUNNER_TEMP/generated" -DPS2_WEB_ELF="$RUNNER_TEMP/stub.elf"
+          cmake --build build/qualification-web --target sdl_gpu_web_test sdl_gpu_web_present_test ps2web -- -k 0 -j 4
+      - name: Install Chromium test harness
+        run: |
+          sudo apt-get install -y mesa-vulkan-drivers
+          npm install --prefix "$RUNNER_TEMP/browser-test" --no-save playwright@1.66.0
+          "$RUNNER_TEMP/browser-test/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Require browser offscreen and swapchain tests
+        env:
+          PS2_PLAYWRIGHT_DIR: ${{ runner.temp }}/browser-test
+          PS2_WEB_TEST_HEADED: '1'
+        run: xvfb-run -a node tests/run_sdl_gpu_browser.mjs build/qualification-web
