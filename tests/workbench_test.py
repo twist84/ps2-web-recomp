@@ -432,6 +432,42 @@ class PortTests(Case):
         result = self.ctl('run', 'mygame', check=check, env=self.env)
         return result, [line.split('\t') for line in self.calls_file.read_text().splitlines()]
 
+    def test_clean_build(self):
+        source = self.disc()
+        self.port(source)
+        name = 'native-mygame-llvm' if os.name == 'nt' else 'native-mygame'
+        build = self.root / 'build' / name
+        stale, other, code = build / 'stale.o', self.root / 'build/native-other/kept.o', self.root / 'generated/mygame/kept.cpp'
+        def rebuild(*args, check=True, **env):
+            for path in (stale, other, code):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('')
+            self.calls_file.write_text('')
+            result = self.ctl('build', 'mygame', '--native', *args, check=check, env=self.env | env)
+            self.assertTrue(other.exists() and code.exists() and (self.game / 'disc.iso').exists())
+            return result, [line.split('\t') for line in self.calls_file.read_text().splitlines()]
+        rebuild()
+        self.assertTrue(stale.exists())
+        _, calls = rebuild('--clean')
+        self.assertFalse(stale.exists())
+        self.assertTrue((build / 'ps2run').exists())
+        # It draws the way the build before it did, and is not translated again.
+        self.assertIn('-DPS2_SDL_GPU=OFF', self.configured(calls))
+        self.assertIn('-DPS2_NATIVE_WGPU=OFF', self.configured(calls))
+        self.assertEqual(self.translated(calls), [])
+        # Nothing goes when there is no way to build it again.
+        rebuild('--clean', '--gs-backend', 'sdl', check=False, PS2_NATIVE_SDL3_DIR=str(self.tmp / 'none'))
+        self.assertTrue(stale.exists())
+        (self.game / 'import-pending').write_text('disc\n')
+        self.assertEqual(rebuild('--clean', check=False)[0].returncode, 2)
+        self.assertTrue(stale.exists())
+        # An import that only has to be completed is, once.
+        (self.game / 'import-pending').write_text('translation\n')
+        _, calls = rebuild('--clean')
+        self.assertFalse(stale.exists())
+        self.assertEqual(self.translated(calls), ['BOOT.ELF'])
+        self.assertIn('-DPS2_SDL_GPU=OFF', self.configured(calls))
+
     def test_cut_short_while_translating(self):
         source = self.disc()
         # The first build decides how later ones draw.

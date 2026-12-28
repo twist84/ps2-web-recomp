@@ -1781,6 +1781,7 @@ void c_launcher::draw_game_menu()
         }
         if (ImGui::MenuItem("Controls...")) { show_controls(); }
         if (ImGui::MenuItem("Rebuild")) { start({"build", m_selected, "--native"}); }
+        if (ImGui::MenuItem("Clean build")) { start({"build", m_selected, "--native", "--clean"}); }
         ImGui::Separator();
         if (ImGui::MenuItem("Open game folder") && !open_path(m_root / "games" / text_path(m_selected)))
         {

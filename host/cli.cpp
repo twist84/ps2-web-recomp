@@ -79,7 +79,8 @@ void print_usage()
         "Commands:\n"
         "  games                                      List configured games\n"
         "  port <name> <disc-image> [port-options]    Prepare and build a game\n"
-        "  build <name> [--native [native-options]]   Rebuild a game version\n"
+        "  build <name> [--native [native-options]] [--clean]\n"
+        "                                             Rebuild a game version, with --clean from scratch\n"
         "  serve <name> [port] [--host ADDRESS] [--game DIR] [--record DIR] [--no-open]\n"
         "  serve --build DIR --disc IMAGE [port] [--host ADDRESS] [--game DIR] [--record DIR] [--no-open]\n"
         "  run <name> [--no-build] [runtime-options]  Update VU1 programs and play\n"
@@ -2666,17 +2667,27 @@ bool native_runner_windowed(const fs::path& build)
            cache_text(build).find("PS2_SDL3_ENABLED:BOOL=ON") != std::string::npos;
 }
 
+bool import_unfinished(const fs::path& game)
+{
+    return !pending_import(game).empty() || fs::exists(game / "patch-pending");
+}
+
+// A disc that was not read to the end has to be named again.
+bool import_needs_disc(const fs::path& game)
+{
+    return import_unfinished(game) && (pending_import(game) == "disc" || !fs::is_regular_file(game / "disc.iso") ||
+        (fs::exists(game / "patches.txt") && !fs::is_regular_file(game / "patch-source.pnach")));
+}
+
 // Playing or building a game whose import or patching was cut short completes
-// that first. A disc that was not read to the end has to be named again.
+// that first.
 int finish_import(const std::string& name)
 {
     const fs::path game = g_root / "games" / name;
-    const std::string stage = pending_import(game);
-    if (stage.empty() && !fs::exists(game / "patch-pending")) return 0;
-    const bool patched = fs::exists(game / "patches.txt");
-    if (stage == "disc" || !fs::is_regular_file(game / "disc.iso") ||
-        (patched && !fs::is_regular_file(game / "patch-source.pnach")))
+    if (!import_unfinished(game)) return 0;
+    if (import_needs_disc(game))
     {
+        const bool patched = fs::exists(game / "patches.txt");
         std::cerr << "The last import of " << name << " did not finish. Import its disc image again"
                   << (patched ? " with its patches" : "") << ", or run: ps2ctl port " << name << " <disc-image>\n";
         return 2;
@@ -2689,6 +2700,48 @@ int finish_import(const std::string& name)
     std::vector<char*> raw;
     for (auto& arg : args) raw.push_back(arg.data());
     return port_game(static_cast<int>(raw.size()), raw.data());
+}
+
+// Removes what the last build of a game left, so that the next one compiles all
+// of it again. Nothing goes before it is clear that there are tools to do so.
+bool remove_build(const std::string& name, bool native, const s_native_options& choice)
+{
+    const fs::path build = native ? native_build_directory(name) : g_root / "build" / ("web-" + name);
+    const auto backend = native ? native_backend(build, choice) : web_backend();
+    if (!backend) return false;
+    if (native)
+    {
+        // The compiler is only looked for where there is no build yet.
+        std::vector<std::string> options;
+        if (!ensure_native_backend(*backend) || !add_compiler(options, build / "none")) return false;
+    }
+    else if (!fs::is_regular_file(emsdk_toolchain()))
+    {
+        std::cerr << "Emscripten SDK not found. Run ps2ctl setup, or set EMSDK to its install directory.\n";
+        return false;
+    }
+    else if (*backend == e_backend::sdl && !ensure_sdl_package(true)) return false;
+    try
+    {
+        // Both refuse names and links that lead out of the build folder.
+        game_files::data_directory(g_root, name);
+        game_files::require_plain(build.parent_path());
+        game_files::require_plain(build);
+        std::cout << "Removing the last build of " << name << "...\n" << std::flush;
+        fs::remove_all(build);
+        if (native)
+        {
+            // The renderer stays the one chosen before.
+            fs::create_directories(build);
+            std::ofstream(build / "gs-backend.txt", std::ios::trunc) << backend_name(*backend) << '\n';
+        }
+        return true;
+    }
+    catch (const std::exception& error)
+    {
+        std::cerr << "Could not remove the last build. Close the game if it is running. " << error.what() << '\n';
+        return false;
+    }
 }
 
 bool native_runner_ready(const fs::path& build, e_backend backend)
@@ -3697,13 +3750,14 @@ int main_impl(int argc, char** argv)
     if (command == "port") return port_game(argc, argv);
     if (command == "build")
     {
-        bool native = false;
+        bool native = false, clean = false;
         s_native_options options{std::nullopt, false, true};
         bool valid = argc >= 3;
         for (int i = 3; i < argc && valid; ++i)
         {
             const std::string_view option(argv[i]);
             if (option == "--native") native = true;
+            else if (option == "--clean") clean = true;
             else if (option == "--quick") options.m_quick = true;
             else if (option == "--gs-backend" && i + 1 < argc)
             {
@@ -3714,8 +3768,9 @@ int main_impl(int argc, char** argv)
         }
         if (!valid || (!native && (options.m_backend || *options.m_quick)))
         {
-            std::cerr << "Usage: ps2ctl build <name>\n"
-                         "       ps2ctl build <name> --native [--quick] [--gs-backend sdl|wgpu|software]\n"
+            std::cerr << "Usage: ps2ctl build <name> [--clean]\n"
+                         "       ps2ctl build <name> --native [--clean] [--quick] [--gs-backend sdl|wgpu|software]\n"
+                         "--clean removes the last build first and compiles all of it again.\n"
                          "PS2_WEB_GS_BACKEND=wgpu builds the page with direct WebGPU instead of SDL_GPU.\n";
             return 2;
         }
@@ -3728,6 +3783,7 @@ int main_impl(int argc, char** argv)
             std::cerr << "Game profile or translated code is missing. Run: ps2ctl port " << name << " <disc-image>\n";
             return 2;
         }
+        if (clean && !import_needs_disc(game) && !remove_build(name, native, options)) return 1;
         if (const int result = finish_import(name); result != 0) return result;
         if (native) return build_native(name, generated, options);
         return build_browser(name, *elf, generated);
