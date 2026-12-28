@@ -94,6 +94,7 @@ void print_usage()
         "  backup <name>                              Create and verify a game ZIP\n"
         "  delete <name> --yes                        Permanently remove a game and its builds\n"
         "  doctor                                     Check local build tools\n"
+        "  version [name]                             Show what a report about a problem should mention\n"
         "  update [--check]                           Download a newer version and rebuild ps2ctl and the launcher\n"
         "  setup [--native-only] [--gs-backend NAME] [--llvm ROOT]\n"
         "                                             Prepare the toolchain\n"
@@ -2633,6 +2634,39 @@ int update_command(bool check_only)
     return 0;
 }
 
+// What somebody needs to know to help with a problem
+int print_version(const std::string& game)
+{
+    const auto commit = run_git({"log", "-1", "--format=%h of %cs"});
+    const auto changed = run_git({"status", "--porcelain", "--untracked-files=no"});
+    std::cout << "Version: " << (commit.m_status == 0 ? commit.m_text : "unknown")
+              << (changed.m_status == 0 && !changed.m_text.empty() ? ", with changes made here" : "") << '\n';
+    fs::path build = tool_build_directory();
+    if (!game.empty())
+    {
+        if (fs::is_directory(native_build_directory(game))) build = native_build_directory(game);
+        std::ifstream receipt(native_build_directory(game) / "gs-backend.txt");
+        std::string renderer;
+        std::getline(receipt, renderer);
+        std::cout << "Game: " << game << ", renderer " << (renderer.empty() ? "not chosen" : renderer) << '\n';
+    }
+    constexpr std::string_view setting = "CMAKE_CXX_COMPILER:";
+    std::string compiler = "none yet";
+    std::istringstream cache(cache_text(build));
+    for (std::string line; std::getline(cache, line);)
+    {
+        if (!line.starts_with(setting)) continue;
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        const c_temporary_directory work(program_directory() / ("version-" + std::to_string(stamp)));
+        run_process_to_file({trim(line.substr(line.find('=') + 1)), "--version"}, work.path() / "output.txt");
+        std::ifstream output(work.path() / "output.txt");
+        if (!std::getline(output, compiler)) compiler = "does not start";
+        break;
+    }
+    std::cout << "Compiler: " << trim(compiler) << '\n';
+    return 0;
+}
+
 int list_games()
 {
     const fs::path directory = g_root / "games";
@@ -3949,6 +3983,7 @@ int main_impl(int argc, char** argv)
         }
     }
     if (command == "doctor") return doctor();
+    if (command == "version") return print_version(argc > 2 ? argv[2] : "");
     if (command == "port") return port_game(argc, argv);
     if (command == "update")
     {

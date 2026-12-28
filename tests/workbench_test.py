@@ -672,6 +672,19 @@ class UpdateTests(Case):
         self.assertEqual(status, 0, text)
         self.assertEqual(self.built(), 'ps2launcher one again')
 
+    def test_version(self):
+        run = lambda *args: subprocess.run([str(self.build / 'ps2ctl'), 'version', *args], capture_output=True, text=True,
+                                           env=dict(os.environ, **self.env)).stdout.splitlines()
+        commit = self.git(self.root, 'rev-parse', '--short', 'HEAD')
+        self.assertTrue(run()[0].startswith(f'Version: {commit} of 20'))
+        (self.root / 'version').write_text('mine')
+        self.write('compiler', '#!/bin/sh\necho "test $1 1.2"\necho more\n').chmod(0o755)
+        self.write('root/build/native-mygame/CMakeCache.txt', f'CMAKE_CXX_COMPILER:FILEPATH={self.tmp / "compiler"}\n')
+        self.write('root/build/native-mygame/gs-backend.txt', 'sdl\n')
+        lines = run('mygame')
+        self.assertTrue(lines[0].endswith(', with changes made here'))
+        self.assertEqual(lines[1:], ['Game: mygame, renderer sdl', 'Compiler: test --version 1.2'])
+
     def test_nothing_to_update_from(self):
         self.git(self.root, 'switch', '-q', '-c', 'local')
         self.assertIn('only exists here', self.update('--check')[1])

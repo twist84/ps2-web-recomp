@@ -38,7 +38,7 @@ jobs:
           if errorlevel 1 exit /b 1
           cmake -S . -B build/windows -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=cl -DPS2_BUILD_TESTS=ON -DPS2_SDL_GPU=OFF -DPS2_NATIVE_WGPU=OFF
           if errorlevel 1 exit /b 1
-          cmake --build build/windows --config Release --target ps2launcher launcher_output_test launcher_progress_test launcher_storage_test launcher_process_test -- -k 0
+          cmake --build build/windows --config Release --target ps2launcher launcher_output_test launcher_progress_test launcher_report_test launcher_storage_test launcher_process_test -- -k 0
       - name: Check output, processes and game folders
         run: ctest --test-dir build/windows -C Release -R '^launcher_' --no-tests=error --output-on-failure
       - name: Open the window
@@ -77,7 +77,7 @@ jobs:
       - name: Build the launcher
         run: |
           cmake -S . -B build/workbench -G Ninja -DCMAKE_BUILD_TYPE=Release -DPS2_BUILD_TESTS=ON -DPS2_SDL_GPU=OFF -DPS2_NATIVE_WGPU=OFF
-          cmake --build build/workbench --target ps2launcher launcher_output_test launcher_progress_test launcher_storage_test launcher_process_test -- -k 0
+          cmake --build build/workbench --target ps2launcher launcher_output_test launcher_progress_test launcher_report_test launcher_storage_test launcher_process_test -- -k 0
       - name: Check output, processes and game folders
         run: ctest --test-dir build/workbench -R '^launcher_' --no-tests=error --output-on-failure
       - name: Open the window

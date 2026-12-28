@@ -1,6 +1,7 @@
 // A window around ps2ctl. Everything it does to a game runs as a ps2ctl command
 // whose output it shows, apart from moving and renaming the game's folder.
 #include "controls.hpp"
+#include "error_report.hpp"
 #include "game_code.hpp"
 #include "game_files.hpp"
 #include "game_move.hpp"
@@ -370,6 +371,9 @@ private:
     void set_up(bool browser);
     void looked_for_update(const c_launcher_process::s_result& result);
     void update_launcher();
+    // Asks ps2ctl for the version, and then copies what is worth telling about the last failure.
+    void prepare_report();
+    void copy_report(const std::string& version);
     void restart();
     // What the current command does, to begin a sentence with
     std::string task() const;
@@ -465,6 +469,10 @@ private:
     c_launcher_process m_checker;
     std::string m_check_text;
     bool m_check_asked = false;
+    // The failure of the last command, or empty after a success. Cancelling is none.
+    std::string m_failure;
+    c_launcher_process m_reporter;
+    std::string m_report_version;
     // What is new, or empty while there is no update
     std::string m_update;
     // 0 looks for updates at each start, 1 leaves it to the button.
@@ -1103,6 +1111,7 @@ void c_launcher::start(const strings& args)
     m_command = command;
     m_cancelled = false;
     m_playing = false;
+    m_failure.clear();
     m_progress.start(clock_now());
     m_command_game = args.size() > 1 && !args[1].starts_with("--") ? args[1] : "";
     m_browser_setup = command == "setup" && std::find(args.begin(), args.end(), "--native-only") == args.end();
@@ -1137,6 +1146,11 @@ void c_launcher::update()
             m_check_text += m_checker.take();
             looked_for_update(*result);
         }
+    }
+    if (m_reporter.running())
+    {
+        m_report_version += m_reporter.take();
+        if (m_reporter.finish()) { copy_report(m_report_version + m_reporter.take()); }
     }
     std::vector<s_picked> results;
     {
@@ -1215,6 +1229,7 @@ void c_launcher::finish(const c_launcher_process::s_result& result)
         // A game that crashed was still played.
         if (m_command == "run") { select(m_selected); }
         notify(task() + " failed. The activity log says why.", true);
+        m_failure = "ps2ctl " + m_command + (m_command_game.empty() ? "" : " " + m_command_game) + " failed (" + std::to_string(result.m_exit_code) + ")";
         return error("Command failed (" + std::to_string(result.m_exit_code) + "). See the activity log.");
     }
     if (!m_next.empty())
@@ -1589,6 +1604,28 @@ void c_launcher::update_launcher()
     m_dialog = s_dialog{"Update", "An update is available: " + m_update + "\n\nThe launcher downloads it, rebuilds itself and starts again, "
         "which can take a few minutes. Your games, saves and settings stay. A game is rebuilt the next time you play it.", "Update",
         [this] { start({"update"}); }, "Not now"};
+}
+
+void c_launcher::prepare_report()
+{
+    if (m_reporter.running()) { return; }
+    m_report_version.clear();
+    strings line{path_text(m_tool), "version"};
+    if (!m_command_game.empty()) { line.push_back(m_command_game); }
+    const auto problem = m_reporter.start(line, {{"PATH", m_search_path}, {"PS2CTL_PROCESS_TREE", "1"}}, m_preferences / "launcher-version.log", wake);
+    // Better without it than not at all
+    if (!problem.empty()) { copy_report("Version: unknown\n"); }
+}
+
+void c_launcher::copy_report(const std::string& version)
+{
+    const char* home = SDL_GetUserFolder(SDL_FOLDER_HOME);
+    const std::string fence = "```\n";
+    const auto text = "PS2 Web Recomp: " + m_failure + '\n' + version + "System: " + SDL_GetPlatform() + ", " +
+        std::to_string(SDL_GetNumLogicalCPUCores()) + " cores, " + std::to_string(SDL_GetSystemRAM() / 1024) + " GB of memory\n" +
+        fence + error_report::failing_part(m_lines) + fence;
+    if (!SDL_SetClipboardText(error_report::without_home(text, home ? home : "").c_str())) { return error("Could not copy the report."); }
+    report("Report copied. Paste it where you ask for help.", false);
 }
 
 void c_launcher::restart()
@@ -2194,7 +2231,8 @@ void c_launcher::draw_status()
     const bool serving = m_process.running() && m_command == "serve";
     const float edge = right();
     const bool measuring = measured();
-    const float width = edge - (serving || measuring ? 458 : 312) - 39;
+    const bool failed = !m_process.running() && !m_failure.empty();
+    const float width = edge - (serving || measuring || failed ? 458 : 312) - 39;
     if (measuring)
     {
         const auto time = clock_now();
@@ -2221,6 +2259,7 @@ void c_launcher::draw_status()
         if (button("Cancel##command", edge - 458, 403, 136, 36, false, !m_cancelled)) { cancel(); }
     }
     else { label(m_status, 27, 403, width, 38, k_normal, m_failed ? k_problem : k_mint); }
+    if (failed && button("Copy report", edge - 458, 403, 136, 36, false, !m_reporter.running())) { prepare_report(); }
     if (serving && button("Stop server", edge - 458, 403, 136, 36)) { m_process.stop(); }
     if (button(m_following ? "Follow output (on)##follow" : "Follow output (off)##follow", edge - 312, 403, 184, 36, m_following))
     {
