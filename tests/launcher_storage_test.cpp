@@ -2,6 +2,7 @@
 #include "../host/card_files.hpp"
 #include "../host/game_move.hpp"
 #include "../host/game_title.hpp"
+#include "../host/library_view.hpp"
 #include "../host/play_time.hpp"
 
 #include <cassert>
@@ -55,6 +56,24 @@ void titles(const fs::path& root)
     std::string letters = "a";
     for (int i = 0; i < 80; ++i) { letters += "\xc3\xa9"; }
     assert(game_title::clean(letters) == letters.substr(0, 99) && game_title::clean(" \n ").empty());
+}
+
+void library()
+{
+    using namespace library_view;
+    std::vector<library_view::s_game> games{{"SDBZ_US", "Super Dragon Ball Z", 50, 300}, {"mgs2", "mgs2", 900, 200}, {"ico", "Ico", 0, 0}, {"abc", "abc", 0, 0}};
+    const auto order = [&games](e_order by)
+    {
+        library_view::sort(games, by);
+        std::string ids;
+        for (const auto& game : games) { ids += game.m_id + ' '; }
+        return ids;
+    };
+    assert(order(e_order::name) == "abc ico mgs2 SDBZ_US " && order(e_order::last_played) == "SDBZ_US mgs2 abc ico ");
+    assert(order(e_order::play_time) == "mgs2 SDBZ_US abc ico ");
+    assert(matches(games[1], "") && matches(games[1], " ball  super ") && matches(games[1], "sdbz") && matches(games[1], "ball us"));
+    assert(!matches(games[1], "ball x") && !matches(games[1], "zsdbz"));
+    assert(order_from("play-time") == e_order::play_time && order_from("") == e_order::name);
 }
 
 std::string card_data(char contents)
@@ -155,6 +174,7 @@ int main()
     fs::create_directories(elsewhere);
     memory_cards(root);
     titles(root);
+    library();
     move_out_and_back(root, elsewhere);
 
     // Neither inside the library nor inside the game itself.

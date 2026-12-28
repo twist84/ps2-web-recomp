@@ -12,6 +12,7 @@
 #include "launcher_process.hpp"
 #include "launcher_progress.hpp"
 #include "patches.hpp"
+#include "library_view.hpp"
 #include "path_text.hpp"
 #include "play_time.hpp"
 #include "quick_saves.hpp"
@@ -280,11 +281,6 @@ bool open_path(const fs::path& path)
 #endif
 }
 
-struct s_game
-{
-    std::string m_id, m_title;
-};
-
 class c_launcher
 {
 public:
@@ -418,6 +414,7 @@ private:
     void draw_header();
     void draw_library();
     void draw_games();
+    void draw_search();
     void draw_game_menu();
     void draw_banner();
     void draw_add_game();
@@ -447,7 +444,9 @@ private:
 
     e_page m_page = e_page::library;
     const char* m_focus = nullptr;
-    std::vector<s_game> m_games;
+    std::vector<library_view::s_game> m_games;
+    library_view::e_order m_order = library_view::e_order::name;
+    std::string m_search;
     std::string m_selected;
     std::string m_summary;
     // Empty until the game has been played with a player that keeps it
@@ -573,6 +572,7 @@ c_launcher::c_launcher(SDL_Window* window, SDL_Renderer* renderer) : m_window(wi
     m_auto_update = first_line(m_preferences / "update-check.txt") == "off" ? 1 : 0;
     m_llvm = first_line(m_preferences / "llvm-root.txt");
     m_selected = first_line(m_preferences / "last-game.txt");
+    m_order = library_view::order_from(first_line(m_preferences / "library-order.txt"));
     clear_log("Build and game output will appear here.");
     load_library();
     if (!m_selected.empty()) { show(e_page::library, "Play"); }
@@ -726,16 +726,18 @@ void c_launcher::load_library()
             continue;
         }
         const auto shown = game_title::read(entry.path());
-        m_games.push_back({name, shown.empty() ? name : shown});
+        const auto played = play_time::read(entry.path());
+        m_games.push_back({name, shown.empty() ? name : shown, played.m_seconds, played.m_last});
     }
-    std::sort(m_games.begin(), m_games.end(), [](const auto& a, const auto& b)
-    {
-        const int order = SDL_strcasecmp(a.m_title.c_str(), b.m_title.c_str());
-        return order ? order < 0 : a.m_id < b.m_id;
-    });
+    library_view::sort(m_games, m_order);
     if (std::none_of(m_games.begin(), m_games.end(), [this](const auto& game) { return game.m_id == m_selected; }))
     {
         m_selected = m_games.empty() ? "" : m_games.front().m_id;
+    }
+    // A game that was just added or renamed must not be hidden.
+    if (std::none_of(m_games.begin(), m_games.end(), [this](const auto& game) { return game.m_id == m_selected && library_view::matches(game, m_search); }))
+    {
+        m_search.clear();
     }
     select(m_selected);
     m_reveal_selected = true;
@@ -1288,7 +1290,8 @@ void c_launcher::finish(const c_launcher_process::s_result& result)
     if (result.m_exit_code && !result.m_stopped)
     {
         // A game that crashed was still played.
-        if (m_command == "run") { select(m_selected); }
+        // The game just played may have a new place in the list.
+        if (m_command == "run") { load_library(); }
         if (m_failure.empty())
         {
             m_failure = "ps2ctl " + m_command + (m_command_game.empty() ? "" : " " + m_command_game) + " failed (" + std::to_string(result.m_exit_code) + ")";
@@ -2062,17 +2065,58 @@ void c_launcher::open_game_menu(ImVec2 position)
     m_open_game_menu = true;
 }
 
+void c_launcher::draw_search()
+{
+    int order = static_cast<int>(m_order);
+    const auto order_text = [](int i) -> std::string { return i == 0 ? "By name" : i == 1 ? "Last played" : "Play time"; };
+    if (combo("##order", order, 3, order_text, 126, 79, 124, !busy()))
+    {
+        m_order = static_cast<library_view::e_order>(order);
+        library_view::sort(m_games, m_order);
+        m_reveal_selected = true;
+        std::ofstream(m_preferences / "library-order.txt") << library_view::k_orders[static_cast<std::size_t>(order)] << '\n';
+    }
+    const bool shortcut = !busy() && !m_dialog && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup) &&
+        ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_F);
+    ImGui::SetCursorPos({px(k_margin), px(114)});
+    ImGui::SetNextItemWidth(px(224));
+    ImGui::BeginDisabled(busy());
+    if (shortcut) { ImGui::SetKeyboardFocusHere(); }
+    const auto before = m_search;
+    const bool entered = ImGui::InputTextWithHint("##search", "Search", &m_search,
+        ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_EscapeClearsAll | ImGuiInputTextFlags_AutoSelectAll);
+    const bool down = ImGui::IsItemActive() && ImGui::IsKeyPressed(ImGuiKey_DownArrow, false);
+    ImGui::EndDisabled();
+    const auto shown = [this](const auto& game) { return library_view::matches(game, m_search); };
+    if (m_search != before)
+    {
+        // Keep the selected game if it is still there, and otherwise take the first.
+        const auto first = std::find_if(m_games.begin(), m_games.end(), shown);
+        if (first != m_games.end() && std::none_of(m_games.begin(), m_games.end(), [&](const auto& game) { return game.m_id == m_selected && shown(game); }))
+        {
+            select(first->m_id);
+        }
+        m_reveal_selected = true;
+    }
+    if ((entered || down) && std::any_of(m_games.begin(), m_games.end(), shown)) { m_focus = "##games"; }
+}
+
 void c_launcher::draw_games()
 {
-    ImGui::SetCursorPos({px(k_margin), px(116)});
+    draw_search();
+    ImGui::SetCursorPos({px(k_margin), px(150)});
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
     const auto& g = *ImGui::GetCurrentContext();
-    ImGui::BeginChild("games", {px(224), px(240)}, ImGuiChildFlags_NavFlattened);
+    ImGui::BeginChild("games", {px(224), px(206)}, ImGuiChildFlags_NavFlattened);
     ImGui::BeginDisabled(busy());
+    bool any = false;
     for (std::size_t i = 0; i < m_games.size(); ++i)
     {
+        if (!library_view::matches(m_games[i], m_search)) { continue; }
+        any = true;
         const auto& game = m_games[i].m_id;
         const bool chosen = game == m_selected;
+        bool arrived = false;
         ImGui::PushID(game.c_str());
         if (row(m_games[i].m_title, chosen, px(40), 8, ImGuiSelectableFlags_SelectOnNav | ImGuiSelectableFlags_AllowDoubleClick) && !chosen)
         {
@@ -2083,8 +2127,10 @@ void c_launcher::draw_games()
             ImGui::SetFocusID(ImGui::GetItemID(), ImGui::GetCurrentWindow());
             ImGui::SetNavCursorVisible(true);
             m_focus = nullptr;
+            arrived = true;
         }
-        const bool focused = ImGui::IsItemFocused();
+        // The key that led here must not play the game as well.
+        const bool focused = ImGui::IsItemFocused() && !arrived;
         const bool hovered = ImGui::IsItemHovered();
         if (chosen && m_reveal_selected)
         {
@@ -2120,6 +2166,7 @@ void c_launcher::draw_games()
     ImGui::EndDisabled();
     ImGui::EndChild();
     ImGui::PopStyleVar();
+    if (!any && !m_games.empty()) { label("No game has this name.", 34, 156, 208, 28, k_normal, k_muted); }
 }
 
 void c_launcher::draw_game_menu()
@@ -2221,7 +2268,7 @@ void c_launcher::draw_banner()
 
 void c_launcher::draw_library()
 {
-    label("YOUR GAMES", 27, 84, 215, 24, k_small, k_muted);
+    label("YOUR GAMES", 27, 84, 96, 24, k_small, k_muted);
     draw_games();
     const auto& g = *ImGui::GetCurrentContext();
     const auto button_name = [this](SDL_GamepadButton button) { return controls::pad_names({{}, {{0, button}}}, first_pad()); };
