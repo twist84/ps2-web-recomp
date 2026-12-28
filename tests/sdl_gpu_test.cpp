@@ -386,6 +386,42 @@ static int run_tests(int argc)
         std::fprintf(stderr, "SDL_GPU overlay mismatch\n");
         return 1;
     }
+    // The queued display registers carry CRT mode and PAL state, rather
+    // than reading timing state again on the render thread.
+    ps2::gs::DisplayRegs regs{};
+    const auto disp = [](std::uint32_t rows, std::uint32_t dy, std::uint32_t magv = 1)
+    {
+        return (std::uint64_t(rows - 1) << 44) | (std::uint64_t(dy) << 12) |
+               (std::uint64_t(magv - 1) << 27);
+    };
+    regs.crt_mode = 0x50u;
+    if (ps2::gs::display_height(regs, disp(448, 100)) != 448 ||
+        ps2::gs::display_height(regs, disp(600, 100), true) != 480 ||
+        ps2::gs::display_height(regs, disp(448, 100, 2)) != 224)
+    {
+        std::fprintf(stderr, "480p scanout height mismatch\n");
+        return 1;
+    }
+    regs.smode2 = 1;
+    if (ps2::gs::display_height(regs, disp(448, 100)) != 0)
+    {
+        std::fprintf(stderr, "Interlaced 480p was not rejected\n");
+        return 1;
+    }
+    regs.crt_mode = 0;
+    regs.smode2 = 0;
+    if (ps2::gs::display_height(regs, disp(448, 25)) != 240 ||
+        ps2::gs::display_height(regs, disp(448, 25), true) != 448)
+    {
+        std::fprintf(stderr, "NTSC scanout height mismatch\n");
+        return 1;
+    }
+    regs.pal = true;
+    if (ps2::gs::display_height(regs, disp(448, 36)) != 288)
+    {
+        std::fprintf(stderr, "PAL scanout height mismatch\n");
+        return 1;
+    }
     // Uniform image: validate the actual viewport at all four aspect ratios.
     const bool saved_wide = ps2::g_options.widescreen;
     const int saved_units = ps2::g_options.wide_units;

@@ -1,6 +1,7 @@
 #include "kernel.hpp"
 
 #include "ps2/disc.hpp"
+#include "ps2/system.hpp"
 
 #include "ps2/state.hpp"
 
@@ -34,7 +35,7 @@ struct CdState {
 
 std::uint8_t bcd(int v) { return static_cast<std::uint8_t>(((v / 10) << 4) | (v % 10)); }
 
-constexpr std::uint32_t kCdFuncRead = 1, kCdFuncSeek = 4;
+constexpr std::uint32_t kCdFuncRead = 1, kCdFuncSeek = 4, kCdFuncStandby = 5;
 
 void finish_command(std::uint32_t function) {
     g_cd.busy = false;
@@ -85,14 +86,44 @@ void install_cdvd() {
         std::vector<std::uint8_t> data(static_cast<std::size_t>(j.b) * disc::kSector);
         disc::read(j.a, j.b, data.data());
         for (std::size_t i = 0; i < data.size(); ++i) write8(j.c + static_cast<std::uint32_t>(i), data[i]);
+        if (g_options.trace_iop_modules)
+        {
+            std::fprintf(stderr, "[cdvd] completed lsn %u count %u to IOP %08X callback %08X\n", j.a, j.b, j.c, g_cd.callback);
+        }
         finish_command(kCdFuncRead);
     });
     register_hle_library("cdvdman", 0x0101);
     def("cdvdman", 4, "sceCdInit", [](Cpu &c) { c.r[2] = 1; });
-    def("cdvdman", 5, "sceCdStandby", [](Cpu &c) { c.r[2] = 1; });
+    // ARKD_DVD releases its drive semaphore from the standby completion callback.
+    register_job(kJobCdStandby, [](const Job &)
+    {
+        if (g_options.trace_iop_modules)
+        {
+            std::fprintf(stderr, "[cdvd] standby completed callback %08X reason %u\n", g_cd.callback, kCdFuncStandby);
+        }
+        finish_command(kCdFuncStandby);
+    });
+    def("cdvdman", 5, "sceCdStandby", [](Cpu &c)
+    {
+        c.r[2] = g_cd.busy ? 0u : 1u;
+        if (!g_cd.busy)
+        {
+            g_cd.busy = true;
+            g_cd.error = 0;
+            schedule(now() + usec_to_cycles(400), Job{kJobCdStandby});
+        }
+        if (g_options.trace_iop_modules)
+        {
+            std::fprintf(stderr, "[cdvd] standby %s\n", c.r[2] ? "accepted" : "busy");
+        }
+    });
     def("cdvdman", 6, "sceCdRead", [](Cpu &c) {
-        if (g_trace_hle) std::fprintf(stderr, "[cdvd] read lsn %u count %u to 0x%08X\n", arg(c, 0), arg(c, 1), arg(c, 2));
         c.r[2] = start_read(arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3), false) ? 1u : 0u;
+        if (g_trace_hle || g_options.trace_iop_modules)
+        {
+            std::fprintf(stderr, "[cdvd] read lsn %u count %u to 0x%08X %s\n",
+                         arg(c, 0), arg(c, 1), arg(c, 2), c.r[2] ? "accepted" : "busy");
+        }
     });
     register_job(kJobCdSeek, [](const Job &) { finish_command(kCdFuncSeek); });
     def("cdvdman", 7, "sceCdSeek", [](Cpu &c) {
@@ -125,7 +156,7 @@ void install_cdvd() {
         block(c, kWaitHle, 0);
     });
     def("cdvdman", 12, "sceCdGetDiskType", [](Cpu &c) { c.r[2] = 0x14; });
-    def("cdvdman", 13, "sceCdDiskReady", [](Cpu &c) { c.r[2] = 2; });
+    def("cdvdman", 13, "sceCdDiskReady", [](Cpu &c) { c.r[2] = g_cd.busy ? 6u : 2u; });
     def("cdvdman", 14, "sceCdTrayReq", [](Cpu &c) { if (arg(c, 1)) write32(arg(c, 1), 0); c.r[2] = 1; });
     def("cdvdman", 15, "sceCdStop", [](Cpu &c) { c.r[2] = 1; });
     def("cdvdman", 22, "sceCdRI", [](Cpu &c) {
