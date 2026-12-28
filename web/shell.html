@@ -859,7 +859,7 @@ inviteButton.addEventListener('click', async () => {
   inviteButton.disabled = true;
   try {
     const r = await fetch('room', { method: 'POST' });
-    if (!r.ok) throw new Error('This server cannot make rooms. Serve the page with scripts/serve.py.');
+    if (!r.ok) throw new Error('This server cannot make rooms. Serve the page with ps2ctl serve.');
     room = (await r.json()).room;
     const sound = audio.createMediaStreamDestination();
     node.connect(sound);

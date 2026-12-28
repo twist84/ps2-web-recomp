@@ -1043,7 +1043,7 @@ ProgramFn lookup(std::uint32_t address) {
     else e.candidates[e.next++ % 8] = std::move(c);
     static const std::string record = record_dir();
     // A program the page compiles on the fly is still one the build lacks:
-    // keep it so the next port.sh translates it ahead of time.
+    // keep it so the next build translates it ahead of time.
     if (!translated && (!record.empty() || g_options.on_vu_program)) {
         char name[64];
         std::snprintf(name, sizeof name, "%016llX_%04X.bin", static_cast<unsigned long long>(key), address & 16383u);
