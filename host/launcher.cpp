@@ -138,6 +138,14 @@ struct s_dialog
     std::string m_dismiss = "Cancel";
 };
 
+// Building all games, one after another
+struct s_batch
+{
+    std::size_t m_total = 0;
+    std::size_t m_started = 0;
+    strings m_failed;
+};
+
 // The input a control is about to be given.
 struct s_capture
 {
@@ -303,7 +311,7 @@ public:
     void look_for_update(bool asked);
     bool looks_for_updates() const { return m_auto_update == 0; }
     // This is the first start after an update.
-    void updated() { report("The launcher is up to date", false); }
+    void updated();
     const ImVec4& clear_color() const { return m_clear_color; }
 
 private:
@@ -364,6 +372,10 @@ private:
     void finish_move();
     void play(bool fullscreen);
     void play_in_browser();
+    // The games that have a native build
+    strings built_games() const;
+    void rebuild_all();
+    void finish_batch();
     void save_name();
     void delete_game();
     void import_game(bool confirmed);
@@ -471,6 +483,9 @@ private:
     bool m_check_asked = false;
     // The failure of the last command, or empty after a success. Cancelling is none.
     std::string m_failure;
+    std::string m_failure_game;
+    // What matters of its output, because the next command of a batch replaces the log
+    std::string m_failure_text;
     c_launcher_process m_reporter;
     std::string m_report_version;
     // What is new, or empty while there is no update
@@ -491,6 +506,7 @@ private:
     float m_bar_value = -1;
     // Commands to run after this one, in order, as long as nothing goes wrong
     std::deque<strings> m_next;
+    std::optional<s_batch> m_batch;
     std::future<std::string> m_transfer;
 
     fs::path m_log_path;
@@ -1111,7 +1127,8 @@ void c_launcher::start(const strings& args)
     m_command = command;
     m_cancelled = false;
     m_playing = false;
-    m_failure.clear();
+    if (m_batch) { ++m_batch->m_started; }
+    else { m_failure.clear(); }
     m_progress.start(clock_now());
     m_command_game = args.size() > 1 && !args[1].starts_with("--") ? args[1] : "";
     m_browser_setup = command == "setup" && std::find(args.begin(), args.end(), "--native-only") == args.end();
@@ -1184,6 +1201,7 @@ std::string c_launcher::task() const
 void c_launcher::cancelled()
 {
     m_next.clear();
+    m_batch.reset();
     if (const auto folder = m_tool.parent_path(); m_command == "update" && self_update::stage(folder) == "build")
     {
         self_update::restore(folder);
@@ -1228,10 +1246,22 @@ void c_launcher::finish(const c_launcher_process::s_result& result)
     {
         // A game that crashed was still played.
         if (m_command == "run") { select(m_selected); }
+        if (m_failure.empty())
+        {
+            m_failure = "ps2ctl " + m_command + (m_command_game.empty() ? "" : " " + m_command_game) + " failed (" + std::to_string(result.m_exit_code) + ")";
+            m_failure_game = m_command_game;
+            m_failure_text = error_report::failing_part(m_lines);
+        }
+        if (m_batch)
+        {
+            // One game that does not build is no reason to leave out the others.
+            m_batch->m_failed.push_back(m_command_game);
+            return finish_batch();
+        }
         notify(task() + " failed. The activity log says why.", true);
-        m_failure = "ps2ctl " + m_command + (m_command_game.empty() ? "" : " " + m_command_game) + " failed (" + std::to_string(result.m_exit_code) + ")";
         return error("Command failed (" + std::to_string(result.m_exit_code) + "). See the activity log.");
     }
+    if (m_batch) { return finish_batch(); }
     if (!m_next.empty())
     {
         const auto next = std::move(m_next.front());
@@ -1493,6 +1523,73 @@ void c_launcher::play_in_browser()
     start({"build", m_selected});
 }
 
+void c_launcher::updated()
+{
+    report("The launcher is up to date", false);
+    const auto count = built_games().size();
+    if (!count) { return; }
+    m_dialog = s_dialog{"Update", "The launcher is up to date. Your games are rebuilt when you play them next, or all of them now, one after another.\n\n"
+        "You can cancel at any time and continue later.", count == 1 ? "Rebuild now" : "Rebuild all", [this] { rebuild_all(); }, "Later"};
+}
+
+strings c_launcher::built_games() const
+{
+#ifdef _WIN32
+    constexpr std::string_view suffix = "-llvm";
+#else
+    constexpr std::string_view suffix = "";
+#endif
+    strings found;
+    for (const auto& game : m_games)
+    {
+        std::error_code ec;
+        if (fs::is_regular_file(m_root / "build" / text_path("native-" + game + std::string(suffix)) / "CMakeCache.txt", ec) &&
+            fs::is_directory(m_root / "generated" / text_path(game), ec))
+        {
+            found.push_back(game);
+        }
+    }
+    return found;
+}
+
+void c_launcher::rebuild_all()
+{
+    if (busy()) { return; }
+    const auto games = built_games();
+    if (games.empty()) { return error("No game has a native build yet."); }
+    m_next.clear();
+    for (const auto& game : games) { m_next.push_back({"build", game, "--native"}); }
+    m_failure.clear();
+    m_batch = s_batch{games.size(), 0, {}};
+    const auto first = std::move(m_next.front());
+    m_next.pop_front();
+    start(first);
+    if (!m_process.running()) { m_batch.reset(); }
+}
+
+void c_launcher::finish_batch()
+{
+    if (!m_next.empty())
+    {
+        const auto next = std::move(m_next.front());
+        m_next.pop_front();
+        start(next);
+        if (m_process.running()) { return; }
+    }
+    const auto batch = *std::exchange(m_batch, std::nullopt);
+    const auto count = [](std::size_t games) { return std::to_string(games) + (games == 1 ? " game" : " games"); };
+    std::string text = count(batch.m_started - batch.m_failed.size()) + " rebuilt";
+    if (!batch.m_failed.empty()) { text += ", " + count(batch.m_failed.size()) + " failed"; }
+    load_library();
+    report(text, !batch.m_failed.empty());
+    // The clock only covers the last game, but all of them together are worth a word.
+    if (!(SDL_GetWindowFlags(m_window) & SDL_WINDOW_INPUT_FOCUS)) { m_notice.show(m_window, batch.m_failed.empty() ? "All done" : "Something went wrong", text + '.', !batch.m_failed.empty()); }
+    if (batch.m_failed.empty()) { return; }
+    std::string names;
+    for (const auto& game : batch.m_failed) { names += "\n  -  " + game; }
+    explain("Rebuild all", "These games could not be rebuilt:\n" + names + "\n\nCopy report has the output of the first one.");
+}
+
 void c_launcher::save_name()
 {
     if (!valid_id(m_new_name)) { return error("Use letters, numbers, underscores and hyphens only."); }
@@ -1611,7 +1708,7 @@ void c_launcher::prepare_report()
     if (m_reporter.running()) { return; }
     m_report_version.clear();
     strings line{path_text(m_tool), "version"};
-    if (!m_command_game.empty()) { line.push_back(m_command_game); }
+    if (!m_failure_game.empty()) { line.push_back(m_failure_game); }
     const auto problem = m_reporter.start(line, {{"PATH", m_search_path}, {"PS2CTL_PROCESS_TREE", "1"}}, m_preferences / "launcher-version.log", wake);
     // Better without it than not at all
     if (!problem.empty()) { copy_report("Version: unknown\n"); }
@@ -1623,7 +1720,7 @@ void c_launcher::copy_report(const std::string& version)
     const std::string fence = "```\n";
     const auto text = "PS2 Web Recomp: " + m_failure + '\n' + version + "System: " + SDL_GetPlatform() + ", " +
         std::to_string(SDL_GetNumLogicalCPUCores()) + " cores, " + std::to_string(SDL_GetSystemRAM() / 1024) + " GB of memory\n" +
-        fence + error_report::failing_part(m_lines) + fence;
+        fence + m_failure_text + fence;
     if (!SDL_SetClipboardText(error_report::without_home(text, home ? home : "").c_str())) { return error("Could not copy the report."); }
     report("Report copied. Paste it where you ask for help.", false);
 }
@@ -1931,6 +2028,7 @@ void c_launcher::draw_game_menu()
         if (ImGui::MenuItem("Controls...")) { show_controls(); }
         if (ImGui::MenuItem("Rebuild")) { start({"build", m_selected, "--native"}); }
         if (ImGui::MenuItem("Clean build")) { start({"build", m_selected, "--native", "--clean"}); }
+        if (ImGui::MenuItem("Rebuild all games")) { rebuild_all(); }
         if (ImGui::MenuItem("Improve game")) { start({"improve", m_selected}); }
         ImGui::Separator();
         if (ImGui::MenuItem("Open game folder") && !open_path(m_root / "games" / text_path(m_selected)))
@@ -2238,7 +2336,8 @@ void c_launcher::draw_status()
         const auto time = clock_now();
         // Playing a game whose sources changed builds it without saying so.
         const auto stage = m_command == "run" && m_progress.stage().empty() ? "Updating the game" : m_progress.stage();
-        label(m_cancelled ? "Cancelling..." : stage.empty() ? m_status : m_command_game.empty() ? stage : m_command_game + "    /    " + stage,
+        const auto place = m_batch ? "Game " + std::to_string(m_batch->m_started) + " of " + std::to_string(m_batch->m_total) + "    /    " : std::string();
+        label(m_cancelled ? "Cancelling..." : place + (stage.empty() ? m_status : m_command_game.empty() ? stage : m_command_game + "    /    " + stage),
               27, 401, width, 20, k_normal, k_mint);
         std::string text;
         if (m_progress.total())
