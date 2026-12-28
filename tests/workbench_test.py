@@ -591,6 +591,101 @@ class PortTests(Case):
         self.assertIn('CRC', result.stderr)
 
 
+@unittest.skipUnless(shutil.which('git') and os.name != 'nt', 'needs git and shell scripts')
+class UpdateTests(Case):
+    """A copy of ps2ctl updates a small repository, with a stand-in for CMake that writes the version it builds."""
+    def setUp(self):
+        super().setUp()
+        self.online, self.root, self.build = self.tmp / 'online', self.tmp / 'root', self.tmp / 'root/build/workbench'
+        self.git(self.tmp, 'init', '-q', '-b', 'main', 'online')
+        self.release('one')
+        self.git(self.tmp, 'clone', '-q', 'online', 'root')
+        self.build.mkdir(parents=True)
+        shutil.copy(CTL, self.build / 'ps2ctl')
+        self.write('root/build/workbench/ps2launcher', 'launcher one')
+        self.write('root/build/workbench/CMakeCache.txt', '')
+        self.write('bin/cmake', '#!/bin/sh\ncd "$2" || exit 1\n[ -e fail ] && { echo half > ps2ctl; exit 1; }\n'
+                                'for name in $4 $5; do echo "$name $(cat ../../version)" > $name; done\n').chmod(0o755)
+        self.env = {'PS2CTL_ROOT': str(self.root), 'PATH': f'{self.tmp / "bin"}{os.pathsep}{os.environ["PATH"]}'}
+
+    def git(self, folder, *args):
+        config = ('-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false')
+        return subprocess.run(['git', *config, *args], cwd=folder, check=True, capture_output=True, text=True).stdout.strip()
+
+    def release(self, version, *args):
+        (self.online / 'version').write_text(version)
+        (self.online / '.gitignore').write_text('/build/\n')
+        self.git(self.online, 'add', '-A')
+        self.git(self.online, 'commit', '-q', '-m', 'Version ' + version, *args)
+
+    def update(self, *args):
+        result = subprocess.run([str(self.build / 'ps2ctl'), 'update', *args], capture_output=True, text=True, timeout=60,
+                                stdin=subprocess.DEVNULL, env=dict(os.environ, **self.env))
+        return result.returncode, result.stdout + result.stderr
+
+    def built(self):
+        return (self.build / 'ps2launcher').read_text().strip()
+
+    def test_update(self):
+        status, text = self.update('--check')
+        self.assertEqual((status, text.split()[:2]), (0, ['Current', 'version']))
+        self.release('two')
+        self.release('three')
+        self.assertEqual(self.update('--check'), (0, 'Update: 2 changes\nVersion three\nVersion two\n'))
+        self.assertEqual(self.built(), 'launcher one')
+        status, text = self.update()
+        self.assertEqual(status, 0, text)
+        self.assertEqual(self.built(), 'ps2launcher three')
+        self.assertEqual((self.build / 'ps2ctl').read_text().strip(), 'ps2ctl three')
+        self.assertFalse((self.build / 'update-pending.txt').exists())
+        self.assertFalse(list(self.build.glob('update-git-*')))
+
+    def test_failed_build(self):
+        self.release('two')
+        (self.build / 'fail').write_text('')
+        status, text = self.update()
+        self.assertEqual(status, 1)
+        self.assertIn('stay as they were', text)
+        self.assertEqual(self.built(), 'launcher one')
+        # The source is new by now, but the programs are not.
+        self.assertEqual(self.update('--check'), (0, 'Update: the last one was not finished\n'))
+        (self.build / 'fail').unlink()
+        self.assertEqual(self.update()[0], 0)
+        self.assertEqual(self.built(), 'ps2launcher two')
+
+    def test_own_changes_stay(self):
+        self.release('two')
+        (self.root / 'version').write_text('mine')
+        status, text = self.update()
+        self.assertEqual((status, 'version' in text), (1, True))
+        self.assertEqual((self.root / 'version').read_text(), 'mine')
+        self.git(self.root, 'commit', '-aqm', 'Mine')
+        status, text = self.update()
+        self.assertEqual((status, 'commits of your own' in text), (1, True))
+        self.assertEqual((self.root / 'version').read_text(), 'mine')
+        self.assertEqual(self.built(), 'launcher one')
+
+    def test_rewritten_history(self):
+        self.release('one again', '--amend')
+        self.assertIn('1 change', self.update('--check')[1])
+        status, text = self.update()
+        self.assertEqual(status, 0, text)
+        self.assertEqual(self.built(), 'ps2launcher one again')
+
+    def test_nothing_to_update_from(self):
+        self.git(self.root, 'switch', '-q', '-c', 'local')
+        self.assertIn('only exists here', self.update('--check')[1])
+        self.git(self.online, 'branch', 'gone')
+        self.git(self.root, 'fetch', '-q')
+        self.git(self.root, 'switch', '-q', 'gone')
+        self.git(self.online, 'branch', '-D', 'gone')
+        self.assertIn('no longer online', self.update('--check')[1])
+        self.git(self.root, 'switch', '-q', 'main')
+        self.online.rename(self.tmp / 'offline')
+        status, text = self.update('--check')
+        self.assertEqual((status, text.splitlines()[0]), (1, 'Could not check for updates.'))
+
+
 class ServeTests(Case):
     def setUp(self):
         super().setUp()

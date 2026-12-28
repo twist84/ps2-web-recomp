@@ -125,6 +125,21 @@ std::string inherited_variable(const std::string& name)
     return {};
 }
 
+std::string start_separately(const std::vector<std::string>& arguments)
+{
+    std::vector<const char*> raw;
+    for (const auto& argument : arguments) { raw.push_back(argument.c_str()); }
+    raw.push_back(nullptr);
+    const auto options = SDL_CreateProperties();
+    SDL_SetPointerProperty(options, SDL_PROP_PROCESS_CREATE_ARGS_POINTER, raw.data());
+    SDL_SetBooleanProperty(options, SDL_PROP_PROCESS_CREATE_BACKGROUND_BOOLEAN, true);
+    SDL_Process* process = SDL_CreateProcessWithProperties(options);
+    const std::string problem = process ? "" : SDL_GetError();
+    SDL_DestroyProperties(options);
+    SDL_DestroyProcess(process);
+    return problem;
+}
+
 c_launcher_process::~c_launcher_process()
 {
     m_stop = true;

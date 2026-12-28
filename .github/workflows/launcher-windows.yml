@@ -8,6 +8,7 @@ on:
       - 'runtime/src/gs/gs.cpp'
       - 'runtime/include/ps2/state.hpp'
       - 'tests/launcher_*'
+      - 'tests/update_itself.sh'
       - '.github/workflows/launcher-windows.yml'
   workflow_dispatch:
 
@@ -43,6 +44,12 @@ jobs:
       - name: Open the window
         shell: bash
         run: ./build/windows/ps2launcher.exe --screenshot launcher.bmp && test -s launcher.bmp
+      # Outside the developer prompt, the way a launcher started from the desktop does it
+      - name: Update itself
+        shell: bash
+        run: |
+          tests/update_itself.sh build/windows
+          ./build/windows/ps2launcher.exe --screenshot updated.bmp && test -s updated.bmp
       - uses: actions/upload-artifact@v4
         with:
           name: launcher-windows
@@ -77,6 +84,8 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = Linux ]; then run="xvfb-run -a"; fi
           $run build/workbench/ps2launcher --screenshot launcher.bmp && test -s launcher.bmp
+      - name: Update itself
+        run: tests/update_itself.sh build/workbench
       - uses: actions/upload-artifact@v4
         with:
           name: launcher-${{ matrix.os }}

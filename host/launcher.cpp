@@ -11,6 +11,7 @@
 #include "patches.hpp"
 #include "path_text.hpp"
 #include "play_time.hpp"
+#include "self_update.hpp"
 
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -297,6 +298,11 @@ public:
     void feed_pads();
     // Files dropped on the window, all at once
     void dropped(const strings& paths);
+    // Looks for a newer version. Only says so when there is one or when it was asked to.
+    void look_for_update(bool asked);
+    bool looks_for_updates() const { return m_auto_update == 0; }
+    // This is the first start after an update.
+    void updated() { report("The launcher is up to date", false); }
     const ImVec4& clear_color() const { return m_clear_color; }
 
 private:
@@ -362,6 +368,11 @@ private:
     void import_game(bool confirmed);
     void apply_patch(bool then_play);
     void set_up(bool browser);
+    void looked_for_update(const c_launcher_process::s_result& result);
+    void update_launcher();
+    void restart();
+    // What the current command does, to begin a sentence with
+    std::string task() const;
 
     void label(const std::string& text, float x, float y, float w, float h, float size, ImU32 color);
     bool button(const char* text, float x, float y, float w, float h, bool accent = false, bool enabled = true);
@@ -450,6 +461,14 @@ private:
     c_launcher_process m_process;
     std::string m_command;
     std::string m_command_game;
+    // Looks for updates next to whatever else is going on.
+    c_launcher_process m_checker;
+    std::string m_check_text;
+    bool m_check_asked = false;
+    // What is new, or empty while there is no update
+    std::string m_update;
+    // 0 looks for updates at each start, 1 leaves it to the button.
+    int m_auto_update = 0;
     bool m_browser_setup = false;
     c_launcher_progress m_progress;
     c_launcher_notice m_notice;
@@ -497,6 +516,8 @@ c_launcher::c_launcher(SDL_Window* window, SDL_Renderer* renderer) : m_window(wi
     load_fonts();
     scale_changed();
 
+    if (self_update::stage(m_tool.parent_path()).empty()) { self_update::clean(m_tool.parent_path()); }
+    m_auto_update = first_line(m_preferences / "update-check.txt") == "off" ? 1 : 0;
     m_llvm = first_line(m_preferences / "llvm-root.txt");
     m_selected = first_line(m_preferences / "last-game.txt");
     clear_log("Build and game output will appear here.");
@@ -1092,6 +1113,7 @@ void c_launcher::start(const strings& args)
            command == "delete" ? "Deleting " + m_command_game :
            command == "port" ? "Importing " + m_command_game :
            command == "improve" ? "Improving " + m_command_game :
+           command == "update" ? "Updating the launcher" :
            m_browser_setup ? "Preparing native and browser tools" :
            command == "setup" ? "Preparing native tools" : "Building " + m_command_game, false);
 }
@@ -1105,6 +1127,15 @@ void c_launcher::update()
         {
             append_log(m_process.take());
             finish(*result);
+        }
+    }
+    if (m_checker.running())
+    {
+        m_check_text += m_checker.take();
+        if (const auto result = m_checker.finish())
+        {
+            m_check_text += m_checker.take();
+            looked_for_update(*result);
         }
     }
     std::vector<s_picked> results;
@@ -1130,15 +1161,27 @@ void c_launcher::cancel()
     m_process.stop();
 }
 
+std::string c_launcher::task() const
+{
+    return m_command == "setup" ? "The setup" : m_command == "update" ? "The update" :
+        m_command == "backup" ? "The backup of " + m_command_game : "Building " + m_command_game;
+}
+
 void c_launcher::cancelled()
 {
     m_next.clear();
+    if (const auto folder = m_tool.parent_path(); m_command == "update" && self_update::stage(folder) == "build")
+    {
+        self_update::restore(folder);
+        self_update::mark(folder, "source");
+    }
     // Windows can take a moment to let go of an ended program's files.
     for (int i = 0; !m_command_game.empty() && i < 20 && !game_files::remove_unfinished(m_root, m_command_game); ++i) { SDL_Delay(50); }
     load_library();
     if (m_page == e_page::patches && !m_selected.empty()) { show_patches(); }
     report(m_command == "backup" ? "Backup cancelled" :
            m_command == "setup" ? "Setup cancelled. Start it again to continue." :
+           m_command == "update" ? "Update cancelled. The launcher stays as it was." :
            m_command == "port" ? "Import cancelled. Import again to continue." :
            "Build cancelled. The next one continues from here.", false);
     m_closed = m_closing;
@@ -1171,8 +1214,7 @@ void c_launcher::finish(const c_launcher_process::s_result& result)
     {
         // A game that crashed was still played.
         if (m_command == "run") { select(m_selected); }
-        notify((m_command == "setup" ? "The setup" : m_command == "backup" ? "The backup of " + m_command_game : "Building " + m_command_game) +
-               " failed. The activity log says why.", true);
+        notify(task() + " failed. The activity log says why.", true);
         return error("Command failed (" + std::to_string(result.m_exit_code) + "). See the activity log.");
     }
     if (!m_next.empty())
@@ -1190,6 +1232,7 @@ void c_launcher::finish(const c_launcher_process::s_result& result)
         return start(next);
     }
     report("Ready", false);
+    if (m_command == "update") { return restart(); }
     if (m_command == "setup")
     {
         report(m_browser_setup ? "Native and browser tools ready" : "Native tools ready", false);
@@ -1504,6 +1547,61 @@ void c_launcher::apply_patch(bool then_play)
     start(args);
 }
 
+void c_launcher::look_for_update(bool asked)
+{
+    if (m_checker.running() || m_command == "update") { return; }
+    std::error_code ec;
+    fs::create_directories(m_preferences, ec);
+    m_check_text.clear();
+    m_check_asked = asked;
+    const auto problem = m_checker.start({path_text(m_tool), "update", "--check"}, {{"PATH", m_search_path}, {"PS2CTL_PROCESS_TREE", "1"}},
+                                         m_preferences / "launcher-update-check.log", wake);
+    if (!asked) { return; }
+    if (!problem.empty()) { return error(problem); }
+    report("Checking for updates...", false);
+}
+
+void c_launcher::looked_for_update(const c_launcher_process::s_result& result)
+{
+    constexpr std::string_view found = "Update: ";
+    while (m_check_text.ends_with('\n')) { m_check_text.pop_back(); }
+    m_update.clear();
+    if (!result.m_exit_code && m_check_text.starts_with(found))
+    {
+        // The count, and then the changes one per line
+        bool first = true;
+        for (const char ch : m_check_text.substr(found.size()))
+        {
+            if (ch != '\n') { m_update += ch; continue; }
+            m_update += first ? "\n\n  -  " : "\n  -  ";
+            first = false;
+        }
+    }
+    if (!m_check_asked) { return; }
+    report("Ready", false);
+    if (result.m_exit_code) { return explain("Updates", m_check_text.empty() ? "Could not check for updates." : m_check_text); }
+    if (m_update.empty()) { return report("You have the newest version", false); }
+    update_launcher();
+}
+
+void c_launcher::update_launcher()
+{
+    m_dialog = s_dialog{"Update", "An update is available: " + m_update + "\n\nThe launcher downloads it, rebuilds itself and starts again, "
+        "which can take a few minutes. Your games, saves and settings stay. A game is rebuilt the next time you play it.", "Update",
+        [this] { start({"update"}); }, "Not now"};
+}
+
+void c_launcher::restart()
+{
+    const auto program = m_tool.parent_path() / self_update::k_programs[1];
+    if (const auto problem = start_separately({path_text(program), "--updated"}); !problem.empty())
+    {
+        m_update.clear();
+        return explain("Update", "The update is ready. Close the launcher and start it again to use it.\n\n" + problem);
+    }
+    m_closed = true;
+}
+
 void c_launcher::set_up(bool browser)
 {
     strings args{"setup"};
@@ -1525,6 +1623,7 @@ bool c_launcher::can_close()
     {
         m_dialog = s_dialog{"PS2 Web Recomp", m_command == "backup" ? "A backup is still being made." :
             m_command == "setup" ? "The setup is still running. It continues from where it was when you start it again." :
+            m_command == "update" ? "An update is still being installed. Without it the launcher stays as it was." :
             "A game is still being built. The next build continues from where this one was.", "Stop and close", [this]
         {
             // It may have ended while the question was on screen.
@@ -1663,6 +1762,7 @@ void c_launcher::draw_header()
     label("PS2", 26, 14, 68, 46, k_title, k_mint);
     label("Web Recomp", 103, 17, 180, 42, k_normal, k_ink);
     const float x = m_width - k_width;
+    if (!m_update.empty() && button("Update", 200, 23, 84, 30, false, !busy())) { update_launcher(); }
     if (button("Library", x + 296, 18, 110, 40, m_page == e_page::library, !busy())) { open(e_page::library); }
     if (button("+ Add game", x + 416, 18, 124, 40, m_page == e_page::add_game, !busy())) { open(e_page::add_game); }
     if (button("Setup", x + 550, 18, 112, 40, m_page == e_page::settings, !busy())) { open(e_page::settings); }
@@ -2081,6 +2181,12 @@ void c_launcher::draw_settings()
           27, 230, edge - 27, 30, k_normal, k_muted);
     if (button("Set up native", 26, 296, 202, 50, true, !busy())) { set_up(false); }
     if (button("Set up native + browser", 240, 296, 244, 50, false, !busy())) { set_up(true); }
+    label("Updates", 520, 296, 74, 50, k_normal, k_muted);
+    if (combo("##updates", m_auto_update, 2, [](int i) { return std::string(i ? "Only when I ask" : "Check at each start"); }, 592, 305, 178, !busy()))
+    {
+        std::ofstream(m_preferences / "update-check.txt") << (m_auto_update ? "off" : "on") << '\n';
+    }
+    if (button("Check now", edge - 132, 301, 132, 40, false, !busy() && !m_checker.running())) { look_for_update(true); }
 }
 
 void c_launcher::draw_status()
@@ -2292,9 +2398,11 @@ bool save_screenshot(SDL_Renderer* renderer, const char* path)
     return saved;
 }
 
-int run(SDL_Window* window, SDL_Renderer* renderer, const char* screenshot)
+int run(SDL_Window* window, SDL_Renderer* renderer, const char* screenshot, bool updated)
 {
     c_launcher launcher(window, renderer);
+    if (updated) { launcher.updated(); }
+    if (!screenshot && !updated && launcher.looks_for_updates()) { launcher.look_for_update(false); }
     SDL_ShowWindow(window);
     // The interface settles over a few frames after each event, the longest being
     // the fade behind a dialog. It then stays as it is until the next one.
@@ -2388,7 +2496,9 @@ int main(int argc, char** argv)
 {
     // Draws the window once into a BMP file, which checks that it can start.
     const char* screenshot = argc == 3 && std::string_view(argv[1]) == "--screenshot" ? argv[2] : nullptr;
-    if (argc > 1 && !screenshot)
+    // How a launcher that updated itself starts the new one
+    const bool updated = argc == 2 && std::string_view(argv[1]) == "--updated";
+    if (argc > 1 && !screenshot && !updated)
     {
         SDL_Log("Usage: ps2launcher [--screenshot FILE.bmp]");
         return 2;
@@ -2417,7 +2527,7 @@ int main(int argc, char** argv)
     int result = 1;
     try
     {
-        result = run(window, renderer, screenshot);
+        result = run(window, renderer, screenshot, updated);
     }
     catch (const std::exception& ex)
     {

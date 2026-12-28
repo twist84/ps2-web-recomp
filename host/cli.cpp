@@ -23,6 +23,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -43,11 +44,15 @@
 #include <fcntl.h>
 #include <unistd.h>
 #endif
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 // These use the Windows headers the way they are set up above.
 #include "game_code.hpp"
 #include "game_files.hpp"
 #include "process_tree.hpp"
+#include "self_update.hpp"
 
 namespace
 {
@@ -89,6 +94,7 @@ void print_usage()
         "  backup <name>                              Create and verify a game ZIP\n"
         "  delete <name> --yes                        Permanently remove a game and its builds\n"
         "  doctor                                     Check local build tools\n"
+        "  update [--check]                           Download a newer version and rebuild ps2ctl and the launcher\n"
         "  setup [--native-only] [--gs-backend NAME] [--llvm ROOT]\n"
         "                                             Prepare the toolchain\n"
         "  disc <info|list|extract|modules|iso> ...   Inspect and extract disc images\n"
@@ -2462,6 +2468,171 @@ int port_game(int argc, char** argv, bool cached_only = false)
     }
 }
 
+// The folder this program is in
+fs::path program_directory()
+{
+#ifdef _WIN32
+    std::wstring path(32768, L'\0');
+    path.resize(GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size())));
+    return fs::path(path).parent_path();
+#elif defined(__APPLE__)
+    std::uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    std::string path(size, '\0');
+    if (_NSGetExecutablePath(path.data(), &size) != 0) return {};
+    return fs::weakly_canonical(fs::path(path.c_str())).parent_path();
+#else
+    std::error_code ec;
+    return fs::read_symlink("/proc/self/exe", ec).parent_path();
+#endif
+}
+
+struct s_git_result
+{
+    int m_status;
+    // Without the line break at the end
+    std::string m_text;
+};
+
+s_git_result run_git(std::vector<std::string> arguments)
+{
+    arguments.insert(arguments.begin(), "git");
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const c_temporary_directory work(program_directory() / ("update-git-" + std::to_string(stamp)));
+    const int status = run_process_to_file(arguments, work.path() / "output.txt");
+    std::ifstream input(work.path() / "output.txt");
+    std::string text{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    return {status, trim(std::move(text))};
+}
+
+// The cl.exe a build folder was set up with only works with the variables of
+// Visual Studio's developer prompt. Gives the script that sets them, if needed.
+std::optional<fs::path> developer_prompt([[maybe_unused]] const fs::path& build, [[maybe_unused]] std::string& architecture)
+{
+#ifdef _WIN32
+    if (const auto include = environment_value("INCLUDE"); include && !include->empty()) return std::nullopt;
+    constexpr std::string_view setting = "CMAKE_CXX_COMPILER:";
+    std::istringstream cache(cache_text(build));
+    for (std::string line; std::getline(cache, line);)
+    {
+        if (!line.starts_with(setting)) continue;
+        const fs::path compiler = trim(line.substr(line.find('=') + 1));
+        if (lowercase(compiler.filename().string()) != "cl.exe") return std::nullopt;
+        // <Visual Studio>/VC/Tools/MSVC/<version>/bin/Hostx64/x64/cl.exe
+        architecture = compiler.parent_path().filename().string();
+        fs::path root = compiler;
+        for (int i = 0; i < 8; ++i) root = root.parent_path();
+        const auto script = root / "Common7" / "Tools" / "VsDevCmd.bat";
+        if (fs::is_regular_file(script)) return script;
+        return std::nullopt;
+    }
+#endif
+    return std::nullopt;
+}
+
+int build_programs(const fs::path& build)
+{
+    std::vector<std::string> arguments{"cmake", "--build", build.string(), "--target", "ps2ctl"};
+    std::error_code ec;
+    // It was set aside if there was one.
+    if (!self_update::set_aside_before(build, self_update::k_programs[1]).empty()) arguments.emplace_back("ps2launcher");
+    std::string architecture;
+    const auto prompt = developer_prompt(build, architecture);
+    if (!prompt) return run_process(arguments);
+    const auto script = build / "update-build.cmd";
+    std::ofstream(script, std::ios::trunc) << "@echo off\n"
+                                              "call \"%~1\" -no_logo -arch=%~2 -host_arch=x64 || exit /b 1\n"
+                                              "cmake --build \"%~3\" --target %~4 %~5\n";
+    std::vector<std::string> line{script.string(), prompt->string(), architecture, build.string()};
+    line.insert(line.end(), arguments.begin() + 4, arguments.end());
+    const int result = run_process(line);
+    fs::remove(script, ec);
+    return result;
+}
+
+// The launcher reads the first word of the first line and shows the rest.
+int update_command(bool check_only)
+{
+    const auto problem = [](const std::string& text)
+    {
+        std::cerr << text << '\n';
+        return 1;
+    };
+    const fs::path build = program_directory();
+    if (!find_program("git")) return problem("Git is not installed or not on PATH. Updates are downloaded with it.");
+    if (!fs::is_regular_file(build / "CMakeCache.txt")) return problem("This ps2ctl is not in the folder it was built in, so it cannot update itself.");
+    // Nobody is there to answer.
+    const c_environment_scope quiet({{"GIT_TERMINAL_PROMPT", "0"}, {"GCM_INTERACTIVE", "never"}, {"LC_ALL", "C"}});
+    if (const auto top = run_git({"rev-parse", "--show-cdup"}); top.m_status != 0 || !top.m_text.empty())
+        return problem("Git does not know this folder as a copy made with git clone, so there is nothing to update from.\n" + top.m_text);
+    const auto branch = run_git({"symbolic-ref", "--short", "-q", "HEAD"});
+    if (branch.m_status != 0) return problem("No branch is checked out. Updates need one: git switch main");
+    const auto remote = run_git({"config", "branch." + branch.m_text + ".remote"});
+    const auto merge = run_git({"config", "branch." + branch.m_text + ".merge"});
+    const std::string switch_branch = "To get updates again, switch to the main one: git switch main";
+    if (remote.m_status != 0 || merge.m_status != 0 || !merge.m_text.starts_with("refs/heads/"))
+        return problem("The branch " + branch.m_text + " only exists here. " + switch_branch);
+    const auto listed = run_git({"ls-remote", "--exit-code", remote.m_text, merge.m_text});
+    if (listed.m_status == 2) return problem("The branch " + branch.m_text + " is no longer online. " + switch_branch);
+    if (listed.m_status != 0) return problem("Could not check for updates.\n" + listed.m_text);
+    const std::string online = "refs/remotes/" + remote.m_text + '/' + merge.m_text.substr(std::string_view("refs/heads/").size());
+    const auto fetched = run_git({"fetch", "--quiet", remote.m_text, '+' + merge.m_text + ':' + online});
+    if (fetched.m_status != 0) return problem("Could not download the update.\n" + fetched.m_text);
+
+    const bool contained = run_git({"merge-base", "--is-ancestor", online, "HEAD"}).m_status == 0;
+    const bool behind = !contained && run_git({"merge-base", "--is-ancestor", "HEAD", online}).m_status == 0;
+    // The online branch was rewritten, and this version is one it had before.
+    const bool replaced = !contained && !behind &&
+        run_git({"merge-base", "--fork-point", online, "HEAD"}).m_text == run_git({"rev-parse", "HEAD"}).m_text;
+    if (!contained && !behind && !replaced)
+        return problem("The branch " + branch.m_text + " has commits of your own that are not online. Combine them with the update: git pull");
+    const bool unfinished = !self_update::stage(build).empty();
+    if (check_only)
+    {
+        if (contained && !unfinished)
+        {
+            std::cout << "Current version " << run_git({"rev-parse", "--short", "HEAD"}).m_text << '\n';
+            return 0;
+        }
+        const auto count = run_git({"rev-list", "--count", "--no-merges", "HEAD.." + online}).m_text;
+        if (contained) std::cout << "Update: the last one was not finished\n";
+        else std::cout << "Update: " << count << (count == "1" ? " change\n" : " changes\n");
+        const auto subjects = run_git({"log", "--no-merges", "--format=%s", "-n", "8", "HEAD.." + online}).m_text;
+        if (!contained && !subjects.empty()) std::cout << subjects << '\n';
+        return 0;
+    }
+
+    if (!contained)
+    {
+        const auto changed = run_git({"status", "--porcelain", "--untracked-files=no"});
+        if (changed.m_status != 0 || !changed.m_text.empty())
+            return problem("These files were changed here, and an update would overwrite them. Commit or undo the changes first:\n" + changed.m_text);
+        std::cout << "Downloading the update...\n" << std::flush;
+        if (!self_update::mark(build, "source")) return problem("Cannot write to " + build.string());
+        const auto moved = run_git(replaced ? std::vector<std::string>{"reset", "--keep", online} :
+                                              std::vector<std::string>{"merge", "--ff-only", "--quiet", online});
+        if (moved.m_status != 0)
+        {
+            std::error_code ec;
+            if (!unfinished) fs::remove(self_update::marker(build), ec);
+            return problem("Could not apply the update.\n" + moved.m_text);
+        }
+    }
+    std::cout << "Building the launcher...\n" << std::flush;
+    if (!self_update::mark(build, "build") || !self_update::set_aside(build))
+        return problem("Could not replace the running programs in " + build.string());
+    if (build_programs(build) != 0)
+    {
+        self_update::restore(build);
+        self_update::mark(build, "source");
+        return problem("The new version could not be built, so the programs stay as they were. Run ps2ctl update to try again.");
+    }
+    std::error_code ec;
+    fs::remove(self_update::marker(build), ec);
+    std::cout << "Updated to " << run_git({"rev-parse", "--short", "HEAD"}).m_text << '\n';
+    return 0;
+}
+
 int list_games()
 {
     const fs::path directory = g_root / "games";
@@ -3779,6 +3950,13 @@ int main_impl(int argc, char** argv)
     }
     if (command == "doctor") return doctor();
     if (command == "port") return port_game(argc, argv);
+    if (command == "update")
+    {
+        const bool check = argc == 3 && std::string_view(argv[2]) == "--check";
+        if (argc == 2 || check) return update_command(check);
+        std::cerr << "Usage: ps2ctl update [--check]\n";
+        return 2;
+    }
     if (command == "improve")
     {
         if (argc == 3) return improve_game(argv[2]);

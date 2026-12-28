@@ -18,6 +18,10 @@ struct SDL_Process;
 // search path Path and takes any spelling, but SDL only finds the exact one.
 std::string inherited_variable(const std::string& name);
 
+// Starts a program that goes on when the launcher ends. The text is empty on
+// success and describes the problem otherwise.
+std::string start_separately(const std::vector<std::string>& arguments);
+
 // Runs one command at a time without a console window. A thread copies what the
 // command prints, on either stream, to a log file and to take().
 class c_launcher_process
