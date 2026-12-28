@@ -46,6 +46,7 @@
 #include <fstream>
 #include <functional>
 #include <future>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -83,6 +84,8 @@ constexpr int k_cover_pixels = 1200;
 // The place for a quick save's picture
 constexpr float k_slot_width = 200, k_slot_height = 150;
 constexpr float k_shot_width = 428, k_shot_height = 232;
+// A game in the cover view: a picture with a little room around it, and the title below
+constexpr float k_card_width = 168, k_card_height = 170, k_card_picture = 134, k_card_edge = 4, k_card_gap = 12;
 
 constexpr std::array k_graphics_names{"PS2_SCALE", "PS2_TEXTURE_UPSCALE", "PS2_SPRITE_CLAMP", "PS2_EDGE_AA", "PS2_NO_DEINTERLACE"};
 // The first follows the game's patch, which ps2ctl knows.
@@ -123,6 +126,16 @@ struct s_picked
     std::string m_problem;
     // Where several can be chosen
     std::vector<std::string> m_paths;
+};
+
+// A picture in the cover view, and the file it was made from
+struct s_thumbnail
+{
+    SDL_Texture* m_picture = nullptr;
+    fs::path m_path;
+    fs::file_time_type m_time{};
+    // Whether that is still the right file
+    bool m_checked = false;
 };
 
 // Sections of a PNACH file to choose from.
@@ -303,6 +316,8 @@ public:
     // Only plays this game, as a shortcut on the desktop asks for.
     void play_alone(const std::string& game);
     // A game that was started alone needs no window, unless it has to be built first or something went wrong.
+    // Whether pictures are still to be loaded
+    bool unfinished() const { return shows_covers() && m_thumbnails_wait; }
     bool wants_window() const;
     // Whether the command's progress is shown, with its clock and a way to cancel. A game that is played has none.
     bool measured() const;
@@ -333,6 +348,9 @@ private:
     bool busy() const { return m_process.running() || moving(); }
     float px(float value) const { return value * m_scale; }
     float right() const { return m_width - k_margin; }
+    bool shows_covers() const { return m_page == e_page::library && m_cover_view; }
+    // The covers take the place of the log, so the status moves down to the window's edge.
+    float status_top() const { return shows_covers() ? m_height - 61 : 403; }
 
     void load_fonts();
     void report(std::string text, bool failed);
@@ -442,6 +460,11 @@ private:
     void draw_header();
     void draw_library();
     void draw_games();
+    void draw_covers();
+    void draw_play_buttons(float y);
+    void use_game(const std::string& game, bool chosen);
+    void check_thumbnail(const std::string& game, s_thumbnail& thumbnail);
+    void forget_thumbnails();
     void draw_search();
     void draw_game_menu();
     void draw_banner();
@@ -475,16 +498,19 @@ private:
     const char* m_focus = nullptr;
     std::vector<library_view::s_game> m_games;
     library_view::e_order m_order = library_view::e_order::name;
+    bool m_cover_view = false;
     std::string m_search;
     std::string m_selected;
     std::string m_summary;
     // Empty until the game has been played with a player that keeps it
-    std::string m_played;
+    std::string m_played, m_played_short;
     // Code found by playing that is not translated yet
     std::size_t m_new_code = 0;
     // Null without a cover and anything that could stand in for it
     SDL_Texture* m_cover = nullptr;
     bool m_cover_chosen = false;
+    std::map<std::string, s_thumbnail> m_thumbnails;
+    bool m_thumbnails_wait = false;
     bool m_reveal_selected = false;
     bool m_open_game_menu = false;
     ImVec2 m_menu_position;
@@ -622,6 +648,7 @@ c_launcher::c_launcher(SDL_Window* window, SDL_Renderer* renderer) : m_window(wi
     m_llvm = first_line(m_preferences / "llvm-root.txt");
     m_selected = first_line(m_preferences / "last-game.txt");
     m_order = library_view::order_from(first_line(m_preferences / "library-order.txt"));
+    m_cover_view = first_line(m_preferences / "library-view.txt") == "covers";
     clear_log("Build and game output will appear here.");
     load_library();
     if (!m_selected.empty()) { show(e_page::library, "Play"); }
@@ -636,6 +663,7 @@ c_launcher::~c_launcher()
     m_stop_measuring = true;
     if (m_measurer.joinable()) { m_measurer.join(); }
     SDL_DestroyTexture(m_cover);
+    forget_thumbnails();
     SDL_DestroyTexture(m_slot_picture);
     SDL_DestroyTexture(m_shot_picture);
     for (auto* pad : m_pads) { SDL_CloseGamepad(pad); }
@@ -736,7 +764,11 @@ void c_launcher::scale_changed()
     style.FontSizeBase = k_normal;
     style.FontScaleDpi = m_scale;
     ImGui::GetStyle() = style;
-    if (!opening) { load_cover(); }
+    if (!opening)
+    {
+        forget_thumbnails();
+        load_cover();
+    }
 }
 
 void c_launcher::report(std::string text, bool failed)
@@ -782,6 +814,7 @@ void c_launcher::load_library()
         m_games.push_back({name, shown.empty() ? name : shown, played.m_seconds, played.m_last});
     }
     library_view::sort(m_games, m_order);
+    for (auto& [game, thumbnail] : m_thumbnails) { thumbnail.m_checked = false; }
     if (std::none_of(m_games.begin(), m_games.end(), [this](const auto& game) { return game.m_id == m_selected; }))
     {
         m_selected = m_games.empty() ? "" : m_games.front().m_id;
@@ -806,6 +839,7 @@ void c_launcher::select(const std::string& game)
     m_selected = game;
     m_summary.clear();
     m_played.clear();
+    m_played_short.clear();
     m_new_code = 0;
     m_can_continue = false;
     load_cover();
@@ -815,6 +849,7 @@ void c_launcher::select(const std::string& game)
     if (const auto played = play_time::read(m_root / "games" / text_path(game)); played.m_last)
     {
         m_played = duration_text(played.m_seconds) + " played    /    Last played " + day_text(played.m_last);
+        m_played_short = duration_text(played.m_seconds) + "    /    " + day_text(played.m_last);
     }
     m_new_code = game_code::untranslated(m_root / "games" / text_path(game), m_root / "generated" / text_path(game)).value_or(0);
     int recordings = 0;
@@ -837,6 +872,7 @@ void c_launcher::load_cover()
     m_cover = nullptr;
     m_cover_chosen = false;
     if (m_selected.empty()) { return; }
+    if (const auto thumbnail = m_thumbnails.find(m_selected); thumbnail != m_thumbnails.end()) { thumbnail->second.m_checked = false; }
     const auto game = m_root / "games" / text_path(m_selected);
     const auto first = [this](const std::vector<fs::path>& pictures)
     {
@@ -2529,6 +2565,13 @@ void c_launcher::open_game_menu(ImVec2 position)
 
 void c_launcher::draw_search()
 {
+    int view = m_cover_view ? 1 : 0;
+    if (combo("##view", view, 2, [](int i) -> std::string { return i == 0 ? "List" : "Covers"; }, 26, 79, 92, !busy()))
+    {
+        m_cover_view = view == 1;
+        m_reveal_selected = true;
+        std::ofstream(m_preferences / "library-view.txt") << (m_cover_view ? "covers" : "list") << '\n';
+    }
     int order = static_cast<int>(m_order);
     const auto order_text = [](int i) -> std::string { return i == 0 ? "By name" : i == 1 ? "Last played" : "Play time"; };
     if (combo("##order", order, 3, order_text, 126, 79, 124, !busy()))
@@ -2540,7 +2583,7 @@ void c_launcher::draw_search()
     }
     const bool shortcut = !busy() && !m_dialog && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup) &&
         ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_F);
-    ImGui::SetCursorPos({px(k_margin), px(114)});
+    ImGui::SetCursorPos({px(m_cover_view ? 258.0f : k_margin), px(m_cover_view ? 79.0f : 114.0f)});
     ImGui::SetNextItemWidth(px(224));
     ImGui::BeginDisabled(busy());
     if (shortcut) { ImGui::SetKeyboardFocusHere(); }
@@ -2563,12 +2606,57 @@ void c_launcher::draw_search()
     if ((entered || down) && std::any_of(m_games.begin(), m_games.end(), shown)) { m_focus = "##games"; }
 }
 
+// What the mouse and the keys do with the game that was just drawn, in the list or among the covers
+void c_launcher::use_game(const std::string& game, bool chosen)
+{
+    const auto& g = *ImGui::GetCurrentContext();
+    bool arrived = false;
+    if (chosen && m_focus && std::string_view(m_focus) == "##games")
+    {
+        ImGui::SetFocusID(ImGui::GetItemID(), ImGui::GetCurrentWindow());
+        ImGui::SetNavCursorVisible(true);
+        m_focus = nullptr;
+        arrived = true;
+    }
+    // The key that led here must not play the game as well.
+    const bool focused = ImGui::IsItemFocused() && !arrived;
+    const bool hovered = ImGui::IsItemHovered();
+    if (chosen && m_reveal_selected)
+    {
+        ImGui::SetScrollHereY();
+        m_reveal_selected = false;
+    }
+    if (hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) { play(false); }
+    if (focused && !busy())
+    {
+        if (!m_cover_view && (ImGui::IsKeyPressed(ImGuiKey_RightArrow, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight, false))) { m_focus = "Play"; }
+        if (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false) ||
+            ImGui::IsKeyPressed(ImGuiKey_NavGamepadActivate, false))
+        {
+            play(false);
+        }
+        if (ImGui::IsKeyPressed(ImGuiKey_F2, false))
+        {
+            show_rename();
+        }
+        if (ImGui::IsKeyPressed(ImGuiKey_Menu, false) ||
+            (ImGui::GetIO().KeyShift && ImGui::IsKeyPressed(ImGuiKey_F10, false)))
+        {
+            open_game_menu({ImGui::GetItemRectMin().x + px(18), ImGui::GetItemRectMax().y});
+        }
+    }
+    if (hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right))
+    {
+        if (!chosen) { select(game); }
+        open_game_menu(ImGui::GetMousePos());
+    }
+}
+
 void c_launcher::draw_games()
 {
     draw_search();
     ImGui::SetCursorPos({px(k_margin), px(150)});
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
-    const auto& g = *ImGui::GetCurrentContext();
     ImGui::BeginChild("games", {px(224), px(206)}, ImGuiChildFlags_NavFlattened);
     ImGui::BeginDisabled(busy());
     bool any = false;
@@ -2578,51 +2666,12 @@ void c_launcher::draw_games()
         any = true;
         const auto& game = m_games[i].m_id;
         const bool chosen = game == m_selected;
-        bool arrived = false;
         ImGui::PushID(game.c_str());
         if (row(m_games[i].m_title, chosen, px(40), 8, ImGuiSelectableFlags_SelectOnNav | ImGuiSelectableFlags_AllowDoubleClick) && !chosen)
         {
             select(game);
         }
-        if (chosen && m_focus && std::string_view(m_focus) == "##games")
-        {
-            ImGui::SetFocusID(ImGui::GetItemID(), ImGui::GetCurrentWindow());
-            ImGui::SetNavCursorVisible(true);
-            m_focus = nullptr;
-            arrived = true;
-        }
-        // The key that led here must not play the game as well.
-        const bool focused = ImGui::IsItemFocused() && !arrived;
-        const bool hovered = ImGui::IsItemHovered();
-        if (chosen && m_reveal_selected)
-        {
-            ImGui::SetScrollHereY();
-            m_reveal_selected = false;
-        }
-        if (hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) { play(false); }
-        if (focused && !busy())
-        {
-            if (ImGui::IsKeyPressed(ImGuiKey_RightArrow, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight, false)) { m_focus = "Play"; }
-            if (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false) ||
-                ImGui::IsKeyPressed(ImGuiKey_NavGamepadActivate, false))
-            {
-                play(false);
-            }
-            if (ImGui::IsKeyPressed(ImGuiKey_F2, false))
-            {
-                show_rename();
-            }
-            if (ImGui::IsKeyPressed(ImGuiKey_Menu, false) ||
-                (ImGui::GetIO().KeyShift && ImGui::IsKeyPressed(ImGuiKey_F10, false)))
-            {
-                open_game_menu({ImGui::GetItemRectMin().x + px(18), ImGui::GetItemRectMax().y});
-            }
-        }
-        if (hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right))
-        {
-            if (!chosen) { select(game); }
-            open_game_menu(ImGui::GetMousePos());
-        }
+        use_game(game, chosen);
         ImGui::PopID();
     }
     ImGui::EndDisabled();
@@ -2733,22 +2782,138 @@ void c_launcher::draw_banner()
     }
 }
 
+void c_launcher::forget_thumbnails()
+{
+    for (auto& [game, thumbnail] : m_thumbnails) { SDL_DestroyTexture(thumbnail.m_picture); }
+    m_thumbnails.clear();
+}
+
+// Loads the game's picture if there is another one than before.
+void c_launcher::check_thumbnail(const std::string& game, s_thumbnail& thumbnail)
+{
+    thumbnail.m_checked = true;
+    const auto folder = m_root / "games" / text_path(game);
+    auto pictures = game_cover::chosen(folder);
+    const auto others = game_cover::stand_ins(folder);
+    pictures.insert(pictures.end(), others.begin(), others.end());
+    const auto path = pictures.empty() ? fs::path() : pictures.front();
+    std::error_code ec;
+    const auto time = path.empty() ? fs::file_time_type{} : fs::last_write_time(path, ec);
+    if (path == thumbnail.m_path && time == thumbnail.m_time) { return; }
+    SDL_DestroyTexture(thumbnail.m_picture);
+    thumbnail = {nullptr, path, time, true};
+    for (const auto& picture : pictures)
+    {
+        thumbnail.m_picture = load_picture(picture, k_card_width - 2 * k_card_edge, k_card_picture);
+        if (thumbnail.m_picture) { break; }
+    }
+}
+
+void c_launcher::draw_covers()
+{
+    draw_search();
+    std::erase_if(m_thumbnails, [this](const auto& entry)
+    {
+        if (std::any_of(m_games.begin(), m_games.end(), [&entry](const auto& game) { return game.m_id == entry.first; })) { return false; }
+        SDL_DestroyTexture(entry.second.m_picture);
+        return true;
+    });
+    const float inside = right() - k_margin, height = status_top() - 64 - 12 - 118;
+    const int columns = static_cast<int>((inside + k_card_gap) / (k_card_width + k_card_gap));
+    const float step = (inside - k_card_width) / static_cast<float>(columns - 1);
+    ImGui::SetCursorPos({px(k_margin), px(118)});
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, k_background);
+    // The scroll bar goes beside the cards.
+    ImGui::BeginChild("covers", {px(inside + 6) + ImGui::GetStyle().ScrollbarSize, px(height)}, ImGuiChildFlags_NavFlattened);
+    ImGui::BeginDisabled(busy());
+    auto* list = ImGui::GetWindowDrawList();
+    const float density = SDL_GetWindowPixelDensity(m_window);
+    // Pictures come in a few at a time, so that a large library does not hold up the window.
+    const Uint64 until = SDL_GetTicks() + 10;
+    m_thumbnails_wait = false;
+    int count = 0;
+    for (const auto& game : m_games)
+    {
+        if (!library_view::matches(game, m_search)) { continue; }
+        const auto& id = game.m_id;
+        const auto& name = game.m_title;
+        const int column = count % columns, line = count / columns;
+        ++count;
+        const bool chosen = id == m_selected;
+        ImGui::PushID(id.c_str());
+        ImGui::SetCursorPos({std::floor(px(static_cast<float>(column) * step)), px(static_cast<float>(line) * (k_card_height + k_card_gap))});
+        const auto from = ImGui::GetCursorScreenPos();
+        const ImVec2 size{px(k_card_width), px(k_card_height)}, to{from.x + size.x, from.y + size.y};
+        list->AddRectFilled(from, to, ImGui::GetColorU32(k_panel));
+        if (ImGui::Selectable("##card", chosen, ImGuiSelectableFlags_SelectOnNav | ImGuiSelectableFlags_AllowDoubleClick, size) && !chosen) { select(id); }
+        use_game(id, chosen);
+        ImGui::PopID();
+        if (!ImGui::IsRectVisible(from, to)) { continue; }
+        auto& thumbnail = m_thumbnails[id];
+        if (!thumbnail.m_checked)
+        {
+            if (SDL_GetTicks() < until) { check_thumbnail(id, thumbnail); }
+            else { m_thumbnails_wait = true; }
+        }
+        const ImVec2 middle{(from.x + to.x) / 2, from.y + px(k_card_edge + k_card_picture / 2)};
+        if (thumbnail.m_picture)
+        {
+            const ImVec2 half{static_cast<float>(thumbnail.m_picture->w) / density / 2, static_cast<float>(thumbnail.m_picture->h) / density / 2};
+            list->AddImage(static_cast<ImTextureID>(reinterpret_cast<std::intptr_t>(thumbnail.m_picture)), {middle.x - half.x, middle.y - half.y},
+                           {middle.x + half.x, middle.y + half.y}, {0, 0}, {1, 1}, ImGui::GetColorU32(IM_COL32_WHITE));
+        }
+        else if (thumbnail.m_checked)
+        {
+            // The title's first letter, which can be more than one byte
+            std::size_t end = 1;
+            while (end < name.size() && (static_cast<unsigned char>(name[end]) & 0xc0) == 0x80) { ++end; }
+            const auto letter = name.substr(0, end);
+            auto* font = ImGui::GetFont();
+            const auto area = font->CalcTextSizeA(px(k_title), FLT_MAX, 0, letter.c_str());
+            list->AddText(font, px(k_title), {middle.x - area.x / 2, middle.y - area.y / 2}, ImGui::GetColorU32(k_muted), letter.c_str());
+        }
+        const float top = from.y + px(k_card_edge + k_card_picture) + std::floor((px(k_card_height - k_card_edge - k_card_picture) - ImGui::GetFontSize()) / 2);
+        ImGui::PushStyleColor(ImGuiCol_Text, chosen ? k_mint : k_ink);
+        ImGui::RenderTextEllipsis(list, {from.x + px(8), top}, {to.x - px(8), to.y}, to.x - px(8), name.data(), name.data() + name.size(), nullptr);
+        ImGui::PopStyleColor();
+    }
+    ImGui::EndDisabled();
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar();
+    if (!count) { label(m_games.empty() ? "Add your first game: choose Add game, or drop a disc image here." : "No game has this name.", 27, 124, inside, 28, k_normal, k_muted); }
+}
+
 void c_launcher::draw_library()
 {
-    label("YOUR GAMES", 27, 84, 96, 24, k_small, k_muted);
-    draw_games();
+    // A choice in here shows from the next frame on.
+    const bool covers = m_cover_view;
+    if (covers) { draw_covers(); }
+    else { draw_games(); }
     const auto& g = *ImGui::GetCurrentContext();
     const auto button_name = [this](SDL_GamepadButton button) { return controls::pad_names({{}, {{0, button}}}, first_pad()); };
     label(m_pads.empty() || g.NavInputSource != ImGuiInputSource_Gamepad ? "Right-click for game actions" :
-          button_name(SDL_GAMEPAD_BUTTON_NORTH) + " for game actions", 27, 365, 239, 24, k_small, k_muted);
-    draw_banner();
+          button_name(SDL_GAMEPAD_BUTTON_NORTH) + " for game actions", covers ? 498.0f : 27.0f, covers ? 81.0f : 365.0f, 239, 24, k_small, k_muted);
+    const float y = covers ? status_top() - 64 : 301;
+    if (!covers) { draw_banner(); }
+    else if (!m_selected.empty())
+    {
+        label(title(m_selected), 27, y + (m_played.empty() ? 12.0f : 2.0f), 236, 28, k_normal, k_ink);
+        label(m_played_short, 27, y + 27, 236, 22, k_small, k_muted);
+    }
+    draw_play_buttons(y);
+}
+
+void c_launcher::draw_play_buttons(float y)
+{
     const bool ready = !busy() && !m_selected.empty();
     if (ready && !m_occupied && !m_dialog && ImGui::IsKeyPressed(ImGuiKey_NavGamepadContextMenu, false))
     {
         const auto origin = ImGui::GetWindowPos();
-        open_game_menu({origin.x + px(272), origin.y + px(89)});
+        open_game_menu({origin.x + px(272), origin.y + px(m_cover_view ? 118.0f : 89.0f)});
     }
-    if (button("Play", 272, 301, m_can_continue ? 84.0f : 118.0f, 52, true, ready)) { play(false); }
+    if (button("Play", 272, y, m_can_continue ? 84.0f : 118.0f, 52, true, ready)) { play(false); }
     // The list is too far up for the interface to find it to the left.
     if (ImGui::IsItemFocused() && !m_occupied &&
         (ImGui::IsKeyPressed(ImGuiKey_LeftArrow, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft, false)))
@@ -2758,14 +2923,14 @@ void c_launcher::draw_library()
     // Continue only takes room when there is something to continue.
     struct s_place { float m_x, m_w; };
     const auto place = [this](float x, float w, float narrow_x, float narrow_w) { return m_can_continue ? s_place{narrow_x, narrow_w} : s_place{x, w}; };
-    if (m_can_continue && button("Continue", 364, 301, 100, 52, false, ready)) { play_from(quick_saves::k_continue); }
+    if (m_can_continue && button("Continue", 364, y, 100, 52, false, ready)) { play_from(quick_saves::k_continue); }
     const auto full = place(398, 110, 472, 102), patch = place(516, 100, 582, 82), web = place(624, 94, 672, 82),
         build = place(726, 92, 762, 82), folder = place(826, 88, 852, 62);
-    if (button("Fullscreen", full.m_x, 301, full.m_w, 52, false, ready)) { play(true); }
-    if (button("Patches", patch.m_x, 301, patch.m_w, 52, false, ready)) { show_patches(); }
-    if (button("Browser", web.m_x, 301, web.m_w, 52, false, ready)) { play_in_browser(); }
-    if (button("Rebuild", build.m_x, 301, build.m_w, 52, false, ready)) { start({"build", m_selected, "--native"}); }
-    if (button("Folder", folder.m_x, 301, folder.m_w, 52, false, ready) && !open_path(m_root / "games" / text_path(m_selected)))
+    if (button("Fullscreen", full.m_x, y, full.m_w, 52, false, ready)) { play(true); }
+    if (button("Patches", patch.m_x, y, patch.m_w, 52, false, ready)) { show_patches(); }
+    if (button("Browser", web.m_x, y, web.m_w, 52, false, ready)) { play_in_browser(); }
+    if (button("Rebuild", build.m_x, y, build.m_w, 52, false, ready)) { start({"build", m_selected, "--native"}); }
+    if (button("Folder", folder.m_x, y, folder.m_w, 52, false, ready) && !open_path(m_root / "games" / text_path(m_selected)))
     {
         error(std::string("Could not open the folder: ") + SDL_GetError());
     }
@@ -3192,10 +3357,13 @@ void c_launcher::draw_settings()
 void c_launcher::draw_status()
 {
     const bool serving = m_process.running() && m_command == "serve";
-    const float edge = right();
+    const float edge = right(), y = status_top();
+    // Next to the covers there is no log to follow.
+    const bool covers = shows_covers();
+    const float third = edge - (covers ? 264.0f : 458.0f);
     const bool measuring = measured();
     const bool failed = !m_process.running() && !m_failure.empty();
-    const float width = edge - (serving || measuring || failed ? 458 : 312) - 39;
+    const float width = (serving || measuring || failed ? third : edge - (covers ? 118.0f : 312.0f)) - 39;
     if (measuring)
     {
         const auto time = clock_now();
@@ -3203,7 +3371,7 @@ void c_launcher::draw_status()
         const auto stage = m_command == "run" && m_progress.stage().empty() ? "Updating the game" : m_progress.stage();
         const auto place = m_batch ? "Game " + std::to_string(m_batch->m_started) + " of " + std::to_string(m_batch->m_total) + "    /    " : std::string();
         label(m_cancelled ? "Cancelling..." : place + (stage.empty() ? m_status : m_command_game.empty() ? stage : m_command_game + "    /    " + stage),
-              27, 401, width, 20, k_normal, k_mint);
+              27, y - 2, width, 20, k_normal, k_mint);
         std::string text;
         if (m_progress.total())
         {
@@ -3211,26 +3379,26 @@ void c_launcher::draw_status()
                 std::to_string(m_progress.done()) + " of " + std::to_string(m_progress.total()) + "    /    ";
         }
         if (const auto left = m_progress.remaining(time)) { text += c_launcher_progress::remaining_text(*left) + "    /    "; }
-        label(text + clock_text(m_progress.elapsed(time)) + " so far", 27, 420, width, 18, k_small, k_muted);
+        label(text + clock_text(m_progress.elapsed(time)) + " so far", 27, y + 17, width, 18, k_small, k_muted);
         const auto origin = ImGui::GetWindowPos();
         const auto bar = [&](float from, float to, ImU32 color)
         {
-            ImGui::GetWindowDrawList()->AddRectFilled({origin.x + px(27 + width * from), origin.y + px(440)},
-                                                      {origin.x + px(27 + width * to), origin.y + px(444)}, color, px(2));
+            ImGui::GetWindowDrawList()->AddRectFilled({origin.x + px(27 + width * from), origin.y + px(y + 37)},
+                                                      {origin.x + px(27 + width * to), origin.y + px(y + 41)}, color, px(2));
         };
         bar(0, 1, k_field);
         if (m_progress.done()) { bar(0, m_progress.fraction(), k_mint); }
-        if (button("Cancel##command", edge - 458, 403, 136, 36, false, !m_cancelled)) { cancel(); }
+        if (button("Cancel##command", third, y, 136, 36, false, !m_cancelled)) { cancel(); }
     }
-    else { label(m_status, 27, 403, width, 38, k_normal, m_failed ? k_problem : k_mint); }
-    if (failed && button("Copy report", edge - 458, 403, 136, 36, false, !m_reporter.running())) { prepare_report(); }
-    if (serving && button("Stop server", edge - 458, 403, 136, 36)) { m_process.stop(); }
-    if (button(m_following ? "Follow output (on)##follow" : "Follow output (off)##follow", edge - 312, 403, 184, 36, m_following))
+    else { label(m_status, 27, y, width, 38, k_normal, m_failed ? k_problem : k_mint); }
+    if (failed && button("Copy report", third, y, 136, 36, false, !m_reporter.running())) { prepare_report(); }
+    if (serving && button("Stop server", third, y, 136, 36)) { m_process.stop(); }
+    if (!covers && button(m_following ? "Follow output (on)##follow" : "Follow output (off)##follow", edge - 312, y, 184, 36, m_following))
     {
         m_following = !m_following;
         m_to_latest = m_following;
     }
-    if (button("Open log", edge - 118, 403, 118, 36, false, !m_log_path.empty()) && !open_path(m_log_path))
+    if (button("Open log", edge - 118, y, 118, 36, false, !m_log_path.empty()) && !open_path(m_log_path))
     {
         error(std::string("Could not open the log: ") + SDL_GetError());
     }
@@ -3388,7 +3556,7 @@ void c_launcher::draw()
     case e_page::screenshots: draw_screenshots(); break;
     }
     draw_status();
-    draw_log();
+    if (!shows_covers()) { draw_log(); }
     draw_game_menu();
     draw_dialog();
     turn_page();
@@ -3488,6 +3656,7 @@ int run(SDL_Window* window, SDL_Renderer* renderer, const char* screenshot, bool
         launcher.feed_pads();
         ImGui::NewFrame();
         launcher.draw();
+        if (launcher.unfinished()) { frames = std::max(frames, 1); }
         ImGui::Render();
         const auto& scale = ImGui::GetIO().DisplayFramebufferScale;
         SDL_SetRenderScale(renderer, scale.x, scale.y);

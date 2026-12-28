@@ -140,7 +140,9 @@ Playing often reaches code that the import missed. It runs right away, only slow
 
 The library also shows how long you have played each game and when you last did. The native player keeps both in `games/<name>/play-time.txt`, however it was started, and leaves out the time a game is paused. Earlier play and the browser page are not counted.
 
-The list can be in order of name, last play or play time. The search box above it, also reached with **Ctrl+F**, finds games by any part of their title or ID. Enter or the down arrow goes on to the list, and Escape empties the box.
+The box at the top left switches between the list and **Covers**, which shows every game with its picture. The activity log then makes room for the covers. **Open log** still opens it, and the other pages show it as before.
+
+The games can be in order of name, last play or play time. The search box, also reached with **Ctrl+F**, finds games by any part of their title or ID. Enter or the down arrow goes on to the games, and Escape empties the box.
 
 To give a game a cover, drop a PNG, JPEG or BMP picture on the window while the game is selected, or use **Choose cover** in its menu. The launcher keeps a copy as `games/<name>/cover.png` and never looks for covers online. A game without a cover shows its newest screenshot, or the picture of its newest quick save. A disc image dropped on the window opens **Add game** with it filled in, and a PNACH file opens **Patches**.
 
