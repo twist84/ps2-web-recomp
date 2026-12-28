@@ -7,6 +7,7 @@
 #include "web_server.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <cctype>
 #include <charconv>
@@ -50,6 +51,7 @@
 
 // These use the Windows headers the way they are set up above.
 #include "card_files.hpp"
+#include "disk_space.hpp"
 #include "game_code.hpp"
 #include "game_files.hpp"
 #include "game_title.hpp"
@@ -96,6 +98,8 @@ void print_usage()
         "  saves <name> [restore|import|export FILE]  List, put back or exchange memory cards\n"
         "  backup <name>                              Create and verify a game ZIP\n"
         "  delete <name> --yes                        Permanently remove a game and its builds\n"
+        "  space [<name> --remove-builds | --remove-leftovers [--yes]]\n"
+        "                                             Show what games take up on the disk, and free some of it\n"
         "  doctor                                     Check local build tools\n"
         "  version [name]                             Show what a report about a problem should mention\n"
         "  update [--check]                           Download a newer version and rebuild ps2ctl and the launcher\n"
@@ -3020,6 +3024,67 @@ void keep_card(const std::string& name)
     else if (kept == card_files::e_kept::failed) std::cerr << "Could not keep a copy of the memory card.\n";
 }
 
+int space_command(const std::vector<std::string>& args)
+{
+    try
+    {
+        if (args.size() == 2 && args[1] == "--remove-builds")
+        {
+            // Asks for the game first, so that a wrong name is not taken for one without builds.
+            game_files::data_directory(g_root, args[0]);
+            disk_space::remove_folders(game_files::build_folders(g_root, args[0]));
+            std::cout << "Removed the builds of " << args[0] << ". The next play or build compiles it again.\n";
+            return 0;
+        }
+        const bool remove = !args.empty() && args[0] == "--remove-leftovers";
+        if (remove ? args.size() > 2 || (args.size() == 2 && args[1] != "--yes") : !args.empty())
+        {
+            std::cerr << "Usage: ps2ctl space\n"
+                         "       ps2ctl space <name> --remove-builds       The next play compiles the game again\n"
+                         "       ps2ctl space --remove-leftovers [--yes]   Builds and code of games that are gone\n";
+            return 2;
+        }
+        const std::atomic<bool> stop = false;
+        if (remove)
+        {
+            const auto found = disk_space::leftovers(g_root);
+            if (found.empty())
+            {
+                std::cout << "There are no leftovers.\n";
+                return 0;
+            }
+            for (const auto& folder : found) std::cout << folder << '\n';
+            if (args.size() == 1)
+            {
+                std::cout << "Add --yes to remove these folders.\n";
+                return 0;
+            }
+            std::vector<fs::path> folders;
+            for (const auto& folder : found) folders.push_back(g_root / text_path(folder));
+            disk_space::remove_folders(folders);
+            std::cout << "Removed them.\n";
+            return 0;
+        }
+        const auto report = disk_space::measure(g_root, stop);
+        const auto line = [](const std::string& name, const std::string& data, const std::string& code, const std::string& builds)
+        {
+            std::cout << std::left << std::setw(30) << name << std::right << std::setw(12) << data << std::setw(12) << code << std::setw(12) << builds << '\n';
+        };
+        line("", "game files", "code", "builds");
+        for (const auto& game : report.m_games)
+            line(game.m_id, disk_space::bytes_text(game.m_data), disk_space::bytes_text(game.m_code), disk_space::bytes_text(game.m_builds));
+        std::cout << "Tools for all games: " << disk_space::bytes_text(report.m_tools) << "\nBackups: " << disk_space::bytes_text(report.m_backups)
+                  << "\nLeftovers: " << disk_space::bytes_text(report.m_leftover_bytes) << '\n';
+        for (const auto& folder : report.m_leftovers) std::cout << "  " << folder << '\n';
+        return 0;
+    }
+    catch (const std::exception& error)
+    {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}
+
 int saves_command(int argc, char** argv)
 {
     const std::string_view action = argc > 3 ? argv[3] : "list";
@@ -4049,6 +4114,7 @@ int main_impl(int argc, char** argv)
         }
     }
     if (command == "saves") return saves_command(argc, argv);
+    if (command == "space") return space_command({argv + 2, argv + argc});
     if (command == "doctor") return doctor();
     if (command == "version") return print_version(argc > 2 ? argv[2] : "");
     if (command == "port") return port_game(argc, argv);

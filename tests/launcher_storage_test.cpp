@@ -1,5 +1,6 @@
 #undef NDEBUG
 #include "../host/card_files.hpp"
+#include "../host/disk_space.hpp"
 #include "../host/game_move.hpp"
 #include "../host/game_title.hpp"
 #include "../host/library_view.hpp"
@@ -74,6 +75,43 @@ void library()
     assert(matches(games[1], "") && matches(games[1], " ball  super ") && matches(games[1], "sdbz") && matches(games[1], "ball us"));
     assert(!matches(games[1], "ball x") && !matches(games[1], "zsdbz"));
     assert(order_from("play-time") == e_order::play_time && order_from("") == e_order::name);
+}
+
+void disk_usage(const fs::path& parent)
+{
+    using disk_space::bytes_text;
+    assert(bytes_text(0) == "-" && bytes_text(5) == "< 1 MB" && bytes_text(29u << 20) == "29 MB" && bytes_text(1536u << 20) == "1.5 GB");
+    const auto root = parent / "space";
+    const std::string kilo(1024, 'x');
+    assert(disk_space::leftovers(root).empty());
+    write(root / "games" / "kept" / "boot.txt", kilo);
+    write(root / "games" / "Other" / "boot.txt", "x");
+    for (const char* folder : {"native-kept", "native-kept-llvm", "web-kept", "native-other", "native-gone", "web-gone", "workbench", "sdl-gpu-gone"})
+    {
+        write(root / "build" / folder / "CMakeCache.txt", kilo);
+    }
+    // Neither made by ps2ctl nor translated code
+    write(root / "build" / "native-notes" / "readme.txt", kilo);
+    write(root / "generated" / "mine" / "readme.txt", kilo);
+    write(root / "generated" / "kept" / "table.cpp", kilo);
+    write(root / "generated" / "gone" / "table.cpp", kilo);
+    const std::vector<std::string> gone{"build/native-gone", "build/web-gone", "generated/gone"};
+    assert(disk_space::leftovers(root) == gone);
+    // The disc is still a file of the user's.
+    write(parent / "space-disc.iso", kilo + kilo);
+    fs::create_hard_link(parent / "space-disc.iso", root / "games" / "kept" / "disc.iso");
+    const std::atomic<bool> go_on = false;
+    auto report = disk_space::measure(root, go_on);
+    assert(report.m_games.size() == 2 && report.m_games[0].m_id == "kept" && report.m_leftovers == gone);
+    assert(report.m_games[0].m_data == 1024 && report.m_games[0].m_code == 1024 && report.m_games[0].m_builds == 3 * 1024);
+    assert(report.m_leftover_bytes == 3 * 1024 && report.m_tools == 1024 && report.m_backups == 0);
+
+    disk_space::remove_folders(game_files::build_folders(root, "kept"));
+    assert(!fs::exists(root / "build" / "native-kept") && !fs::exists(root / "build" / "web-kept") && fs::exists(root / "generated" / "kept" / "table.cpp"));
+    assert(fs::exists(root / "build" / "native-gone") && fs::exists(root / "games" / "kept" / "disc.iso"));
+    // While a move is unfinished, its game must not look like one that is gone.
+    fs::create_directories(root / "games" / "gone.moving-data");
+    assert(disk_space::leftovers(root).empty());
 }
 
 std::string card_data(char contents)
@@ -175,6 +213,7 @@ int main()
     memory_cards(root);
     titles(root);
     library();
+    disk_usage(root);
     move_out_and_back(root, elsewhere);
 
     // Neither inside the library nor inside the game itself.

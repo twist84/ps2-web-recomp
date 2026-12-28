@@ -2,6 +2,7 @@
 // whose output it shows, apart from moving and renaming the game's folder.
 #include "card_files.hpp"
 #include "controls.hpp"
+#include "disk_space.hpp"
 #include "error_report.hpp"
 #include "game_code.hpp"
 #include "game_files.hpp"
@@ -92,7 +93,7 @@ constexpr std::array<std::array<e_control, 8>, 3> k_control_columns{{
     {e_control::left_stick_up, e_control::left_stick_down, e_control::left_stick_left, e_control::left_stick_right,
      e_control::right_stick_up, e_control::right_stick_down, e_control::right_stick_left, e_control::right_stick_right}}};
 
-enum class e_page { library, add_game, settings, graphics, controls, patches, rename, saves };
+enum class e_page { library, add_game, settings, graphics, controls, patches, rename, saves, space };
 enum class e_pick { disc, import_patch, patch, compiler, destination, cover, card, export_card };
 
 struct s_graphics
@@ -347,6 +348,9 @@ private:
     void show_patches();
     void show_saves();
     void show_rename();
+    void show_space();
+    void measure_space();
+    void remove_leftovers();
     // What the game is called on screen
     const std::string& title(const std::string& game) const;
     void show_slot(int slot);
@@ -425,6 +429,7 @@ private:
     void draw_patches();
     void draw_rename();
     void draw_saves();
+    void draw_space();
     void draw_status();
     void draw_log();
     void draw_dialog();
@@ -535,6 +540,15 @@ private:
     // Commands to run after this one, in order, as long as nothing goes wrong
     std::deque<strings> m_next;
     std::optional<s_batch> m_batch;
+
+    // Looking at every file takes a while, so another thread does it.
+    std::thread m_measurer;
+    std::atomic<bool> m_measured = false, m_stop_measuring = false;
+    // Something was removed since the thread began.
+    bool m_measure_again = false;
+    disk_space::s_report m_measuring;
+    std::optional<disk_space::s_report> m_space;
+    std::string m_space_game;
     std::future<std::string> m_transfer;
 
     fs::path m_log_path;
@@ -584,6 +598,8 @@ c_launcher::c_launcher(SDL_Window* window, SDL_Renderer* renderer) : m_window(wi
 
 c_launcher::~c_launcher()
 {
+    m_stop_measuring = true;
+    if (m_measurer.joinable()) { m_measurer.join(); }
     SDL_DestroyTexture(m_cover);
     SDL_DestroyTexture(m_slot_picture);
     for (auto* pad : m_pads) { SDL_CloseGamepad(pad); }
@@ -1178,15 +1194,16 @@ void c_launcher::start(const strings& args)
     m_command_game = args.size() > 1 && !args[1].starts_with("--") ? args[1] : "";
     m_browser_setup = command == "setup" && std::find(args.begin(), args.end(), "--native-only") == args.end();
     clear_log("");
-    report(command == "serve" ? "Browser server    /    " + m_command_game :
-           command == "run" ? "Native session    /    " + m_command_game :
-           command == "backup" ? "Backing up " + m_command_game :
-           command == "delete" ? "Deleting " + m_command_game :
-           command == "port" ? "Importing " + m_command_game :
-           command == "improve" ? "Improving " + m_command_game :
+    report(command == "serve" ? "Browser server    /    " + title(m_command_game) :
+           command == "run" ? "Native session    /    " + title(m_command_game) :
+           command == "backup" ? "Backing up " + title(m_command_game) :
+           command == "delete" ? "Deleting " + title(m_command_game) :
+           command == "port" ? "Importing " + title(m_command_game) :
+           command == "improve" ? "Improving " + title(m_command_game) :
            command == "update" ? "Updating the launcher" :
+           command == "space" ? "Freeing disk space" :
            m_browser_setup ? "Preparing native and browser tools" :
-           command == "setup" ? "Preparing native tools" : "Building " + m_command_game, false);
+           command == "setup" ? "Preparing native tools" : "Building " + title(m_command_game), false);
 }
 
 void c_launcher::update()
@@ -1213,6 +1230,12 @@ void c_launcher::update()
     {
         m_report_version += m_reporter.take();
         if (m_reporter.finish()) { copy_report(m_report_version + m_reporter.take()); }
+    }
+    if (m_measured.exchange(false))
+    {
+        m_measurer.join();
+        m_space = std::move(m_measuring);
+        if (std::exchange(m_measure_again, false)) { measure_space(); }
     }
     std::vector<s_picked> results;
     {
@@ -1275,7 +1298,7 @@ void c_launcher::show_progress()
 
 void c_launcher::notify(const std::string& text, bool failed)
 {
-    if (m_command == "run" || m_command == "serve" || m_command == "delete" || m_progress.elapsed(clock_now()) < k_long_command ||
+    if (m_command == "run" || m_command == "serve" || m_command == "delete" || m_command == "space" || m_progress.elapsed(clock_now()) < k_long_command ||
         (SDL_GetWindowFlags(m_window) & SDL_WINDOW_INPUT_FOCUS))
     {
         return;
@@ -1289,8 +1312,7 @@ void c_launcher::finish(const c_launcher_process::s_result& result)
     if (m_cancelled) { return cancelled(); }
     if (result.m_exit_code && !result.m_stopped)
     {
-        // A game that crashed was still played.
-        // The game just played may have a new place in the list.
+        // A game that crashed was still played, and may have a new place in the list.
         if (m_command == "run") { load_library(); }
         if (m_failure.empty())
         {
@@ -1337,17 +1359,22 @@ void c_launcher::finish(const c_launcher_process::s_result& result)
         std::error_code ec;
         const auto recent = m_preferences / "last-game.txt";
         if (first_line(recent) == m_command_game) { fs::remove(recent, ec); }
-        report("Deleted " + m_command_game, false);
+        report("Deleted " + title(m_command_game), false);
     }
     else if (m_command == "improve")
     {
-        report(m_command_game + " has all the code found so far", false);
+        report(title(m_command_game) + " has all the code found so far", false);
     }
-    notify(m_command == "setup" ? m_status + "." : m_command == "backup" ? "The backup of " + m_command_game + " is saved." :
-           m_command_game + " is ready.", false);
+    else if (m_command == "space")
+    {
+        report(m_command_game.empty() ? "Leftovers removed" : "Builds removed. The next play compiles " + title(m_command_game) + " again.", false);
+    }
+    notify(m_command == "setup" ? m_status + "." : m_command == "backup" ? "The backup of " + title(m_command_game) + " is saved." :
+           title(m_command_game) + " is ready.", false);
     load_library();
     if (m_page == e_page::patches && !m_selected.empty()) { show_patches(); }
     if (m_page == e_page::saves && !m_selected.empty()) { show_saves(); }
+    if (m_page == e_page::space) { measure_space(); }
 }
 
 void c_launcher::clear_log(const std::string& text)
@@ -1438,6 +1465,43 @@ void c_launcher::show_patches()
     m_active_patch = fs::exists(game / "patch-pending", ec) ? "Rebuild incomplete" :
         !fs::exists(game / "patches.txt", ec) ? "Off" : section.empty() ? "Custom writes" : section;
     load_sections(m_patch, m_patch_sections, section);
+}
+
+void c_launcher::show_space()
+{
+    show(e_page::space, nullptr);
+    report("Ready", false);
+    m_space.reset();
+    m_space_game = m_selected;
+    measure_space();
+}
+
+void c_launcher::measure_space()
+{
+    if (m_measurer.joinable())
+    {
+        m_measure_again = true;
+        return;
+    }
+    m_measurer = std::thread([this]
+    {
+        try { m_measuring = disk_space::measure(m_root, m_stop_measuring); }
+        catch (const std::exception&) { m_measuring = {}; }
+        m_measured = true;
+        wake();
+    });
+}
+
+void c_launcher::remove_leftovers()
+{
+    constexpr std::size_t most = 12;
+    std::string names;
+    const auto& found = m_space->m_leftovers;
+    for (std::size_t i = 0; i < std::min(found.size(), most); ++i) { names += "\n  -  " + found[i]; }
+    if (found.size() > most) { names += "\n  and " + std::to_string(found.size() - most) + " more"; }
+    m_dialog = s_dialog{"Disk space", "Remove these builds and translated code? Their games are not in the library any more.\n" + names +
+        "\n\nThis frees " + disk_space::bytes_text(m_space->m_leftover_bytes) + ". No game files, saves or backups are removed.", "Remove",
+        [this] { start({"space", "--remove-leftovers", "--yes"}); }};
 }
 
 void c_launcher::show_rename()
@@ -2204,6 +2268,7 @@ void c_launcher::draw_game_menu()
         {
             error(std::string("Could not open the folder: ") + SDL_GetError());
         }
+        if (ImGui::MenuItem("Disk space...")) { show_space(); }
         if (ImGui::MenuItem("Choose cover...", nullptr, false, !m_picking)) { pick(e_pick::cover); }
         if (m_cover && ImGui::MenuItem("Remove cover")) { remove_cover(); }
         if (ImGui::MenuItem("Rename...", "F2")) { show_rename(); }
@@ -2548,6 +2613,67 @@ void c_launcher::draw_saves()
     label("F5 saves and F9 loads. F6 and F7 choose the slot.", left + 1, 362, 440, 24, k_small, k_muted);
 }
 
+void c_launcher::draw_space()
+{
+    const float edge = right(), w = edge - 26 - 192, data = 26 + w - 268, code = 26 + w - 134, builds = 26 + w - 14;
+    label("Disk space", 26, 72, edge - 26, 46, k_title, k_ink);
+    const auto draw_right = [](const std::string& text, float x, float y, ImU32 color)
+    {
+        const auto size = ImGui::CalcTextSize(text.c_str());
+        ImGui::GetWindowDrawList()->AddText({std::floor(x - size.x), std::floor(y - size.y / 2)}, color, text.c_str());
+    };
+    const auto origin = ImGui::GetWindowPos();
+    draw_right("Game files", origin.x + px(data), origin.y + px(131), k_muted);
+    draw_right("Code", origin.x + px(code), origin.y + px(131), k_muted);
+    draw_right("Builds", origin.x + px(builds), origin.y + px(131), k_muted);
+    ImGui::SetCursorPos({px(k_margin), px(146)});
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
+    ImGui::BeginChild("space", {px(w), px(210)}, ImGuiChildFlags_NavFlattened);
+    ImGui::BeginDisabled(busy());
+    const disk_space::s_usage* chosen = nullptr;
+    if (m_space)
+    {
+        for (const auto& game : m_space->m_games)
+        {
+            const bool here = game.m_id == m_space_game;
+            if (here) { chosen = &game; }
+            const float y = ImGui::GetCursorScreenPos().y + px(15);
+            ImGui::PushID(game.m_id.c_str());
+            const auto text = title(game.m_id);
+            const auto at = ImGui::GetCursorScreenPos();
+            if (row("", here, px(30), 8, ImGuiSelectableFlags_SelectOnNav)) { m_space_game = game.m_id; }
+            const auto color = ImGui::GetColorU32(here ? k_mint : k_ink);
+            // A long title stays clear of the numbers.
+            ImGui::PushClipRect(at, {origin.x + px(data - 80), at.y + px(30)}, true);
+            ImGui::GetWindowDrawList()->AddText({at.x + px(8), std::floor(y - ImGui::GetFontSize() / 2)}, color, text.c_str());
+            ImGui::PopClipRect();
+            draw_right(disk_space::bytes_text(game.m_data), origin.x + px(data), y, color);
+            draw_right(disk_space::bytes_text(game.m_code), origin.x + px(code), y, color);
+            draw_right(disk_space::bytes_text(game.m_builds), origin.x + px(builds), y, color);
+            ImGui::PopID();
+        }
+    }
+    ImGui::EndDisabled();
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+    if (!m_space) { label("Measuring...", 34, 148, 300, 28, k_normal, k_muted); }
+    const float x = edge - 180;
+    if (button("Remove builds", x, 146, 180, 40, false, !busy() && chosen && chosen->m_builds))
+    {
+        start({"space", chosen->m_id, "--remove-builds"});
+    }
+    label("The next play compiles it again.", x + 1, 190, 180, 24, k_small, k_muted);
+    if (button("Remove leftovers...", x, 226, 180, 40, false, !busy() && m_space && !m_space->m_leftovers.empty())) { remove_leftovers(); }
+    if (m_space)
+    {
+        label(m_space->m_leftovers.empty() ? "No game left any." : disk_space::bytes_text(m_space->m_leftover_bytes) + " of games that are gone", x + 1, 270, 180, 24, k_small, k_muted);
+        std::error_code ec;
+        const auto free = fs::space(m_root, ec).available;
+        label("Tools for all games " + disk_space::bytes_text(m_space->m_tools) + "    /    Backups " + (m_space->m_backups ? disk_space::bytes_text(m_space->m_backups) : "none") +
+              (ec ? std::string() : "    /    Free on this disk " + disk_space::bytes_text(free)), 27, 362, edge - 27, 24, k_small, k_muted);
+    }
+}
+
 void c_launcher::draw_settings()
 {
     const float edge = right();
@@ -2565,6 +2691,7 @@ void c_launcher::draw_settings()
           27, 230, edge - 27, 30, k_normal, k_muted);
     if (button("Set up native", 26, 296, 202, 50, true, !busy())) { set_up(false); }
     if (button("Set up native + browser", 240, 296, 244, 50, false, !busy())) { set_up(true); }
+    if (button("Disk space...", 26, 354, 202, 38, false, !busy())) { show_space(); }
     label("Updates", 520, 296, 74, 50, k_normal, k_muted);
     if (combo("##updates", m_auto_update, 2, [](int i) { return std::string(i ? "Only when I ask" : "Check at each start"); }, 592, 305, 178, !busy()))
     {
@@ -2767,6 +2894,7 @@ void c_launcher::draw()
     case e_page::patches: draw_patches(); break;
     case e_page::rename: draw_rename(); break;
     case e_page::saves: draw_saves(); break;
+    case e_page::space: draw_space(); break;
     }
     draw_status();
     draw_log();

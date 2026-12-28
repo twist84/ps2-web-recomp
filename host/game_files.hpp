@@ -141,18 +141,14 @@ inline bool remove_unfinished(const fs::path& root, const std::string& id)
     return removed;
 }
 
-inline void erase(const fs::path& root, const std::string& id)
+// What the game was compiled into, for the browser and to play natively
+inline std::vector<fs::path> build_folders(const fs::path& root, const std::string& id)
 {
-    const auto data = data_directory(root, id);
-    const auto game = root / "games" / id;
-    const auto build = root / "build";
-    require_plain(build);
-    require_plain(root / "generated");
-    std::vector<fs::path> folders{build / ("web-" + id), root / "generated" / id};
+    std::vector<fs::path> folders{root / "build" / ("web-" + id)};
     // native-X-llvm can also be the non-Windows build of a game named X-llvm.
     if (!fs::exists(root / "games" / (id + "-llvm")))
     {
-        folders.push_back(build / ("native-" + id + "-llvm"));
+        folders.push_back(root / "build" / ("native-" + id + "-llvm"));
     }
     auto suffix = id.substr(id.size() > 5 ? id.size() - 5 : 0);
     for (auto& ch : suffix)
@@ -161,8 +157,20 @@ inline void erase(const fs::path& root, const std::string& id)
     }
     if (suffix != "-llvm" || id.size() == 5 || !fs::exists(root / "games" / id.substr(0, id.size() - 5)))
     {
-        folders.push_back(build / ("native-" + id));
+        folders.push_back(root / "build" / ("native-" + id));
     }
+    return folders;
+}
+
+inline void erase(const fs::path& root, const std::string& id)
+{
+    const auto data = data_directory(root, id);
+    const auto game = root / "games" / id;
+    const auto build = root / "build";
+    require_plain(build);
+    require_plain(root / "generated");
+    auto folders = build_folders(root, id);
+    folders.push_back(root / "generated" / id);
     folders.push_back(data);
     // A second moved profile can point into the tree being removed.
     for (const auto& entry : fs::directory_iterator(game.parent_path()))

@@ -497,6 +497,26 @@ class PortTests(Case):
         self.assertEqual((result.returncode, calls), (2, []))
         self.assertEqual(self.ctl('improve', '../games/mygame', check=False, env=self.env).returncode, 2)
 
+    def test_space(self):
+        self.port(self.disc())
+        space = lambda *args, check=True: self.ctl('space', *args, check=check, env=self.env)
+        build = next(self.root.glob('build/native-mygame*'))
+        self.assertIn('mygame', space().stdout)
+        self.assertIn('no leftovers', space('--remove-leftovers', '--yes').stdout)
+        self.assertEqual(space('other', '--remove-builds', check=False).returncode, 1)
+        self.assertEqual(space('--remove-everything', check=False).returncode, 2)
+        old = self.root / 'build' / 'native-oldname'
+        old.mkdir()
+        (old / 'CMakeCache.txt').write_text('x')
+        self.assertIn('build/native-oldname', space().stdout)
+        self.assertIn('--yes', space('--remove-leftovers').stdout)
+        self.assertTrue(old.exists())
+        space('--remove-leftovers', '--yes')
+        self.assertFalse(old.exists())
+        space('mygame', '--remove-builds')
+        self.assertFalse(build.exists())
+        self.assertTrue(self.game.exists() and (self.root / 'generated' / 'mygame').exists())
+
     def test_saves(self):
         self.port(self.disc())
         run = lambda card: self.ctl('run', 'mygame', env=self.env | {'PS2_TEST_CARD': card})
