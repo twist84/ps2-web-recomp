@@ -434,7 +434,7 @@ bool load_exec(Cpu &c, const std::string &path, const std::vector<std::string> &
         return false;
     }
     if (!select_program(name)) {
-        std::fprintf(stderr, "[ee] LoadExecPS2: this build has no translation of %s; port.sh translates every executable on the disc\n", name.c_str());
+        std::fprintf(stderr, "[ee] LoadExecPS2: this build has no translation of %s; ps2ctl port translates every executable the boot program names\n", name.c_str());
         return false;
     }
     std::vector<std::uint8_t> data(static_cast<std::size_t>(file->size + disc::kSector - 1) / disc::kSector * disc::kSector);

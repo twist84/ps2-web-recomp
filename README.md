@@ -12,9 +12,9 @@ PlayStation 2 games running in the browser through static recompilation. The gam
 
 This is the sibling of [psp-web-recomp](https://github.com/snuri00/psp-web-recomp) and follows the same method. The first title brought up this way is Gran Turismo 4, chosen because it is one of the most demanding games on the system: it leans on both vector units, on exact floating point behaviour for its replays and license tests, and on graphics tricks that read rendered images back as palettes. It plays from boot through the opening movie, the menus and races, with music and sound effects, and saves to a memory card kept in the browser. A race runs at full speed, 50 frames per second for this PAL release, in Chrome on a laptop's integrated GPU at twice the PS2's resolution, which is how the recording above was made.
 
-God of War II followed through the same scripts. It needed no game-specific code, but it found two bugs that Gran Turismo 4 had never triggered, one in the recompiler and one in the vector unit timing, and a few missing pieces of the PS2's input/output processor. It now plays from the menus through its cutscenes into combat, and holds 60 frames per second in heavy combat at the PS2's resolution in Chrome. At twice the resolution it runs at 48 to 60, limited by the laptop's integrated GPU.
+God of War II followed through the same steps. It needed no game-specific code, but it found two bugs that Gran Turismo 4 had never triggered, one in the recompiler and one in the vector unit timing, and a few missing pieces of the PS2's input/output processor. It now plays from the menus through its cutscenes into combat, and holds 60 frames per second in heavy combat at the PS2's resolution in Chrome. At twice the resolution it runs at 48 to 60, limited by the laptop's integrated GPU.
 
-No game data is included here. You bring a disc image of a game you own, and the scripts in this repository turn it into a web page on your machine.
+No game data is included here. You bring a disc image of a game you own, and the tools in this repository turn it into a web page on your machine.
 
 ## How it works
 
@@ -44,7 +44,7 @@ The browser's own scheduling mattered too. Nested `setTimeout` calls are clamped
 
 ## A second game
 
-God of War II went from an ISO to a page through `port.sh` with only generic changes, and each one was a bug or gap that the first game had simply not exercised.
+God of War II went from an ISO to a page with only generic changes, and each one was a bug or gap that the first game had simply not exercised.
 
 It started with silence. The game's sound driver drives its tick from one of the I/O processor's hardware timers, which nothing had implemented, so the driver never mixed a sample. The intro after the difficulty menu was a mess of huge flat polygons, and when the gameplay was about to begin the game crashed after its render list ran past the end of memory and overwrote its own vertical blank handlers. Following a corrupted linked list back with hardware watchpoints led to the recompiler: when a branch was the last instruction of a 16 KiB unit, the path that does not take the branch continued in the next unit at the delay slot instead of after it, running that instruction twice, or running the instruction a branch-likely should have skipped. That fixed the crash and the game reached combat, still with giant polygons over parts of the screen. Those came from triangles that should have been culled. God of War II's microcode reads the clip flags three instructions after the `CLIP` that sets them, and the vector unit model made them visible only after four, which Gran Turismo 4, whose microcode always waits longer, could not have noticed.
 
@@ -52,30 +52,71 @@ Along the way it also needed a boot path like the BIOS gives, a module loaded fr
 
 ## Port a game of your own
 
-You need git, CMake, Ninja, a C++20 compiler (clang is preferred and picked up automatically), Python 3, and 7-Zip if your disc image is in a `.7z`. Everything has been run on Linux on x86-64, and the scripts also build on macOS on Apple silicon, where the scripts need a newer bash than the system 3.2 (`brew install bash cmake ninja sevenzip`) and the native runner links wgpu-native against Metal. The first run installs the Emscripten SDK into `tools/emsdk`, or uses the one `EMSDK` points to, and downloads wgpu-native only when the legacy native backend is selected. With `--native-only` the script skips the browser build and never installs the SDK; the native window then needs the SDL3 development files (3.2 or newer). Expect about 300 MB of disk space per game for the generated code and the builds; an ISO is linked, not copied, while an archive or a BIN is unpacked into `games/<name>/disc.iso`.
+You need git, CMake, Ninja and a C++ compiler: clang is preferred and picked up automatically, GCC 13 or newer works for the tools, and `CXX` names another one. The workbench itself wants C++23. zlib is optional and adds compressed page files, `.gz` snapshots and the Metal Gear Solid templates. ZIP and 7z archives need nothing more, though 7-Zip is used when it is on `PATH` because it knows more compression methods. Everything has been run on Linux on x86-64; it also builds on macOS on Apple silicon (`brew install cmake ninja`), where the native runner links wgpu-native against Metal, and on Windows, described [below](#windows). On Linux, SDL needs the X11 and Wayland development files, on Ubuntu 24.04:
+
+```bash
+sudo apt install libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev libxrender-dev libwayland-dev libxkbcommon-dev libegl-dev libgl-dev zlib1g-dev
+```
+
+Build the workbench, `ps2ctl`, once. It does everything from there:
 
 ```bash
 git clone https://github.com/snuri00/ps2-web-recomp.git
 cd ps2-web-recomp
-scripts/port.sh mygame "My Game.iso"
-python3 scripts/serve.py build/web-mygame games/mygame/disc.iso    # http://localhost:8620/
+cmake -S . -B build/workbench -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build/workbench --target ps2ctl
+build/workbench/ps2ctl port mygame "My Game.iso"
+build/workbench/ps2ctl serve mygame    # http://localhost:8620/
 ```
 
-`port.sh` takes a disc image (an ISO, a CD dumped as BIN and CUE, or a ZIP or 7z archive holding one) and does the whole job. CD images with 2352-byte sectors are turned into an ISO on the way, so the BIN/CUE pair needs no converting by hand. It reads the boot program named in the disc's `SYSTEM.CNF`, translates its machine code to C++, and then runs the game headless a few times. Static analysis cannot see every function a game reaches through pointers, so each run writes down the addresses it could not find, the script adds them as entry points and translates again, until a run gets through without new ones. The same runs record the vector unit microprograms the game uploads, which are compiled ahead of time as well. Last it builds the page into `build/web-mygame` and the native runner into `build/native-mygame`. God of War II goes from ISO to page in three and a half minutes on an 8-core laptop.
+The rest of this page writes `ps2ctl` for `build/workbench/ps2ctl`. Without arguments it opens a menu to set up the tools, add a disc, play or rebuild a game. `ps2ctl help` lists the commands and `ps2ctl port` the options for porting. Game names hold letters, digits, underscores and hyphens.
 
-The exploring runs press start and then cross every five seconds, which gets most games through their title screens, and put an empty memory card in slot 1 the way the page does, so they follow the path a player takes. `--press 900:cross` replaces that with your own inputs and `--frames` sets how long each run lasts. Frames from the last run land in `games/mygame/shots`, which is the quickest way to see how far a new game gets. `scripts/build_web.sh mygame` rebuilds only the page.
+The first port installs the Emscripten SDK into `tools/emsdk`, or uses the one `EMSDK` points to, and builds a pinned SDL3 with its WebGPU driver into `build/workbench/sdl3-webgpu`, once for the page and once for the native runner, which takes a minute or two. `ps2ctl setup` does only that and `ps2ctl doctor` shows what is missing. With `--native-only`, `setup` and `port` skip the browser build and never install the SDK. Expect about 300 MB of disk space per game for the generated code and the builds. A plain ISO is linked as `games/<name>/disc.iso`, not copied, except on Windows; an archive or a raw image is unpacked there.
 
-Playing finds what those runs missed. Code the translation lacks runs in an interpreter instead of stopping the game, and vector unit programs the build lacks are compiled on the fly in the page and interpreted natively. Both are written down for the next build: `serve.py build/web-mygame games/mygame/disc.iso --game games/mygame` keeps what the page meets, the native runner does the same on its own when it is started with `--window`, and `port.sh mygame "My Game.iso" --no-explore` then translates them.
+`ps2ctl port` takes a disc image (an ISO, a CD dumped as BIN and CUE, or a ZIP or 7z archive holding one) and does the whole job. CD images with 2352-byte sectors are turned into an ISO on the way, so the BIN/CUE pair needs no converting by hand. It reads the boot program named in the disc's `SYSTEM.CNF`, translates its machine code to C++, and then runs the game headless a few times. Static analysis cannot see every function a game reaches through pointers, so each run writes down the addresses it could not find, and they are added as entry points and translated again, until a run gets through without new ones. The same runs record the vector unit microprograms the game uploads, which are compiled ahead of time as well. Last it builds the page into `build/web-mygame` and the native runner into `build/native-mygame`. God of War II goes from ISO to page in three and a half minutes on an 8-core laptop.
 
-Patch files made for PCSX2 work as well. `port.sh` prints the CRC that PCSX2 puts in a game's patch file name, and `--pnach SCUS-97481_2F123FD8.pnach --pnach-section "Widescreen 16:9"` applies the lines outside any section plus the sections you name, the way ticking them in PCSX2 does. Patches that land in the executable are written into it before it is translated, so patches to code take effect, and every patch is also written into memory at boot or every frame as its line asks.
+The exploring runs press start and then cross every five seconds, which gets most games through their title screens, and put an empty memory card in slot 1 the way the page does, so they follow the path a player takes. `--press 900:cross` replaces that with your own inputs, `--frames` sets how long each run lasts, and `--state` starts them from a snapshot. Frames from the last run land in `games/mygame/shots`, which is the quickest way to see how far a new game gets, and its messages in `games/mygame/explore.log`. `ps2ctl build mygame` rebuilds only the page and `ps2ctl build mygame --native` only the native runner. Both compile only what changed; `--clean` removes the last build first and compiles all of it again.
+
+Playing finds what those runs missed. Code the translation lacks runs in an interpreter instead of stopping the game, and vector unit programs the build lacks are compiled on the fly in the page and interpreted natively. Both are written down for the next build, by `ps2ctl serve` for the page and by the native runner on its own. `ps2ctl run` and `ps2ctl build` compile new vector unit programs from there. `ps2ctl improve mygame` translates the new entry points and rebuilds the native runner.
 
 A game may also rewrite its own code: its executable declares an executable segment with no file contents and unpacks a different image into it as the game goes, the way Kingdom Hearts II swaps the module running its boot and menus. No single translation of such a segment can be right, so the exploring runs capture each image the game puts there, translate one per distinct code, and the runtime serves a call into the window from the image whose code is actually in place, checking it word by word. Data in the window the game rewrites freely never matches wrong, and a recapture of a known image folds into the image of the same code.
 
-Some games boot a small program that plays the intros and then starts the real game from another executable on the disc with `LoadExecPS2`. `port.sh` translates every executable on the disc that the boot program names, and the runtime switches to the right translation when the game asks for it.
+Some games boot a small program that plays the intros and then starts the real game from another executable on the disc with `LoadExecPS2`. `ps2ctl port` translates every executable on the disc that the boot program names, and the runtime switches to the right translation when the game asks for it. For Metal Gear Solid 2 and 3, `ps2ctl templates build mygame` translates the code of every stage without playing to it (see [the notes on templates](docs/templates.md)).
 
 About a dozen games have been tried since, and how far each gets varies. A game nobody has tried may still stop at a system call or an IOP library function that is not implemented, which the runner logs as `[sys] unhandled syscall` or `[iop] missing <library> #<n>`, or use a GS feature the renderer does not handle.
 
-To check that a change broke nothing, `scripts/regress.sh record mygame` keeps the cycle count and the frame digests of a headless run, and `scripts/regress.sh` replays every game recorded that way and names the ones that differ.
+### PCSX2 patches
+
+Patch files made for PCSX2 work as well. `ps2ctl port` prints the CRC that PCSX2 puts in a game's patch file name, and `--pnach SCUS-97481_2F123FD8.pnach --pnach-section "Widescreen 16:9"` applies the lines outside any section plus the sections you name, the way ticking them in PCSX2 does. Patches that land in the executable are written into it before it is translated, so patches to code take effect, and every patch is also written into memory at boot or every frame as its line asks.
+
+`ps2ctl patches` changes the patches of a game you already ported. It retranslates from the original executable without copying the disc or exploring again. Do not load a save state made with a different code patch.
+
+```bash
+ps2ctl patches mygame list "myfile.pnach"
+ps2ctl patches mygame apply "myfile.pnach" --section "My section"
+ps2ctl run mygame
+ps2ctl patches mygame clear
+```
+
+`--section` can be repeated, and so can the file. Two sections that change the same place are refused. What was applied is kept as one file, `games/mygame/patch-source.pnach`. `ps2ctl run` follows a supported `gsaspectratio` setting (4:3, 16:9, 21:9 or 32:9); browser builds use their own display controls. Rebuild the page after a change.
+
+### Other commands
+
+| Command | What it does |
+| --- | --- |
+| `ps2ctl regress record <game>`, `ps2ctl regress [game...]` | keeps the cycle count and the frame digests of a headless run; replays the recorded games and names the ones that differ, to check that a change broke nothing |
+| `ps2ctl bench <game> <state>...` | times the native runner from save states and prints CPU and, with `--gpu`, GPU profiles |
+| `ps2ctl report cpu <ps2run> <profile>`, `report gpu <profile>` | summarizes such a profile; the CPU report needs `nm` |
+| `ps2ctl capture-view <folder>` | turns a GS capture into a page that lists its draws |
+| `ps2ctl disc info`, `list`, `extract`, `modules`, `iso` | looks into a disc image or converts one |
+| `ps2ctl core convert`, `dump` | makes an ELF from a Gran Turismo `CORE` file or a RAM dump. `port` translates `games/<name>/core.elf` instead of the boot program when it exists |
+| `ps2ctl windows list`, `capture`, `disc`, `seed`, `pointers`, `split` | works on the code windows of games that rewrite their code; `--extra` adds windows the ELF does not declare |
+| `ps2ctl pnach crc`, `apply` | the CRC of an executable and a patched copy of it |
+| `ps2ctl backup <game>`, `ps2ctl restore <backup.zip>`, `ps2ctl delete <game> --yes` | a verified ZIP of the game's data in `backups/`, for which zip and unzip or 7-Zip must be installed; puts a game back from one; removes the game's data and builds, but never a disc image it only links to |
+
+### Windows
+
+Use an x64 Visual Studio developer prompt with CMake and Ninja. The translated code is compiled with `clang-cl`, so name an LLVM SDK root once with `ps2ctl setup --llvm ROOT`. This also builds SDL3 with Dawn and stages its shader compiler DLLs, which each native build copies beside `ps2run.exe`. Vulkan loader warnings can appear where Vulkan is not installed; Direct3D 12 is the intended path. `ps2ctl` then works as described above.
 
 ## Browsers
 
@@ -85,35 +126,44 @@ The keyboard maps the face buttons to Z (cross), X (circle), A (square) and S (t
 
 ## Playing natively
 
-The native runner, `build/native-mygame/ps2run`, plays the game in a window when SDL3 is installed. CMake looks for the SDL3 config package (set `SDL3_DIR` if installed outside the standard search paths). Without it the runner is headless. Use `scripts/port.sh mygame "My Game.iso" --native-only` to build just the native runner. It draws through wgpu-native on Vulkan and plays sound through SDL. The keyboard uses the page's keys, the arrow keys for the D-pad, I, J, K and L for the left stick and 8, 4, 5 and 6 for the right stick, and any game controller SDL recognizes works too, the Steam Deck's own controls included, with the same trigger pressure and vibration as in the browser.
+The native runner, `build/native-mygame/ps2run`, plays the game in a window through SDL3, which handles the window, controllers, sound and, on x86-64 Linux and Windows, the GPU. `ps2ctl run mygame` plays a ported game, first building what is missing or compiling newly recorded vector unit programs (`--no-build` skips that), and `ps2ctl port mygame "My Game.iso" --native-only` builds just the native runner. The keyboard uses the page's keys, the arrow keys for the D-pad, I, J, K and L for the left stick and 8, 4, 5 and 6 for the right stick, and any game controller SDL recognizes works too, the Steam Deck's own controls included, with the same trigger pressure and vibration as in the browser.
+
+The memory card is `games/mygame/mygame.ps2`. `ps2ctl run` copies it to `games/mygame/card-backups` before and after playing whenever it changed. The latest five copies stay, and for earlier days the last one of each, up to twelve in all, which take about 8 MB each. `ps2ctl saves mygame` lists them, `restore` puts one back, and `import` and `export` exchange the card with the page, PCSX2 or another computer. What a replaced card held is kept as another copy.
+
+Options after the name go to the runner, which can also be started directly:
 
 ```bash
 build/native-mygame/ps2run games/mygame/disc/SLUS_123.45 --disc games/mygame/disc.iso --window --memcard mygame.ps2
 ```
 
-`--fullscreen` starts in fullscreen and F11 switches back and forth. `--widescreen` is the 16:9 setting, `--aspect 4:3|16:9|21:9|32:9` selects native presentation shape (ultrawide still needs game-specific projection patches), and `--patches games/mygame/patches.txt` writes the patches `port.sh` collected, which it prints in the line to run. `PS2_SCALE=2` or `3` raises the internal resolution. As in the browser, the emulation, vector unit 1 and the GS each run on their own thread, which takes God of War II from 43 to 60 frames per second at the native resolution on the test laptop; `PS2_ONE_THREAD=1` puts everything back on one thread. The memory card file uses the same layout as the page's exported cards. On a Steam Deck the runner can be added to Steam as a non-Steam game, though nobody has tried it on one yet.
+`--fullscreen` starts in fullscreen and F11 switches back and forth. `--widescreen` is the 16:9 setting, `--aspect 4:3|16:9|21:9|32:9` selects native presentation shape (ultrawide still needs game-specific projection patches), and `--patches games/mygame/patches.txt` writes the patches `ps2ctl port` collected, which `ps2ctl run` passes on its own. `PS2_SCALE=2` or `3` raises the internal resolution. As in the browser, the emulation, vector unit 1 and the GS each run on their own thread, which takes God of War II from 43 to 60 frames per second at the native resolution on the test laptop; `PS2_ONE_THREAD=1` puts everything back on one thread. The memory card file uses the same layout as the page's exported cards. On a Steam Deck the runner can be added to Steam as a non-Steam game, though nobody has tried it on one yet.
 
-### Experimental native SDL_GPU WebGPU
+### GS backends
 
-The default native GPU path uses wgpu-native. To try SDL_GPU compute, use SDL3 with WGSL support (development revision `b08d543` has the API). Build SDL with `-DSDL_WEBGPU=ON` and the Dawn CMake package available. Check that SDL configuration actually enables WebGPU. The standard SDL3 3.2 headers lack WGSL support.
+The GS runs as WebGPU compute shaders through SDL3's GPU API (SDL_GPU) and its WebGPU driver, on Dawn natively and on the browser's own WebGPU in the page. `ps2ctl` builds the pinned SDL this needs with `cmake/setup_sdl_webgpu.cmake`, because released SDL versions lack the driver, and reuses it until the pinned revision, its patches or the Emscripten version changes.
 
-The normal porting workflow can now select SDL_GPU without downloading or linking wgpu-native. Point CMake at a WGSL-enabled SDL installation, then select the native GS backend:
+| Backend | Native (`--gs-backend` or `PS2_NATIVE_GS_BACKEND`) | Page (`PS2_WEB_GS_BACKEND`) |
+| --- | --- | --- |
+| `sdl` | default on x86-64 Linux and Windows | default |
+| `wgpu` | wgpu-native, default on macOS, ARM Linux and Linux with a libstdc++ older than GCC 13's | direct Emscripten WebGPU |
+| `software` | no WebGPU dependency | |
+
+macOS stays on wgpu-native because the pinned SDL disables its WebGPU driver there, and Dawn has no Linux package for other processors. With the `wgpu` and `software` backends the native window needs SDL 3.2 or newer from the system (set `SDL3_DIR` if it is outside the standard search paths); without it the runner is headless. `--gs-backend` is an option of `ps2ctl setup`, `port` and `build --native`. The choice applies to the exploring runs and the final build, also when an existing build directory is reused, and lasts until the next `port` without it. The pinned wgpu-native is downloaded when it is needed.
+
+To use an SDL package of your own, name its CMake folder in `PS2_NATIVE_SDL3_DIR`, and Dawn's in `PS2_DAWN_DIR`, or in `PS2_WEB_SDL3_DIR` for a wasm build. It must have WGSL support and be built with `-DSDL_WEBGPU=ON`; the driver itself is checked at runtime.
+
+For a manual build after generating the game, build the SDL package and configure a separate build directory with it.
+
 ```bash
-CMAKE_PREFIX_PATH=/path/to/sdl scripts/port.sh mygame "My Game.iso" --native-only --gs-backend sdl
-```
-Use `--gs-backend software` for a native build with no WebGPU dependency, or `--gs-backend wgpu` for the existing direct backend. `PS2_NATIVE_GS_BACKEND` supplies the default selection; absent an override the legacy backend remains the default until SDL_GPU qualification. The selection applies to exploring runs and the final native build, including when reusing an existing build directory. A combined native/browser port defaults to direct Emscripten WebGPU on the browser side unless `PS2_WEB_GS_BACKEND=sdl` is selected. SDL_GPU requires SDL's WebGPU driver, not merely the WGSL headers; the driver is checked at runtime.
-
-For a manual build after generating the game, configure a separate build directory with your SDL installation prefix.
-
-```bash
-cmake -S . -B build/sdl-gpu-mygame -G Ninja -DPS2_GENERATED="$PWD/generated/mygame" -DPS2_SDL_GPU=ON -DPS2_NATIVE_WGPU=OFF -DCMAKE_PREFIX_PATH=/path/to/sdl -DPS2_BUILD_TESTS=ON
+cmake -DPS2_ROOT="$PWD" -P cmake/setup_sdl_webgpu.cmake
+cmake -S . -B build/sdl-gpu-mygame -G Ninja -DPS2_GENERATED="$PWD/generated/mygame" -DPS2_SDL_GPU=ON -DPS2_NATIVE_WGPU=OFF -DSDL3_DIR="$(cat build/sdl3-native-dir.txt)" -DDawn_DIR="$(cat build/dawn-dir.txt)" -DPS2_BUILD_TESTS=ON
 cmake --build build/sdl-gpu-mygame --target ps2run sdl_gpu_test
 ctest --test-dir build/sdl-gpu-mygame -R '^sdl_gpu' -V
 ```
 
 The native offscreen tests check partial VRAM downloads, display pixels, pillarboxing and field blending at 1×, 2× and 3×. They use SDL’s dummy video driver and still require the WebGPU driver. The separate `sdl_gpu_present` test opens a window and requires actual submitted frames after resizing, fullscreen transitions and hide/show recovery. The native SDL window fixture uses dummy audio to check the production queue and overload guard, and virtual controllers to check guest button press/release and hotplug port reassignment. Tests skip when video or the driver is unavailable. Set `PS2_REQUIRE_SDL_GPU=1` to treat those skips as failures.
 
-Look for `[gpu] SDL_GPU WebGPU compute` at startup. A missing driver selects software rendering. On supported windows, `[gpu] SDL_GPU direct swapchain presentation` confirms that frames stay on the GPU. If SDL cannot claim the window, the runner uses asynchronous display readback with three reusable staging slots, presenting the newest completed frame without waiting for an unfinished one. Set `PS2_SDL_RENDERER=1` to force that fallback. For repeated VRAM range reads, SDL_GPU submits the copy immediately and waits when the renderer consumes the snapshot. A replacement request, reset or state restore discards any pending snapshot.
+Look for `[gpu] SDL_GPU WebGPU compute` at startup. A missing driver selects software rendering. On a machine without a display, headless runs fall back to SDL's dummy video driver and still compute on the GPU. On supported windows, `[gpu] SDL_GPU direct swapchain presentation` confirms that frames stay on the GPU. If SDL cannot claim the window, the runner uses asynchronous display readback with three reusable staging slots, presenting the newest completed frame without waiting for an unfinished one. Set `PS2_SDL_RENDERER=1` to force that fallback. For repeated VRAM range reads, SDL_GPU submits the copy immediately and waits when the renderer consumes the snapshot. A replacement request, reset or state restore discards any pending snapshot.
 
 Synchronous VRAM and display readbacks append their copies to pending GS compute instead of submitting an extra command buffer. Save-state capture copies VRAM and CLUT into one staging buffer and waits on one fence. The direct WebGPU and browser paths retain their existing submission logic.
 
@@ -121,13 +171,13 @@ SDL_GPU compute uses 48-byte parameter records instead of 256-byte payloads. The
 
 Ordinary GS upload batches reuse a cycling SDL transfer buffer that grows geometrically up to 4 MiB. Larger uploads use temporary buffers, so restoring a save state does not permanently retain a large staging allocation. Destination buffers are never cycled, preserving untouched GS data.
 
-Set `PS2_SDL_GPU_COALESCE_DECODES=1` to experiment with sharing a compute pass between consecutive texture decodes into increasing, disjoint cache ranges. Overlapping decodes, other GS operations and command-buffer boundaries still terminate the pass. This optimisation is off by default until native parity and performance are verified.
+Set `PS2_SDL_GPU_COALESCE_DECODES=1` to experiment with sharing a compute pass between consecutive texture decodes into increasing, disjoint cache ranges. Overlapping decodes, other GS operations and command-buffer boundaries still terminate the pass. This optimisation is off by default until its performance is verified.
 
 The swapchain prefers mailbox, then immediate, then VSync, matching the direct WebGPU backend. Override this with `PS2_SDL_GPU_PRESENT_MODE=vsync`, `immediate` or `mailbox`; unsupported explicit modes fall back to VSync. Acquisition remains bounded by SDL's default two frames in flight. The selected mode is printed at startup.
 
-SDL_GPU lacks timestamp queries, so the window shows `GPU n/a`. The pinned SDL WebGPU driver leaves both compute and render pass timestamp writes unset. True GPU utilization requires an SDL query API or a maintained backend extension with asynchronous result collection; fence elapsed time is not GPU execution time. Set `PS2_SDL_GPU_PROFILE=1` (browser: `?PS2_SDL_GPU_PROFILE=1`) to display cumulative host API time as an interval average in ms per frame and to log host time for staging upload batches, readback completion (fence wait, mapping and copy), swapchain acquisition and presentation submission at shutdown. The report includes call counts, total, mean and peak milliseconds, and transfer volumes, plus counts of retained staging allocations, reuse, transient allocations, compute passes, coalesced dispatches, command-data growths and capacity, uniform payload bytes, readback submissions, readbacks fused with compute, submitted and skipped presentations and acquisition failures. The live counter sums those four existing timing categories, not all render-thread work. It adds no GPU commands, fences or waits and is disabled unless profiling is requested. These timings include CPU work and waiting. They cannot measure GPU utilization. The default browser build continues to use direct Emscripten WebGPU.
+SDL_GPU lacks timestamp queries, so the window shows `GPU n/a`. The pinned SDL WebGPU driver leaves both compute and render pass timestamp writes unset. True GPU utilization requires an SDL query API or a maintained backend extension with asynchronous result collection; fence elapsed time is not GPU execution time. Set `PS2_SDL_GPU_PROFILE=1` (browser: `?PS2_SDL_GPU_PROFILE=1`) to display cumulative host API time as an interval average in ms per frame and to log host time for staging upload batches, readback completion (fence wait, mapping and copy), swapchain acquisition and presentation submission at shutdown. The report includes call counts, total, mean and peak milliseconds, and transfer volumes, plus counts of retained staging allocations, reuse, transient allocations, compute passes, coalesced dispatches, command-data growths and capacity, uniform payload bytes, readback submissions, readbacks fused with compute, submitted and skipped presentations and acquisition failures. The live counter sums those four existing timing categories, not all render-thread work. It adds no GPU commands, fences or waits and is disabled unless profiling is requested. These timings include CPU work and waiting. They cannot measure GPU utilization.
 
-### Windows legacy WebGPU compatibility
+### Windows wgpu-native compatibility
 
 The standalone build also retains the optional wgpu-native renderer for
 comparison and fallback. With `PS2_SDL_GPU=OFF`, `PS2_NATIVE_WGPU=ON` and
@@ -223,10 +273,9 @@ arena. SDL_GPU disables decode coalescing when Scale2x is enabled.
 The native and browser fixtures check expanded decode pixels against a CPU
 reference at the configured internal resolution.
 
-### Windows SDL_GPU dependency setup
+### Standalone Windows SDL_GPU setup
 
-From an x64 Visual Studio developer command prompt with Git, CMake, Ninja
-and clang-cl available, run the standalone setup (no launcher required):
+`ps2ctl setup` runs `cmake/setup_sdl_webgpu.cmake`, which also works on its own:
 
 ```cmd
 cmake -DPS2_ROOT="%CD%" -P cmake/setup_sdl_webgpu.cmake
@@ -243,43 +292,45 @@ runner and SDL fixtures. Override the DLL directory with
 `-DPS2_DAWN_RUNTIME_DIR=...` for externally supplied packages.
 The setup accepts `PS2_CLANG_CL` and `PS2_SDL_WORK_DIR` overrides.
 Only a successful package install writes the pinned surface-fix receipt.
-The same setup builds the package on x86-64 Linux and, with
-`-DPS2_WASM=ON -DPS2_EMSDK=<sdk>`, for the browser.
 Windows standalone build/runtime qualification remains pending.
+The same command builds the package on x86-64 Linux, with the system compiler.
 
-### Experimental browser SDL_GPU
+The standalone default is `build/sdl3-webgpu`; `ps2ctl` passes
+`PS2_SDL_WORK_DIR=build/workbench` (as an absolute path) through
+`cmake/setup_launcher_sdl.cmake` and keeps its packages there. Both use the same source patches,
+Dawn compiler DLL setup and per-executable deployment. External package
+users can still set `PS2_DAWN_RUNTIME_DIR`.
 
-SDL's WebGPU driver also supports Emscripten. Build the pinned SDL source with
-the **same Emscripten SDK** as the game, using a separate wasm installation:
+### Browser SDL_GPU
+
+`ps2ctl build` builds the wasm SDL package with the same Emscripten SDK
+as the game, and rebuilds it when the SDK changes. To build it by hand:
 
 ```bash
-source tools/emsdk/emsdk_env.sh
-emcmake cmake -S /path/to/SDL -B build/sdl-wasm -G Ninja \
-  -DSDL_WEBGPU=ON -DSDL_WEBGPU_EMSCRIPTEN=ON -DSDL_SHARED=OFF -DSDL_STATIC=ON \
-  -DSDL_TEST_LIBRARY=OFF -DCMAKE_C_FLAGS=-pthread -DCMAKE_CXX_FLAGS=-pthread \
-  -DCMAKE_INSTALL_PREFIX="$PWD/build/sdl-wasm-install"
-cmake --build build/sdl-wasm --target install
-PS2_WEB_GS_BACKEND=sdl PS2_WEB_SDL3_DIR="$PWD/build/sdl-wasm-install/lib/cmake/SDL3" \
-  scripts/build_web.sh mygame
+cmake -DPS2_ROOT="$PWD" -DPS2_WASM=ON -DPS2_EMSDK="$PWD/tools/emsdk" -P cmake/setup_sdl_webgpu.cmake
 ```
 
-This build links SDL3 for GS compute, transfers, synchronization and direct
+The page links SDL3 for GS compute, transfers, synchronization and direct
 WebGPU presentation; SDL itself supplies the Emdawnwebgpu port dependency.
 A dedicated SDL canvas sits behind the original input canvas. The shell still
 handles input, audio, saves, fullscreen and multiplayer, and queues physical
-pixel-size changes for the render loop. Direct presentation enables the shared
-video effects. Native direct presentation supports edge antialiasing via
-`PS2_EDGE_AA=1`. The browser menu exposes texture upscaling, sprite UV clamp, interlaced
-field blending and live Smooth edges. SDL_GPU attempts direct presentation in Firefox by default;
-legacy WebGPU retains its previous Firefox copy policy unless `?direct` is
-specified. The selected SDL adapter and driver information are printed when
-available. `?copy` forces the existing 2D fallback and `?nosurface` retains
+pixel-size changes for the render loop. SDL_GPU attempts direct presentation in Firefox by default; legacy WebGPU
+keeps its Firefox copy policy unless `?direct` is given. Direct presentation enables the shared
+video effects. Native direct presentation also supports edge antialiasing via
+`PS2_EDGE_AA=1` at launch. The browser menu exposes internal resolution,
+Scale2x texture upscaling, sprite UV clamp, and interlaced field blending;
+these startup-only options reload the page, while Smooth edges is applied
+live. `?copy` forces the existing 2D fallback and `?nosurface` retains
 headless rendering. If SDL cannot claim the canvas at startup, the original
 canvas remains available for copy mode. Browser acquisition is nonblocking
-and VSync-only; GPU timing is unavailable. Use `PS2_WEB_GS_BACKEND=wgpu` to
-switch back. Linux native and Chromium synthetic qualification are covered by
+and VSync-only; GPU timing is unavailable. SDL reports a full queue as an
+acquisition without a texture. The page then waits for its oldest submission and
+retries the frame, since skipping it would let compute work pile up until the
+browser stalls. When audio runs low it skips a display wait now and then, as the
+direct backend does, but only while that queue has had room for half a second.
+Use `PS2_WEB_GS_BACKEND=wgpu` to switch back. Linux native and Chromium synthetic qualification are covered by
 CI; Windows retail startup and Firefox direct presentation were exercised in
-the separate launcher testing branch. Physical device coverage remains open.
+the launcher testing branch. Physical device coverage remains open.
 
 ## Saves
 
@@ -291,7 +342,7 @@ The page puts a memory card in slot 1 and keeps it in the browser's storage for 
 
 ## Hosting
 
-The page uses SharedArrayBuffer for its threads, so it has to be served cross-origin isolated, with `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`. `scripts/serve.py` sends both headers and supports the Range requests the disc streaming relies on. Anyone who can reach the server can load the game, so keep it to yourself.
+The page uses SharedArrayBuffer for its threads, so it has to be served cross-origin isolated, with `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`. `ps2ctl serve` sends both headers, supports the Range requests the disc streaming relies on and sends the compressed copies of the large page files that the build leaves beside them. It listens on this machine only unless `--host 0.0.0.0` (or another address) says otherwise. `ps2ctl serve --build DIR --disc IMAGE [port]` serves a page and a disc from anywhere, `--game DIR` and `--record DIR` choose where discoveries are saved, and `--no-open` leaves the browser alone. Anyone who can reach the server can load the game, so keep it to yourself.
 
 ## Legal
 
