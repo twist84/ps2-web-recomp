@@ -74,6 +74,7 @@ void memory_cards(const fs::path& root)
     assert(card_files::replace(folder, "game", first).empty() && read(card) == card_data('a'));
     found = card_files::copies(folder);
     assert(found.size() == 3 && read(found[0].m_path) == card_data('c') && fs::exists(first));
+    assert(card_files::keep(folder, "game", start + 2 * day) == e_kept::unchanged);
     assert(!card_files::replace(folder, "game", folder / "missing.ps2").empty() && read(card) == card_data('a'));
     assert(!fs::exists(folder / "game.ps2.new") && !fs::exists(folder / "game.ps2.tmp"));
 

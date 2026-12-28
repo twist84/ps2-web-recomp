@@ -155,7 +155,7 @@ Select a game and open **Options** to choose internal resolution (1x, 2x or 3x),
 
 Until the first save, the launcher reads `PS2_SCALE`, `PS2_TEXTURE_UPSCALE`, `PS2_SPRITE_CLAMP`, `PS2_EDGE_AA` and `PS2_NO_DEINTERLACE` from its environment. Saved settings live in `games/<name>/launcher-graphics.txt` and take precedence for native launches from the GUI. Changing them requires no rebuild or PNACH edits.
 
-**Saves** in a game's menu lists its memory card and the copies that playing made of it. **Use copy** goes back to one of them, **Import** takes over a card from the browser page or PCSX2, which you can also drop on the window, and **Export** saves the chosen card elsewhere. Nothing is lost on the way: the card that was in use becomes a copy. The browser page keeps its own card, which its **Export card** and **Import card** exchange with this one.
+**Saves** in a game's menu lists its memory card and the copies that playing made of it. **Use copy** goes back to one of them, **Import** takes over a card from the browser page or PCSX2, which you can also drop on the window, and **Export** saves the chosen card elsewhere. Nothing is lost on the way: the card that was in use becomes a copy. The quick saves are next to it with their pictures. **Play from here** starts the game from the chosen one. The browser page keeps its own card, which its **Export card** and **Import card** exchange with this one.
 
 **Controls** shows the key and the gamepad input of every PS2 button and stick direction. Click one and press the new key or button, or right-click it or press **Delete** to clear it. An input that another control already uses changes places with the old one. **Applies to** chooses between one set for all games and one for the selected game; saving for all games also removes the selected game's own set. **Stick deadzone** ignores small stick movements, which stops a worn stick from drifting. Changes apply on the next native launch. The browser page keeps its own fixed keys.
 
@@ -198,6 +198,7 @@ These keys work while a native game runs, and F1 lists them on the screen:
 | F1 | shows or hides the list of keys |
 | F3 | shows the frame rate and load in the title bar |
 | F5, F9 | quick save and quick load |
+| F6, F7 | choose the slot for both, and show when it was saved |
 | F11 | fullscreen |
 | F12 | screenshot |
 | P or Pause | pauses and resumes |
@@ -205,7 +206,7 @@ These keys work while a native game runs, and F1 lists them on the screen:
 | - and + | volume, kept for the next time |
 | M | mute |
 
-The quick save is `games/mygame/quicksave.state`, one per game, and screenshots go to `games/mygame/screenshots`. A quick save only loads into the game with the executable and patches it was made with; after applying or disabling patches the runner refuses it. The memory card is not part of it, so loading does not undo a save made in the game. `--pause-unfocused` pauses while another window has the focus. Quick saves, screenshots and the kept volume need the game's folder, which the runner knows from `--disc`.
+A game has five quick save slots, `games/mygame/quicksave.state` and `quicksave-2.state` to `quicksave-5.state`, each with a small picture beside it. It starts with the slot that was saved last, and `--quick-load 2` starts from a slot. Screenshots go to `games/mygame/screenshots`. A quick save only loads into the game with the executable and patches it was made with; after applying or disabling patches the runner refuses it. The memory card is not part of it, so loading does not undo a save made in the game. `--pause-unfocused` pauses while another window has the focus. Quick saves, screenshots and the kept volume need the game's folder, which the runner knows from `--disc`.
 
 The launcher's **Controls** page changes the keys, the gamepad buttons and the stick deadzone. It writes `games/controls.txt` for all games or `games/mygame/controls.txt` for one, which then ignores the shared file. Both are plain text and can be written by hand:
 

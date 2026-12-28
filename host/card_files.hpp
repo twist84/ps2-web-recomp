@@ -145,14 +145,14 @@ inline std::vector<s_copy> surplus(const std::vector<s_copy>& found)
 
 enum class e_kept { yes, unchanged, failed };
 
-// Copies the card unless the latest copy is the same. A card that is blank or
+// Copies the card unless there is a copy that is the same. A card that is blank or
 // damaged never takes the place of a good copy.
 inline e_kept keep(const fs::path& folder, const std::string& id, std::time_t now = std::time(nullptr))
 {
     const auto source = card(folder, id);
     if (!problem(source).empty()) { return e_kept::unchanged; }
     const auto before = copies(folder);
-    if (!before.empty() && same(source, before.front().m_path)) { return e_kept::unchanged; }
+    if (std::any_of(before.begin(), before.end(), [&source](const auto& old) { return same(source, old.m_path); })) { return e_kept::unchanged; }
     std::error_code ec;
     fs::create_directories(copies_folder(folder), ec);
     auto stamp = stamp_of(now);

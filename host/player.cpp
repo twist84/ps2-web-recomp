@@ -1,6 +1,8 @@
 #include "player.hpp"
 
+#include "card_files.hpp"
 #include "path_text.hpp"
+#include "quick_saves.hpp"
 
 #include <algorithm>
 #include <array>
@@ -34,6 +36,35 @@ std::array<char, k_tail> save_tail(const s_game& game)
     }
     return tail;
 }
+
+#if SDL_VERSION_ATLEAST(3, 4, 0)
+constexpr bool k_png = true;
+constexpr auto k_write_picture = SDL_SavePNG;
+#else
+constexpr bool k_png = false;
+constexpr auto k_write_picture = SDL_SaveBMP;
+#endif
+
+// The game's pixels are not square. Stretches the short side so that no detail
+// is lost, and then makes the picture as small as asked.
+bool write_picture(const fs::path& path, std::vector<std::uint32_t>& pixels, std::uint32_t width, std::uint32_t height,
+                   float aspect, float widest)
+{
+    const auto w = static_cast<float>(width), h = static_cast<float>(height);
+    const float full_w = std::max(w, h * aspect), full_h = std::max(h, w / aspect);
+    const float scale = std::min(1.0f, widest / full_w);
+    SDL_Surface* source = SDL_CreateSurfaceFrom(static_cast<int>(width), static_cast<int>(height), SDL_PIXELFORMAT_XBGR8888,
+                                                pixels.data(), static_cast<int>(width * 4));
+    SDL_Surface* scaled = source ? SDL_ScaleSurface(source, static_cast<int>(std::lround(full_w * scale)),
+                                                    static_cast<int>(std::lround(full_h * scale)), SDL_SCALEMODE_LINEAR) : nullptr;
+    const bool saved = scaled && k_write_picture(scaled, path_text(path).c_str());
+    if (!saved) { std::fprintf(stderr, "[window] picture: %s\n", SDL_GetError()); }
+    SDL_DestroySurface(scaled);
+    SDL_DestroySurface(source);
+    return saved;
+}
+
+fs::path unfinished_picture(const s_game& game) { return game.m_folder / "quicksave.picture.tmp"; }
 
 fs::path volume_path(const s_game& game) { return game.m_folder / "volume.txt"; }
 
@@ -75,11 +106,19 @@ std::uint64_t fingerprint(const std::string& executable, const std::vector<ps2::
     return hash;
 }
 
-fs::path quick_save(const s_game& game) { return game.m_folder / "quicksave.state"; }
+fs::path quick_save(const s_game& game, int slot) { return quick_saves::state(game.m_folder, slot); }
 
 fs::path unfinished_save(const s_game& game) { return game.m_folder / "quicksave.state.tmp"; }
 
-bool keep_save(const s_game& game)
+void write_save_picture(const s_game& game, std::vector<std::uint32_t>& pixels, std::uint32_t width, std::uint32_t height, float aspect)
+{
+    constexpr float widest = 480;
+    if (write_picture(unfinished_picture(game), pixels, width, height, aspect, widest)) { return; }
+    std::error_code ec;
+    fs::remove(unfinished_picture(game), ec);
+}
+
+bool keep_save(const s_game& game, int slot)
 {
     const auto path = unfinished_save(game);
     std::ofstream output(path, std::ios::binary | std::ios::app);
@@ -87,16 +126,31 @@ bool keep_save(const s_game& game)
     output.write(tail.data(), static_cast<std::streamsize>(tail.size()));
     output.close();
     std::error_code ec;
-    if (output.good()) { fs::rename(path, quick_save(game), ec); }
-    if (output.good() && !ec) { return true; }
+    if (output.good()) { fs::rename(path, quick_save(game, slot), ec); }
+    const bool kept = output.good() && !ec;
+    if (kept)
+    {
+        // Better no picture than that of the save before.
+        fs::rename(unfinished_picture(game), quick_saves::picture(game.m_folder, slot, k_png), ec);
+        if (ec) { fs::remove(quick_saves::picture(game.m_folder, slot, k_png), ec); }
+    }
+    fs::remove(unfinished_picture(game), ec);
     fs::remove(path, ec);
-    return false;
+    return kept;
 }
 
-std::string save_problem(const s_game& game)
+std::string slot_text(const s_game& game, int slot)
 {
-    std::ifstream input(quick_save(game), std::ios::binary);
-    if (!input) { return "No quick save yet"; }
+    const auto text = "Slot " + std::to_string(slot) + ": ";
+    SDL_PathInfo info{};
+    if (!SDL_GetPathInfo(path_text(quick_save(game, slot)).c_str(), &info)) { return text + "empty"; }
+    return text + card_files::stamp_text(card_files::stamp_of(static_cast<std::time_t>(SDL_NS_TO_SECONDS(info.modify_time))));
+}
+
+std::string save_problem(const s_game& game, int slot)
+{
+    std::ifstream input(quick_save(game, slot), std::ios::binary);
+    if (!input) { return "Slot " + std::to_string(slot) + " is empty"; }
     const auto expected = save_tail(game);
     std::array<char, k_tail> tail{};
     input.seekg(-static_cast<std::streamoff>(tail.size()), std::ios::end);
@@ -131,28 +185,12 @@ std::string write_screenshot(const s_game& game, std::vector<std::uint32_t>& pix
     char stamp[64];
     std::snprintf(stamp, sizeof stamp, "%04d-%02d-%02d_%02d-%02d-%02d", now.year, now.month, now.day, now.hour,
                   now.minute, now.second);
-#if SDL_VERSION_ATLEAST(3, 4, 0)
-    const auto save = SDL_SavePNG;
-    const std::string extension = ".png";
-#else
-    const auto save = SDL_SaveBMP;
-    const std::string extension = ".bmp";
-#endif
+    const std::string extension = k_png ? ".png" : ".bmp";
     std::string name = stamp + extension;
     for (int i = 2; fs::exists(folder / name, ec); ++i) { name = stamp + ("_" + std::to_string(i)) + extension; }
 
-    // The game's pixels are not square. Stretch the short side so that no detail is lost.
-    const auto w = static_cast<float>(width), h = static_cast<float>(height);
-    const int out_w = static_cast<int>(std::lround(std::max(w, h * aspect)));
-    const int out_h = static_cast<int>(std::lround(std::max(h, w / aspect)));
-    SDL_Surface* source = SDL_CreateSurfaceFrom(static_cast<int>(width), static_cast<int>(height), SDL_PIXELFORMAT_XBGR8888,
-                                                pixels.data(), static_cast<int>(width * 4));
-    SDL_Surface* scaled = source ? SDL_ScaleSurface(source, out_w, out_h, SDL_SCALEMODE_LINEAR) : nullptr;
-    const bool saved = scaled && save(scaled, path_text(folder / name).c_str());
-    if (!saved) { std::fprintf(stderr, "[window] screenshot: %s\n", SDL_GetError()); }
-    SDL_DestroySurface(scaled);
-    SDL_DestroySurface(source);
-    return saved ? name : "";
+    constexpr float any_width = 100000;
+    return write_picture(folder / name, pixels, width, height, aspect, any_width) ? name : "";
 }
 
 void draw_lines(SDL_Renderer* renderer, const std::string& text, float x, float y)

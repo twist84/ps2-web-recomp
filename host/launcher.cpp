@@ -13,6 +13,7 @@
 #include "patches.hpp"
 #include "path_text.hpp"
 #include "play_time.hpp"
+#include "quick_saves.hpp"
 #include "self_update.hpp"
 
 #include <imgui.h>
@@ -73,6 +74,8 @@ constexpr std::array k_covers{"cover.png", "cover.jpg", "cover.jpeg", "cover.bmp
 // The place for a cover on the banner, and the most pixels a stored one gets.
 constexpr float k_cover_width = 218, k_cover_height = 173;
 constexpr int k_cover_pixels = 1200;
+// The place for a quick save's picture
+constexpr float k_slot_width = 200, k_slot_height = 150;
 
 constexpr std::array k_graphics_names{"PS2_SCALE", "PS2_TEXTURE_UPSCALE", "PS2_SPRITE_CLAMP", "PS2_EDGE_AA", "PS2_NO_DEINTERLACE"};
 // The first follows the game's patch, which ps2ctl knows.
@@ -341,6 +344,7 @@ private:
     void choose_disc(const std::string& path);
     void show_patches();
     void show_saves();
+    void show_slot(int slot);
     // Asks before it replaces the game's memory card.
     void replace_card(const std::string& game, const fs::path& source, const std::string& name);
     void load_sections(const std::string& path, s_sections& sections, const std::string& active = {});
@@ -467,6 +471,10 @@ private:
     std::vector<card_files::s_copy> m_cards;
     // 0 is the card in use, the others are copies.
     std::size_t m_card = 0;
+    // When each quick save was made, in words, or empty
+    std::array<std::string, quick_saves::k_slots> m_slots;
+    int m_slot = 1;
+    SDL_Texture* m_slot_picture = nullptr;
     fs::path m_export;
 
     controls::s_controls m_controls;
@@ -568,6 +576,7 @@ c_launcher::c_launcher(SDL_Window* window, SDL_Renderer* renderer) : m_window(wi
 c_launcher::~c_launcher()
 {
     SDL_DestroyTexture(m_cover);
+    SDL_DestroyTexture(m_slot_picture);
     for (auto* pad : m_pads) { SDL_CloseGamepad(pad); }
 }
 
@@ -1319,6 +1328,7 @@ void c_launcher::finish(const c_launcher_process::s_result& result)
            m_command_game + " is ready.", false);
     load_library();
     if (m_page == e_page::patches && !m_selected.empty()) { show_patches(); }
+    if (m_page == e_page::saves && !m_selected.empty()) { show_saves(); }
 }
 
 void c_launcher::clear_log(const std::string& text)
@@ -1417,14 +1427,31 @@ void c_launcher::show_saves()
     report("Ready", false);
     const auto folder = m_root / "games" / text_path(m_selected);
     const auto card = card_files::card(folder, m_selected);
-    SDL_PathInfo info{};
-    m_card_time.clear();
-    if (card_files::problem(card).empty() && SDL_GetPathInfo(path_text(card).c_str(), &info))
+    const auto written = [](const fs::path& path) -> std::string
     {
-        m_card_time = card_files::stamp_text(card_files::stamp_of(static_cast<std::time_t>(SDL_NS_TO_SECONDS(info.modify_time))));
-    }
+        SDL_PathInfo info{};
+        if (!SDL_GetPathInfo(path_text(path).c_str(), &info)) { return {}; }
+        return card_files::stamp_text(card_files::stamp_of(static_cast<std::time_t>(SDL_NS_TO_SECONDS(info.modify_time))));
+    };
+    m_card_time = card_files::problem(card).empty() ? written(card) : "";
+    for (int slot = 1; slot <= quick_saves::k_slots; ++slot) { m_slots[static_cast<std::size_t>(slot - 1)] = written(quick_saves::state(folder, slot)); }
+    show_slot(quick_saves::latest(folder));
     m_cards = card_files::copies(folder);
     m_card = 0;
+}
+
+void c_launcher::show_slot(int slot)
+{
+    m_slot = slot;
+    SDL_DestroyTexture(m_slot_picture);
+    m_slot_picture = nullptr;
+    const float pixels = m_scale * SDL_GetWindowPixelDensity(m_window);
+    for (const bool png : {true, false})
+    {
+        const auto surface = picture::shrink(picture::load(quick_saves::picture(m_root / "games" / text_path(m_selected), slot, png)),
+            static_cast<int>(k_slot_width * pixels), static_cast<int>(k_slot_height * pixels));
+        if (surface && !m_slot_picture) { m_slot_picture = SDL_CreateTextureFromSurface(m_renderer, surface.get()); }
+    }
 }
 
 void c_launcher::replace_card(const std::string& game, const fs::path& source, const std::string& name)
@@ -2400,6 +2427,54 @@ void c_launcher::draw_saves()
     }
     if (button("Import...", 318, 242, 112, 40, false, !busy() && !m_picking)) { pick(e_pick::card); }
     label("Playing keeps a copy whenever the card changed.", 27, 362, 420, 24, k_small, k_muted);
+
+    const float left = 470;
+    label("Quick saves", left + 1, 120, 200, 24, k_small, k_muted);
+    ImGui::SetCursorPos({px(left), px(146)});
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
+    ImGui::BeginChild("slots", {px(232), px(150)}, ImGuiChildFlags_NavFlattened);
+    ImGui::BeginDisabled(busy());
+    for (int slot = 1; slot <= quick_saves::k_slots; ++slot)
+    {
+        const auto& time = m_slots[static_cast<std::size_t>(slot - 1)];
+        ImGui::PushID(slot);
+        if (row(std::to_string(slot) + "    " + (time.empty() ? "Empty" : time), slot == m_slot, px(30), 8, ImGuiSelectableFlags_SelectOnNav) && slot != m_slot)
+        {
+            show_slot(slot);
+        }
+        ImGui::PopID();
+    }
+    ImGui::EndDisabled();
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+    const auto origin = ImGui::GetWindowPos();
+    const auto at = [&](float x, float y) { return ImVec2{origin.x + px(x), origin.y + px(y)}; };
+    ImGui::GetWindowDrawList()->AddRectFilled(at(left + 244, 146), at(left + 244 + k_slot_width, 146 + k_slot_height), k_panel);
+    if (m_slot_picture)
+    {
+        const float density = m_scale * SDL_GetWindowPixelDensity(m_window);
+        const float w = static_cast<float>(m_slot_picture->w) / density, h = static_cast<float>(m_slot_picture->h) / density;
+        const float x = left + 244 + (k_slot_width - w) / 2, y = 146 + (k_slot_height - h) / 2;
+        ImGui::GetWindowDrawList()->AddImage(static_cast<ImTextureID>(reinterpret_cast<std::intptr_t>(m_slot_picture)), at(x, y), at(x + w, y + h));
+    }
+    const bool saved = !m_slots[static_cast<std::size_t>(m_slot - 1)].empty();
+    if (button("Play from here", left, 308, 150, 40, saved, !busy() && saved))
+    {
+        remember(m_selected);
+        start({"run", m_selected, "--quick-load", std::to_string(m_slot)});
+    }
+    if (button("Delete...", left + 162, 308, 100, 40, false, !busy() && saved))
+    {
+        m_dialog = s_dialog{"Quick save", "Delete the quick save in slot " + std::to_string(m_slot) + " of " + m_selected + "?\n\nThis cannot be undone.", "Delete",
+            [this, folder, slot = m_slot]
+            {
+                const bool gone = quick_saves::erase(folder, slot);
+                show_saves();
+                if (!gone) { return error("Could not delete the quick save"); }
+                report("Quick save deleted", false);
+            }};
+    }
+    label("F5 saves and F9 loads. F6 and F7 choose the slot.", left + 1, 362, 440, 24, k_small, k_muted);
 }
 
 void c_launcher::draw_settings()

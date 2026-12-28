@@ -29,12 +29,16 @@ s_game find_game(const std::string& disc, const std::string& executable, const s
 // A save state holds the game's code and patched values, so it only fits a build made from the same ones.
 std::uint64_t fingerprint(const std::string& executable, const std::vector<ps2::Patch>& patches);
 
-std::filesystem::path quick_save(const s_game& game);
+std::filesystem::path quick_save(const s_game& game, int slot = 1);
 std::filesystem::path unfinished_save(const s_game& game);
-// Marks the state written to unfinished_save() with the game's build and puts it in place of the last one.
-bool keep_save(const s_game& game);
+// Keeps a small picture for the save that is about to be made.
+void write_save_picture(const s_game& game, std::vector<std::uint32_t>& pixels, std::uint32_t width, std::uint32_t height, float aspect);
+// Marks the state written to unfinished_save() with the game's build and puts it and its picture in the slot.
+bool keep_save(const s_game& game, int slot = 1);
 // Why the quick save cannot be loaded, empty when it can.
-std::string save_problem(const s_game& game);
+std::string save_problem(const s_game& game, int slot = 1);
+// "Slot 2: 28 Dec 2026, 10:30"
+std::string slot_text(const s_game& game, int slot);
 
 int read_volume(const s_game& game);
 void write_volume(const s_game& game, int volume);

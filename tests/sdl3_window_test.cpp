@@ -1,5 +1,6 @@
 #include "controls.hpp"
 #include "play_time.hpp"
+#include "quick_saves.hpp"
 #include "window.hpp"
 #include "ps2/system.hpp"
 #include "../runtime/src/iop/sio2.hpp"
@@ -69,6 +70,20 @@ static bool check_game_folder(const fs::path& folder)
     {
         return false;
     }
+    // Each slot has its own state and picture, and a save without a picture does not keep the last one's.
+    if (!write(code, "one") || player::save_problem(game, 2) != "Slot 2 is empty" || player::slot_text(game, 2) != "Slot 2: empty") { return false; }
+    std::vector<std::uint32_t> view(640 * 448, 0xff00ff00u);
+    player::write_save_picture(game, view, 640, 448, 4.0f / 3.0f);
+    if (!write(player::unfinished_save(game), "second") || !player::keep_save(game, 2) || !player::save_problem(game, 2).empty() ||
+        !read(player::quick_save(game, 2)).starts_with("second") || read(player::quick_save(game)) != "cut" ||
+        player::slot_text(game, 2).size() < 20 || quick_saves::latest(folder) != 2 ||
+        (!fs::exists(quick_saves::picture(folder, 2)) && !fs::exists(quick_saves::picture(folder, 2, false))) ||
+        !write(player::unfinished_save(game), "again") || !player::keep_save(game, 2) ||
+        fs::exists(quick_saves::picture(folder, 2)) || fs::exists(quick_saves::picture(folder, 2, false)))
+    {
+        return false;
+    }
+    if (!quick_saves::erase(folder, 2) || fs::exists(player::quick_save(game, 2)) || !fs::exists(player::quick_save(game))) { return false; }
     if (player::read_volume(game) != 100) { return false; }
     player::write_volume(game, 30);
     if (player::read_volume(game) != 30) { return false; }
@@ -243,7 +258,7 @@ int main()
         fs::remove_all(folder, ec);
         return 1;
     }
-    if (!open_window({false, false, {folder, "test", 0}})) { return 1; }
+    if (!open_window({false, false, {folder, "test", 0}, 0, {}})) { return 1; }
     const int result = run_window([&folder] {
         int count = 0;
         SDL_Window **windows = SDL_GetWindows(&count);

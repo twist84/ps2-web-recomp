@@ -2,6 +2,7 @@
 
 #include "controls.hpp"
 #include "play_time.hpp"
+#include "quick_saves.hpp"
 
 #include "ps2/state_request.hpp"
 #include "ps2/system.hpp"
@@ -64,6 +65,7 @@ constexpr const char *kHelp =
     "F1    Show or hide this list\n"
     "F3    Performance in the title bar\n"
     "F5    Quick save\n"
+    "F6 F7 Choose a quick save slot\n"
     "F9    Quick load\n"
     "F11   Fullscreen\n"
     "F12   Screenshot\n"
@@ -81,16 +83,17 @@ std::string g_overlay_text;
 bool g_help = false, g_stats = false, g_muted = false, g_redraw = false, g_unfocused_pause = false;
 std::atomic<bool> g_reload_pads{false};
 int g_volume = 100;
+int g_slot = 1;
 std::thread g_screenshot;
 // How many frames a held game may still run. A save or load that was asked for happens between two.
 std::atomic<int> g_steps{0};
 std::atomic<bool> g_paused{false}, g_fast{false}, g_closing{false}, g_restart_stats{false};
 
 // From any thread.
-void show_message(const std::string &text) {
+void show_message(const std::string &text, Uint64 ms = kMessageMs) {
     const std::lock_guard<std::mutex> lock(g_message_mutex);
     g_message = text;
-    g_message_until = SDL_GetTicks() + kMessageMs;
+    g_message_until = SDL_GetTicks() + ms;
 }
 
 // Brings the text on the picture up to date and tells whether it changed.
@@ -123,20 +126,43 @@ bool held() {
     return false;
 }
 
+// What the game shows right now. False before its first picture.
+bool current_picture(std::vector<std::uint32_t> &pixels, std::uint32_t &width, std::uint32_t &height) {
+    if (g_gpu_present) return ps2::capture_frame(pixels, width, height);
+    if (!g_texture || g_pixels.size() != static_cast<std::size_t>(g_tex_w) * g_tex_h) return false;
+    pixels = g_pixels;
+    width = g_tex_w;
+    height = g_tex_h;
+    return true;
+}
+
+void choose_slot(int step) {
+    if (g_window_options.m_game.m_folder.empty()) return show_message("Quick saves need a game folder");
+    g_slot = (g_slot - 1 + step + quick_saves::k_slots) % quick_saves::k_slots + 1;
+    show_message(player::slot_text(g_window_options.m_game, g_slot));
+}
+
 void quick_state(bool loading) {
     const player::s_game &game = g_window_options.m_game;
     if (game.m_folder.empty()) return show_message("Quick saves need a game folder");
     if (loading)
-        if (const std::string problem = player::save_problem(game); !problem.empty()) return show_message(problem);
+        if (const std::string problem = player::save_problem(game, g_slot); !problem.empty()) return show_message(problem);
     static std::string path;
+    static int slot;
     static std::atomic<bool> busy{false};
     if (busy.exchange(true)) return;
-    path = (loading ? player::quick_save(game) : player::unfinished_save(game)).string();
+    slot = g_slot;
+    path = (loading ? player::quick_save(game, slot) : player::unfinished_save(game)).string();
+    if (std::vector<std::uint32_t> pixels; !loading) {
+        std::uint32_t width = 0, height = 0;
+        if (current_picture(pixels, width, height)) player::write_save_picture(game, pixels, width, height, ps2::g_options.display_aspect());
+    }
     const bool asked = ps2::request_state_operation(loading, path.c_str(), [](bool load, bool success) {
-        if (!load) success = success && player::keep_save(g_window_options.m_game);
+        if (!load) success = success && player::keep_save(g_window_options.m_game, slot);
         // the snapshot brings back the buttons that were held when it was taken
         if (load) g_reload_pads = true;
-        show_message(success ? (load ? "State loaded" : "State saved") : (load ? "Could not load the state" : "Could not save the state"));
+        const std::string place = "slot " + std::to_string(slot);
+        show_message(success ? (load ? "Loaded " : "Saved in ") + place : (load ? "Could not load " : "Could not save in ") + place);
         busy = false;
     });
     if (!asked) busy = false;
@@ -163,14 +189,7 @@ void take_screenshot() {
     if (g_window_options.m_game.m_folder.empty()) return show_message("Screenshots need a game folder");
     std::vector<std::uint32_t> pixels;
     std::uint32_t width = 0, height = 0;
-    if (g_gpu_present) {
-        if (!ps2::capture_frame(pixels, width, height)) return show_message("Nothing to capture yet");
-    } else {
-        if (!g_texture || g_pixels.size() != static_cast<std::size_t>(g_tex_w) * g_tex_h) return show_message("Nothing to capture yet");
-        pixels = g_pixels;
-        width = g_tex_w;
-        height = g_tex_h;
-    }
+    if (!current_picture(pixels, width, height)) return show_message("Nothing to capture yet");
     // Compressing takes several frames' time.
     if (g_screenshot.joinable()) g_screenshot.join();
     g_screenshot = std::thread([pixels = std::move(pixels), width, height]() mutable {
@@ -199,6 +218,8 @@ void press_hotkey(const SDL_KeyboardEvent &key) {
         show_message(g_stats ? "Performance in the title bar" : "Performance off");
         break;
     case SDLK_F5: quick_state(false); break;
+    case SDLK_F6: choose_slot(-1); break;
+    case SDLK_F7: choose_slot(1); break;
     case SDLK_F9: quick_state(true); break;
     case SDLK_F11:
         if (!SDL_SetWindowFullscreen(g_window, !(SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN)))
@@ -723,6 +744,8 @@ bool open_window(const s_window_options &options)
     std::vector<std::string> problems;
     g_controls = controls::for_game(options.m_game.m_folder, problems);
     for (const auto &problem : problems) std::fprintf(stderr, "[window] controls.txt: %s\n", problem.c_str());
+    g_slot = options.m_slot ? options.m_slot : quick_saves::latest(options.m_game.m_folder);
+    if (!options.m_message.empty()) { show_message(options.m_message, 8000); }
     name_window();
     fill_free_ports();
     if (fullscreen) { SDL_HideCursor(); }
