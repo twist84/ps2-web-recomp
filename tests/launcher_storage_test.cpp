@@ -313,14 +313,16 @@ int main()
     assert(screenshots::list(base / "games/b").empty());
 
     // Shortcuts replace their own kind and nothing else.
-    desktop_shortcut::s_shortcut shortcut{base / "50% \"off\"" / "ps2launcher", base, "a", "What: a game?", {}};
+    desktop_shortcut::s_shortcut shortcut{base / "50% off" / "ps2launcher", base, "a", "What: a game?", {}};
     assert(desktop_shortcut::file_name("What: a game?") == "What- a game-" && desktop_shortcut::file_name("End.. ") == "End");
     if (desktop_shortcut::k_available)
     {
         const auto desktop = base / "desktop";
         fs::create_directories(desktop);
         const auto first = desktop_shortcut::place(desktop, shortcut);
-        assert(first.stem() == "What- a game-" && desktop_shortcut::write(first, shortcut) && fs::file_size(first) > 50);
+        assert(first.stem() == "What- a game-");
+        assert(desktop_shortcut::write(first, shortcut));
+        assert(fs::file_size(first) > 50 && desktop_shortcut::starts_game(first, shortcut));
         assert(desktop_shortcut::place(desktop, shortcut) == first);
         shortcut.m_game = "b";
         assert(desktop_shortcut::place(desktop, shortcut).stem() == "What- a game- (b)");
@@ -328,6 +330,8 @@ int main()
         shortcut.m_game = "a";
         assert(desktop_shortcut::place(desktop, shortcut).stem() == "What- a game- (a)");
     }
+    // Windows has no quotation marks in paths.
+    shortcut.m_program = base / "50% \"off\"" / "ps2launcher";
     const auto entry = desktop_shortcut::entry_text(shortcut);
     assert(entry.find("Name=What: a game?\n") != std::string::npos && entry.find("50%% \\\\\"off\\\\\"") != std::string::npos);
     assert(entry.find("\" --play a\n") != std::string::npos);
