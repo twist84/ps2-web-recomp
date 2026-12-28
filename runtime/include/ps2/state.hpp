@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace ps2::state {
@@ -158,6 +159,8 @@ private:
 class Writer : public Stream {
 public:
     Writer() : Stream(true) {}
+    // Writes into memory that was used before.
+    explicit Writer(std::vector<std::uint8_t> &&reused) : Stream(true), out(std::move(reused)) { out.clear(); }
     void bytes(void *data, std::size_t size) override {
         if (!size) return; // Empty containers may have a null data() pointer.
         const auto *p = static_cast<const std::uint8_t *>(data);

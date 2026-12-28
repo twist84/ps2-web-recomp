@@ -118,6 +118,71 @@ ps2ctl patches mygame clear
 
 Use an x64 Visual Studio developer prompt with CMake and Ninja. The translated code is compiled with `clang-cl`, so name an LLVM SDK root once with `ps2ctl setup --llvm ROOT`. This also builds SDL3 with Dawn and stages its shader compiler DLLs, which each native build copies beside `ps2run.exe`. Vulkan loader warnings can appear where Vulkan is not installed; Direct3D 12 is the intended path. `ps2ctl` then works as described above.
 
+The [desktop launcher](#desktop-launcher) does the same from a window.
+
+### Desktop launcher
+
+`ps2launcher` is a window around `ps2ctl` for Linux, macOS and Windows. It needs nothing beyond what the native runner needs. Building it also builds `ps2ctl`; keep the two side by side. The first build downloads [SDL3](https://www.libsdl.org/) and [Dear ImGui](https://github.com/ocornut/imgui) and compiles them for the launcher alone, which takes a minute.
+
+```bash
+cmake -S . -B build/workbench -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build/workbench --target ps2launcher
+build/workbench/ps2launcher
+```
+
+On Windows, build it in the developer prompt described above and start it with `start "" ".\build\workbench\ps2launcher.exe"`. On Linux, **Browse...** uses the desktop's file dialogs, for which either `zenity` must be installed or `libdbus-1-dev` be present when the launcher is built. Without them, type or paste the paths. **Move** needs the dialog.
+
+The launcher checks for a newer version each time it starts and then shows **Update** at the top. That lists the changes, downloads them with Git, rebuilds `ps2ctl` and the launcher and starts the new one. Games, saves and settings stay, and each game is rebuilt the next time you play it. If the new version cannot be built or you cancel, the old one stays. Updates come from the branch that is checked out. Nothing is changed if you edited files of this repository or made commits of your own. **Setup** turns the check at each start off and has a button to check at any time. `ps2ctl update` does the same without the launcher, and `ps2ctl update --check` only looks.
+
+**Library** opens your existing profiles and remembers your last selection. Double-click a game or select **Play**. Native launches pick up newly recorded VU1 programs. The library counts recordings on disk and generated programs separately because the compiler also discovers jump targets. Use **Rebuild** after changing runtime sources. It compiles only what changed. **Clean build** in the game's menu removes the last native build first and compiles all of it again, which takes as long as the first time. **Rebuild all games** goes through every game with a native build, one after another, for example overnight, and carries on when one fails. The launcher offers it after an update.
+
+Playing often reaches code that the import missed. It runs right away, only slower, and the library shows how many such places are new. **Improve game** in the game's menu translates them and rebuilds. Your saves stay. A game imported by an older version shows no number until it has been improved once.
+
+The library also shows how long you have played each game and when you last did. The native player keeps both in `games/<name>/play-time.txt`, however it was started, and leaves out the time a game is paused. Earlier play and the browser page are not counted.
+
+The box at the top left switches between the list and **Covers**, which shows every game with its picture. The activity log then makes room for the covers. **Open log** still opens it, and the other pages show it as before.
+
+The games can be in order of name, last play or play time. The search box, also reached with **Ctrl+F**, finds games by any part of their title or ID. Enter or the down arrow goes on to the games, and Escape empties the box.
+
+To give a game a cover, drop a PNG, JPEG or BMP picture on the window while the game is selected, or use **Choose cover** in its menu. The launcher keeps a copy as `games/<name>/cover.png` and never looks for covers online. A game without a cover shows its newest screenshot, or the picture of its newest quick save. A disc image dropped on the window opens **Add game** with it filled in, and a PNACH file opens **Patches**.
+
+A gamepad works too: the D-pad or left stick moves, the A or cross button chooses, B or circle goes back, Y or triangle opens the selected game's menu, and the shoulder buttons change pages. The launcher lets go of gamepads while a native game runs and while another window has the focus.
+
+Right-click a game or press **Shift+F10** for launch, patch, graphics, controls, rebuild and folder actions.
+
+To work on several games at once, select them with **Ctrl+click** and **Shift+click**, or by dragging over them. **Ctrl+A** selects all games in sight, and Escape goes back to one. The menu then rebuilds, improves, backs up or deletes all of them, one after another, and carries on when one fails. **Rebuild** does all of them too. The other buttons stay with the game whose name is shown.
+
+- **Rename** (F2) gives the game a title, such as "Super Dragon Ball Z", which the launcher and the game's window then show in place of the ID. It is kept in `games/<id>/title.txt`. The same page changes the ID, and with it the game folder, matching memory card and `generated/<id>` folder together. Use letters, digits, underscores and hyphens. Build caches stay under their original names.
+- **Disk space** lists what each game's files, translated code and builds take up, along with the tools, the backups and what is free. **Remove builds** frees the largest part of a game that you are not playing: its saves and files stay, and the next play compiles it again. **Remove leftovers** deletes builds and code of games that are not in `games` any more, as they remain after a rename. `ps2ctl space` does the same.
+- **Move** relocates the game folder to `<chosen folder>/<id>`, on Windows on a local drive. Choose the repository's `games` folder to bring it back. A link in `games`, on Windows a directory junction, keeps the CLI path working. A disc image that is only linked stays where it is. Generated code and builds stay in the repository. Close other programs using the game before moving it and keep the destination drive connected.
+- **Back up game** (`ps2ctl backup <id>`) creates a verified, timestamped ZIP in `backups/`. It includes `games/<id>/` (including the imported ISO and saves) and `generated/<id>/` when present. Builds are excluded. Install 7-Zip on PATH or use zip and unzip. Allow space for a full disc image.
+- **Screenshots** shows the pictures taken with F12. Each can be copied to paste it elsewhere, made the cover, opened or deleted.
+- **Desktop shortcut** puts a file on the desktop, on Windows and Linux, that starts the game with its options and without the launcher. The launcher only appears while the game has to be built or when something went wrong. The cover becomes the icon. Some Linux desktops ask first whether the file may be started. `ps2launcher --play <id>` does the same.
+- **Backups** lists those ZIPs. **Restore** brings a game back from one, also after it was deleted, and asks before it replaces a game that is still there. A backup from elsewhere can be chosen or dropped on the window. The builds are not in it, so the next play compiles the game. `ps2ctl restore <backup.zip>` does the same, and needs `--replace` for a game that is there.
+- **Delete game** permanently removes the game data, including moved files, saves, generated code and per-game native and browser builds after confirmation. Backups and shared tools remain. The CLI equivalent requires `ps2ctl delete <id> --yes`. Close any other processes using the game first.
+
+Select a game and open **Options** to choose internal resolution (1x, 2x or 3x), Scale2x texture upscaling, edge smoothing, deinterlacing, the aspect ratio, sprite UV clamping, whether games start in fullscreen and whether they pause while another window has the focus. The automatic aspect ratio is that of the applied patch, or 4:3. The others override it, and wide ones stretch the picture of a game that does not draw for them. **Save and play** launches immediately. **Save** applies the choices on the next native launch. **Defaults** selects 1x, automatic and deinterlacing, with everything else off. Save to keep those defaults.
+
+Until the first save, the launcher reads `PS2_SCALE`, `PS2_TEXTURE_UPSCALE`, `PS2_SPRITE_CLAMP`, `PS2_EDGE_AA` and `PS2_NO_DEINTERLACE` from its environment. Saved settings live in `games/<name>/launcher-graphics.txt` and take precedence for native launches from the GUI. Changing them requires no rebuild or PNACH edits.
+
+**Saves** in a game's menu lists its memory card and the copies that playing made of it. **Use copy** goes back to one of them, **Import** takes over a card from the browser page or PCSX2, which you can also drop on the window, and **Export** saves the chosen card elsewhere. Nothing is lost on the way: the card that was in use becomes a copy. The quick saves are next to it with their pictures. **Play from here** starts the game from the chosen one. The browser page keeps its own card, which its **Export card** and **Import card** exchange with this one.
+
+**Controls** shows the key and the gamepad input of every PS2 button and stick direction. Click one and press the new key or button, or right-click it or press **Delete** to clear it. An input that another control already uses changes places with the old one. **Applies to** chooses between one set for all games and one for the selected game; saving for all games also removes the selected game's own set. **Stick deadzone** ignores small stick movements, which stops a worn stick from drifting. Changes apply on the next native launch. The browser page keeps its own fixed keys.
+
+For first-time setup on Windows, choose **Setup**, browse to `clang-cl.exe`, and select **Set up native**. Elsewhere this is optional. Then choose **Add game**, pick a disc image, adjust the suggested profile name if needed, and optionally select a PNACH file. **Import and play** builds the native version and starts it on success. To add several games, choose all their disc images at once, or drop them or their folder on the window. The launcher lists what it found, leaves out what is in the library already, and imports the rest one after another. One that fails does not stop the others.
+
+While something is built, the launcher shows the current stage, how many of its steps are done and, once there is enough to go by, about how long that stage still takes. An import has several stages, and how often it looks for more code depends on the game, so there is no estimate for the whole of it. The taskbar shows the progress too where the desktop supports that. When a command that took longer than ten seconds ends while you are in another window, you get a notification; on Linux this needs `notify-send`.
+
+When a command fails, **Copy report** puts what somebody needs to help you on the clipboard: the failing part of the output, the version, the compiler and the system. Your home folder is written as `~`, so that its name stays with you. `ps2ctl version <game>` prints the same details without the output.
+
+**Cancel** stops the build together with the compilers it started. Finished steps are kept: importing or building again continues from there, and **Play** completes an import that was stopped while translating or building. If it was stopped while reading the disc, import the disc again. Closing the window during a build offers to stop it.
+
+For browser play, run **Set up native + browser** once. Setup reuses an installed Emscripten SDK and compiles a small WebAssembly test even when the native tools are up to date. Wait for **Native and browser tools ready**. **Browser** builds the web target and starts its local server. Use **Stop server** when finished. **Open log** shows the full output for the current or most recent command. The launcher streams stdout and stderr through a pipe and appends complete lines in 40 ms batches. The **Follow output** button starts on. Switch it off to read earlier lines and back on to jump to the latest output. Drag over lines or use Shift and the arrow keys to select them, and Ctrl+C, on macOS Cmd+C, to copy. The window keeps the last 20,000 lines. Each command replaces its own log in `build/workbench/launcher-*.log`.
+
+You can make a desktop shortcut to the launcher. If a build started that way on Windows cannot find the Visual Studio tools, start the launcher from the developer prompt.
+
+**Patches** lists the sections of a PNACH file. Tick the ones you want, and they apply together with the lines outside any section. **Add** puts the sections of another file in the same list. **Apply and play** rebuilds the native game and starts a fresh session. **Disable patches** restores the unmodified game and keeps the PNACH copy for later use.
+
 ## Browsers
 
 The page needs WebGPU for the GPU renderer. Chrome and Edge have it on Windows and macOS. On Linux it is off by default in Chrome and Chromium: turn on `chrome://flags/#enable-unsafe-webgpu` and `chrome://flags/#enable-vulkan` and restart the browser, as the page tells you when it finds no usable adapter. Without WebGPU the software renderer takes over, which is fine for menus and far too slow for 3D. On laptops with two GPUs, a canvas drawn on the discrete GPU sometimes cannot be shown on the screen; the page tries both adapters and falls back to copying frames through a 2D canvas.
@@ -126,7 +191,7 @@ The keyboard maps the face buttons to Z (cross), X (circle), A (square) and S (t
 
 ## Playing natively
 
-The native runner, `build/native-mygame/ps2run`, plays the game in a window through SDL3, which handles the window, controllers, sound and, on x86-64 Linux and Windows, the GPU. `ps2ctl run mygame` plays a ported game, first building what is missing or compiling newly recorded vector unit programs (`--no-build` skips that), and `ps2ctl port mygame "My Game.iso" --native-only` builds just the native runner. The keyboard uses the page's keys, the arrow keys for the D-pad, I, J, K and L for the left stick and 8, 4, 5 and 6 for the right stick, and any game controller SDL recognizes works too, the Steam Deck's own controls included, with the same trigger pressure and vibration as in the browser.
+The native runner, `build/native-mygame/ps2run`, plays the game in a window through SDL3, which handles the window, controllers, sound and, on x86-64 Linux and Windows, the GPU. `ps2ctl run mygame` plays a ported game, first building what is missing or compiling newly recorded vector unit programs (`--no-build` skips that), and `ps2ctl port mygame "My Game.iso" --native-only` builds just the native runner. The keyboard starts out with the page's keys, the arrow keys for the D-pad, I, J, K and L for the left stick and 8, 4, 5 and 6 for the right stick, plus E and R for L3 and R3, and any game controller SDL recognizes works too, the Steam Deck's own controls included, with the same trigger pressure and vibration as in the browser.
 
 The memory card is `games/mygame/mygame.ps2`. `ps2ctl run` copies it to `games/mygame/card-backups` before and after playing whenever it changed. The latest five copies stay, and for earlier days the last one of each, up to twelve in all, which take about 8 MB each. `ps2ctl saves mygame` lists them, `restore` puts one back, and `import` and `export` exchange the card with the page, PCSX2 or another computer. What a replaced card held is kept as another copy.
 
@@ -136,7 +201,46 @@ Options after the name go to the runner, which can also be started directly:
 build/native-mygame/ps2run games/mygame/disc/SLUS_123.45 --disc games/mygame/disc.iso --window --memcard mygame.ps2
 ```
 
-`--fullscreen` starts in fullscreen and F11 switches back and forth. `--widescreen` is the 16:9 setting, `--aspect 4:3|16:9|21:9|32:9` selects native presentation shape (ultrawide still needs game-specific projection patches), and `--patches games/mygame/patches.txt` writes the patches `ps2ctl port` collected, which `ps2ctl run` passes on its own. `PS2_SCALE=2` or `3` raises the internal resolution. As in the browser, the emulation, vector unit 1 and the GS each run on their own thread, which takes God of War II from 43 to 60 frames per second at the native resolution on the test laptop; `PS2_ONE_THREAD=1` puts everything back on one thread. The memory card file uses the same layout as the page's exported cards. On a Steam Deck the runner can be added to Steam as a non-Steam game, though nobody has tried it on one yet.
+These keys work while a native game runs, and F1 lists them on the screen:
+
+| Key | What it does |
+| --- | --- |
+| Esc, or Start and Select together | opens a menu with saves, volume, fullscreen, FPS counter, screenshot and quit |
+| F1 | shows or hides the list of keys |
+| F2 | shows or hides the frames per second on the picture |
+| F3 | shows the frame rate and load in the title bar |
+| F5, F9 | quick save and quick load |
+| F6, F7 | choose the slot for both, and show when it was saved |
+| F11 | fullscreen |
+| F12 | screenshot |
+| P or Pause | pauses and resumes |
+| Tab | fast-forward while held, without sound |
+| - and + | volume, kept for the next time |
+| M | mute |
+
+The menu works with any gamepad: the d-pad or left stick moves, cross or Start chooses, circle goes back. It uses whatever drives Start and Select in the controls. The game does not see the two buttons then. If other buttons are held as well, only the game gets them, because many games restart that way.
+
+When the gamepad you play with disconnects, the game waits until it is back. P goes on without it.
+
+The window opens where it was when the game was last closed, at the same size, maximized or fullscreen as well. That is kept per game in `games/mygame/window.txt`, along with whether the FPS counter is on. A window whose monitor is gone opens in the middle of the main one. `--fullscreen` only counts for the time it is given.
+
+A game has five quick save slots, `slot-1.state` to `slot-5.state` in `games/mygame/quick-saves`, each with a small picture beside it. Saves from before that folder move into it by themselves. It starts with the slot that was saved last, and `--quick-load 2` starts from a slot. Closing the window saves the game as well, as `continue.state`, and `--continue` or **Continue** in the launcher goes on from there. The same save is written every five minutes while you play, so a crash loses no more than that. A look of less than half a minute at the start of the game does not replace it. Close the window a second time to leave at once. `--no-save-on-close` turns both off. The menu can undo the last quick save or quick load until the game is closed: the save that was replaced comes back, or the game goes on where it was before the load. Screenshots go to `games/mygame/screenshots`. A quick save only loads into the game with the executable and patches it was made with; after applying or disabling patches the runner refuses it. The memory card is not part of it, so loading does not undo a save made in the game. `--pause-unfocused` pauses while another window has the focus. Quick saves, screenshots and the kept volume need the game's folder, which the runner knows from `--disc`.
+
+The launcher's **Controls** page changes the keys, the gamepad buttons and the stick deadzone. It writes `games/controls.txt` for all games or `games/mygame/controls.txt` for one, which then ignores the shared file. Both are plain text and can be written by hand:
+
+```
+deadzone 10
+key cross Z
+pad cross a
+pad l2 lefttrigger
+key right-stick-up 8
+key right-stick-up Keypad 8
+pad right-stick-up -righty
+```
+
+Each line gives a control one key or gamepad input, a control without a line has none, and a stick used for a button needs a push halfway. The names are SDL's. A trigger passes on its pressure whatever button it drives. The deadzone is in percent, up to 50, and 0 passes the sticks on as they are. A key given to the game loses its use in the table above.
+
+`--fullscreen` starts in fullscreen. `--widescreen` is the 16:9 setting, `--aspect 4:3|16:9|21:9|32:9` selects native presentation shape (ultrawide still needs game-specific projection patches), and `--patches games/mygame/patches.txt` writes the patches `ps2ctl port` collected, which `ps2ctl run` passes on its own. `PS2_SCALE=2` or `3` raises the internal resolution. As in the browser, the emulation, vector unit 1 and the GS each run on their own thread, which takes God of War II from 43 to 60 frames per second at the native resolution on the test laptop; `PS2_ONE_THREAD=1` puts everything back on one thread. The memory card file uses the same layout as the page's exported cards. On a Steam Deck the runner can be added to Steam as a non-Steam game, though nobody has tried it on one yet.
 
 ### GS backends
 
@@ -317,7 +421,7 @@ handles input, audio, saves, fullscreen and multiplayer, and queues physical
 pixel-size changes for the render loop. SDL_GPU attempts direct presentation in Firefox by default; legacy WebGPU
 keeps its Firefox copy policy unless `?direct` is given. Direct presentation enables the shared
 video effects. Native direct presentation also supports edge antialiasing via
-`PS2_EDGE_AA=1` at launch. The browser menu exposes internal resolution,
+`PS2_EDGE_AA=1` at launch, and `PS2_NO_DEINTERLACE=1` turns off field blending. The browser menu exposes internal resolution,
 Scale2x texture upscaling, sprite UV clamp, and interlaced field blending;
 these startup-only options reload the page, while Smooth edges is applied
 live. `?copy` forces the existing 2D fallback and `?nosurface` retains
@@ -350,7 +454,7 @@ This repository contains only original code and third-party code under its own l
 
 ## Credits
 
-The VLC tables of the MPEG decoder are adapted from [Play!](https://github.com/jpd002/Play-) (BSD 2-clause, notice in `runtime/src/ipu/NOTICE`). PCSX2, Play! and the ps2sdk headers were the references for much of the hardware and system behavior emulated here. wgpu-native and Dawn provide WebGPU natively and in the browser, and Emscripten builds the WebAssembly. libchdr (BSD 3-clause) reads CHD images.
+The VLC tables of the MPEG decoder are adapted from [Play!](https://github.com/jpd002/Play-) (BSD 2-clause, notice in `runtime/src/ipu/NOTICE`). PCSX2, Play! and the ps2sdk headers were the references for much of the hardware and system behavior emulated here. wgpu-native and Dawn provide WebGPU natively and in the browser, and Emscripten builds the WebAssembly. libchdr (BSD 3-clause) reads CHD images. The launcher's window is drawn with Dear ImGui (MIT) on SDL3 (zlib), in Roboto (Apache 2.0) and Cousine (OFL 1.1).
 
 ## Experimental GT3 bring-up
 
